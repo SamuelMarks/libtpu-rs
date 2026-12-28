@@ -1,0 +1,1 @@
+{"workload": "4_chip_all_reduce", "device_count": 4, "device_kind": "TPU v5 lite", "serialized_bytes": 101488}

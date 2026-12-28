@@ -19,6 +19,9 @@ impl TpuCoreVmState {
         typed_inputs: Vec<TypedRegisterSlot>,
         output_count: usize,
     ) -> Vec<Vec<u8>> {
+        record_host_vm_bundle_executions(
+            u64::try_from(program.instruction_bundles.len().max(1)).unwrap_or(1),
+        );
         let default_elem_type = program
             .output_shapes
             .first()
@@ -417,6 +420,9 @@ impl TpuCoreVmState {
         output_count: usize,
         donated_param_to_out: &[Option<usize>],
     ) -> LibTpuResult<(Vec<Vec<u8>>, Vec<PendingInPlaceSparseCoreMutation>)> {
+        record_host_vm_bundle_executions(
+            u64::try_from(program.instruction_bundles.len().max(1)).unwrap_or(1),
+        );
         let default_et = program
             .output_shapes
             .first()

@@ -81,6 +81,132 @@ pub(super) fn static_element_product(dims: &[DimensionSize]) -> Option<i64> {
     Some(prod)
 }
 
+/// Validates that a `dot_general` contraction's batching/contracting axes and implied output shape
+/// `[..batch_extents, ..lhs_free_extents, ..rhs_free_extents]` satisfy the `StableHLO` / `XLA` contract.
+///
+/// Negative dimension values (`< 0`) represent dynamic (`?`) extents and unify with any static extent.
+///
+/// # Arguments
+///
+/// * `lhs_dims` - Left-hand-side operand shape extents.
+/// * `rhs_dims` - Right-hand-side operand shape extents.
+/// * `out_dims` - Declared result tensor shape extents (empty slice skips output-extent checking).
+/// * `lhs_batch_dims` - Left-hand-side batching dimension indices.
+/// * `rhs_batch_dims` - Right-hand-side batching dimension indices.
+/// * `lhs_contracting_dims` - Left-hand-side contracting dimension indices.
+/// * `rhs_contracting_dims` - Right-hand-side contracting dimension indices.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::DotGeneralDimensionContractMismatch`] if axis counts, bounds, uniqueness,
+/// batching/contracting extents, or implied output rank/extents violate the contraction contract.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_dot_general_shape_contract(
+    lhs_dims: &[i64],
+    rhs_dims: &[i64],
+    out_dims: &[i64],
+    lhs_batch_dims: &[usize],
+    rhs_batch_dims: &[usize],
+    lhs_contracting_dims: &[usize],
+    rhs_contracting_dims: &[usize],
+) -> LibTpuResult<()> {
+    let fail = |reason: String| {
+        Err(LibTpuError::dot_general_dimension_contract_mismatch(
+            lhs_dims.to_vec(),
+            rhs_dims.to_vec(),
+            out_dims.to_vec(),
+            lhs_batch_dims.to_vec(),
+            rhs_batch_dims.to_vec(),
+            lhs_contracting_dims.to_vec(),
+            rhs_contracting_dims.to_vec(),
+            reason,
+        ))
+    };
+
+    if lhs_batch_dims.len() != rhs_batch_dims.len()
+        || lhs_contracting_dims.len() != rhs_contracting_dims.len()
+    {
+        return fail(String::from(
+            "batching or contracting dimension count mismatch between LHS and RHS",
+        ));
+    }
+
+    let mut lhs_seen = BTreeSet::new();
+    for &ax in lhs_batch_dims.iter().chain(lhs_contracting_dims) {
+        if ax >= lhs_dims.len() || !lhs_seen.insert(ax) {
+            return fail(format!(
+                "invalid or duplicate LHS batching/contracting axis {ax} for rank {}",
+                lhs_dims.len()
+            ));
+        }
+    }
+    let mut rhs_seen = BTreeSet::new();
+    for &ax in rhs_batch_dims.iter().chain(rhs_contracting_dims) {
+        if ax >= rhs_dims.len() || !rhs_seen.insert(ax) {
+            return fail(format!(
+                "invalid or duplicate RHS batching/contracting axis {ax} for rank {}",
+                rhs_dims.len()
+            ));
+        }
+    }
+
+    for (&lb, &rb) in lhs_batch_dims.iter().zip(rhs_batch_dims) {
+        let ld = lhs_dims.get(lb).copied().unwrap_or(-1);
+        let rd = rhs_dims.get(rb).copied().unwrap_or(-1);
+        if ld >= 0 && rd >= 0 && ld != rd {
+            return fail(format!(
+                "batching dimension mismatch: lhs[{lb}]={ld} != rhs[{rb}]={rd}"
+            ));
+        }
+    }
+
+    for (&lc, &rc) in lhs_contracting_dims.iter().zip(rhs_contracting_dims) {
+        let ld = lhs_dims.get(lc).copied().unwrap_or(-1);
+        let rd = rhs_dims.get(rc).copied().unwrap_or(-1);
+        if ld >= 0 && rd >= 0 && ld != rd {
+            return fail(format!(
+                "contracting dimension mismatch: lhs[{lc}]={ld} != rhs[{rc}]={rd}"
+            ));
+        }
+    }
+
+    if !out_dims.is_empty() {
+        let mut implied = Vec::with_capacity(
+            lhs_dims
+                .len()
+                .saturating_add(rhs_dims.len())
+                .saturating_sub(lhs_batch_dims.len()),
+        );
+        for (&lb, &rb) in lhs_batch_dims.iter().zip(rhs_batch_dims) {
+            let ld = lhs_dims.get(lb).copied().unwrap_or(-1);
+            let rd = rhs_dims.get(rb).copied().unwrap_or(-1);
+            implied.push(if ld >= 0 { ld } else { rd });
+        }
+        for (ax, &ext) in lhs_dims.iter().enumerate() {
+            if !lhs_seen.contains(&ax) {
+                implied.push(ext);
+            }
+        }
+        for (ax, &ext) in rhs_dims.iter().enumerate() {
+            if !rhs_seen.contains(&ax) {
+                implied.push(ext);
+            }
+        }
+        if implied.len() != out_dims.len()
+            || implied
+                .iter()
+                .zip(out_dims)
+                .any(|(&imp, &out)| imp >= 0 && out >= 0 && imp != out)
+        {
+            return fail(format!(
+                "implied dot_general output shape {implied:?} does not match declared result shape {out_dims:?}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Verifies static and dynamic (`?` / `<=N`) shape, arity, and type invariants on a single [`AstOperation`].
 ///
 /// # Arguments
@@ -154,69 +280,34 @@ pub fn verify_operation_static_and_dynamic_types(op: &AstOperation) -> LibTpuRes
     }
 
     if op.op_kind == AstOpKind::HardwareOp(TpuOpCode::DotGeneralF32)
-        && let [MlirType::RankedTensor(lhs), MlirType::RankedTensor(rhs)] =
+        && let [MlirType::RankedTensor(lhs), MlirType::RankedTensor(rhs), ..] =
             op.signature.inputs.as_slice()
         && let Some(MlirAttribute::DotDimensionNumbers(d)) =
             op.attributes.get("dot_dimension_numbers")
     {
-        if d.lhs_contracting_dimensions.len() != d.rhs_contracting_dimensions.len()
-            || d.lhs_batching_dimensions.len() != d.rhs_batching_dimensions.len()
-        {
-            return Err(LibTpuError::ShapeInferenceError {
-                op: fq_name,
-                reason: String::from("dot_general batching/contracting axis count mismatch"),
-                line: op.span.line,
-                column: op.span.column,
-            });
-        }
-        for (&lc, &rc) in d
-            .lhs_contracting_dimensions
-            .iter()
-            .zip(&d.rhs_contracting_dimensions)
-        {
-            let (Some(&ld), Some(&rd)) = (lhs.dims.get(lc), rhs.dims.get(rc)) else {
-                return Err(LibTpuError::ShapeInferenceError {
-                    op: fq_name,
-                    reason: format!("dot_general contracting dimension ({lc}, {rc}) out of bounds"),
-                    line: op.span.line,
-                    column: op.span.column,
-                });
-            };
-            if !are_dimensions_compatible(ld, rd) {
-                return Err(LibTpuError::ShapeInferenceError {
-                    op: fq_name,
-                    reason: format!(
-                        "dot_general contracting dimension size mismatch: {ld:?} vs {rd:?}"
-                    ),
-                    line: op.span.line,
-                    column: op.span.column,
-                });
-            }
-        }
-        for (&lb, &rb) in d
-            .lhs_batching_dimensions
-            .iter()
-            .zip(&d.rhs_batching_dimensions)
-        {
-            let (Some(&ld), Some(&rd)) = (lhs.dims.get(lb), rhs.dims.get(rb)) else {
-                return Err(LibTpuError::ShapeInferenceError {
-                    op: fq_name,
-                    reason: format!("dot_general batching dimension ({lb}, {rb}) out of bounds"),
-                    line: op.span.line,
-                    column: op.span.column,
-                });
-            };
-            if !are_dimensions_compatible(ld, rd) {
-                return Err(LibTpuError::ShapeInferenceError {
-                    op: fq_name,
-                    reason: format!(
-                        "dot_general batching dimension size mismatch: {ld:?} vs {rd:?}"
-                    ),
-                    line: op.span.line,
-                    column: op.span.column,
-                });
-            }
-        }
+        let to_signed_dims = |dims: &[DimensionSize]| -> Vec<i64> {
+            dims.iter()
+                .map(|dim| match dim {
+                    DimensionSize::Static(v) => *v,
+                    DimensionSize::Dynamic | DimensionSize::Bounded(_) => -1,
+                })
+                .collect()
+        };
+        let lhs_i64 = to_signed_dims(&lhs.dims);
+        let rhs_i64 = to_signed_dims(&rhs.dims);
+        let out_i64 = match op.signature.results.first() {
+            Some(MlirType::RankedTensor(out_rt)) => to_signed_dims(&out_rt.dims),
+            _ => Vec::new(),
+        };
+        validate_dot_general_shape_contract(
+            &lhs_i64,
+            &rhs_i64,
+            &out_i64,
+            &d.lhs_batching_dimensions,
+            &d.rhs_batching_dimensions,
+            &d.lhs_contracting_dimensions,
+            &d.rhs_contracting_dimensions,
+        )?;
     }
 
     if op.mnemonic == "reshape"

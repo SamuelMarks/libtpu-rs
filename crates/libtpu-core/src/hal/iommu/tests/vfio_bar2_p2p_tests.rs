@@ -200,6 +200,7 @@ impl SyscallProvider for MockVfioKernelSyscalls {
             VFIO_DEVICE_GET_REGION_INFO => {
                 let mut ri: VfioRegionInfoIoctl = bytemuck::pod_read_unaligned(payload);
                 if (fail == Some("reg_bar0") && ri.index == 0)
+                    || (fail == Some("reg_bar1") && ri.index == 1)
                     || (fail == Some("reg_bar2") && ri.index == 2)
                     || (fail == Some("reg_bar4") && ri.index == 4)
                     || (fail == Some("reg_cfg") && ri.index == 7)
@@ -344,6 +345,7 @@ impl SyscallProvider for MockVfioKernelSyscalls {
         let fail = *self.fail_step.lock();
         if (fail == Some("mmap_bar0") && bar_index == 0)
             || (fail == Some("mmap_bar2") && bar_index == 2)
+            || (fail == Some("mmap_bar4") && bar_index == 4)
         {
             return Err(LibTpuError::HardwareIoError {
                 operation: "mmap",
@@ -425,13 +427,20 @@ fn test_vfio_multichip_driver_lifecycle_and_error_branches() -> LibTpuResult<()>
     assert_eq!(VfioMsixQueueKind::HibDma as u32, 0);
     assert_eq!(VfioMsixQueueKind::HardwareError as u32, 4);
 
-    // Volatile MMIO transport on mapped BAR0 & BAR2
+    // Volatile MMIO transport on mapped BAR0, BAR2, & BAR4 (typed 64-bit VfioBar0Offset64 & VfioBar4Offset64)
     let mmio0 = chip0.physical_mmio_transport();
     mmio0.write_gcsr_u64(0, MmioOffset(0x40), 0xCAFE_BABE_1234_5678)?;
     assert_eq!(
         mmio0.read_gcsr_u64(0, MmioOffset(0x40))?,
         0xCAFE_BABE_1234_5678
     );
+    let b0_typed = crate::types::VfioBar0Offset64::new_checked(0x80, 8)?;
+    chip0.write_bar0_gcsr_u64(b0_typed, 0x1122_3344_5566_7788)?;
+    assert_eq!(chip0.read_bar0_gcsr_u64(b0_typed)?, 0x1122_3344_5566_7788);
+    let b4_typed = crate::types::VfioBar4Offset64::new_checked(0x20, 8)?;
+    chip0.write_bar4_hib_u64(b4_typed, 0x8877_6655_4433_2211)?;
+    assert_eq!(chip0.read_bar4_hib_u64(b4_typed)?, 0x8877_6655_4433_2211);
+    assert_eq!(chip0.region_descriptors.len(), 9);
 
     // IOMMU DMA map/unmap + alignment/zero/ioctl failure guards + tracked remainder teardown
     assert!(
@@ -504,7 +513,32 @@ fn test_vfio_multichip_driver_lifecycle_and_error_branches() -> LibTpuResult<()>
     assert!(s_t1.bar2_aperture.is_none());
     assert!(s_t1.bar4_aperture.is_none());
     assert_eq!(s_t1.msix_eventfds.len(), 0);
+    let b4_unmapped = crate::types::VfioBar4Offset64::new_checked(0, 8)?;
+    assert!(s_t1.read_bar4_hib_u64(b4_unmapped).is_err());
+    assert!(s_t1.write_bar4_hib_u64(b4_unmapped, 1).is_err());
     drop(s_t1);
+
+    // Non-mandatory region (BAR1) query error gracefully records zeroed descriptor
+    let mock_bar1_err = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+    *mock_bar1_err.fail_step.lock() = Some("reg_bar1");
+    let s_bar1_err = VfioChipSession::attach(mock_bar1_err, &zero_vec_spec)?;
+    assert_eq!(
+        s_bar1_err.region_descriptors.get(1).map_or(1, |r| r.size),
+        0
+    );
+    drop(s_bar1_err);
+
+    // BAR4 mmap failure both with BAR2 mapped and with BAR2 == 0 (`v6e` layout)
+    let mock_b4_fail_with_b2 = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+    *mock_b4_fail_with_b2.fail_step.lock() = Some("mmap_bar4");
+    assert!(VfioChipSession::attach(mock_b4_fail_with_b2, &primary_spec).is_err());
+
+    let mock_b4_fail_no_b2 = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+    mock_b4_fail_no_b2
+        .bar2_size
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    *mock_b4_fail_no_b2.fail_step.lock() = Some("mmap_bar4");
+    assert!(VfioChipSession::attach(mock_b4_fail_no_b2, &primary_spec).is_err());
 
     let mock_unmap_bars = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
     mock_unmap_bars

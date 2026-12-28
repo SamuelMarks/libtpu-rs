@@ -1,0 +1,1 @@
+{"workload": "matmul_256x256_bf16", "device_count": 4, "device_kind": "TPU v5", "serialized_bytes": 112693}

@@ -265,6 +265,8 @@ class ExecutionBackendReport(TypedDict):
     """Execution backend provenance report returned by `query_execution_backend`."""
 
     backend: str
+    pci_attachment: str
+    compute_provenance: str
     is_physical_silicon: bool
     is_emulated: bool
     target_mode: str
@@ -276,9 +278,45 @@ def query_execution_backend(
     dev_root: str | os.PathLike[str] = "/dev",
     require_char_device: bool = True,
 ) -> ExecutionBackendReport:
-    """Queries whether the runtime is bound to `PhysicalTpuSilicon` or `VirtualEmulator`.
+    """Queries PCIe attachment and truthful tensor compute execution provenance.
 
     Args:
+        sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
+        dev_root: Directory containing `/dev/vfio/*` or `/dev/accel*` device nodes.
+        require_char_device: When `True`, requires character-special device nodes in auto mode.
+    """
+    ...
+
+def query_pci_attachment(
+    *,
+    cdll_override: object | None = None,
+    sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
+    dev_root: str | os.PathLike[str] = "/dev",
+    require_char_device: bool = True,
+) -> str:
+    """Queries the physical Linux `PCIe` attachment kind (`PciDeviceAttachmentKind`).
+
+    Args:
+        cdll_override: Optional `ctypes.CDLL`-compatible handle for C FFI querying.
+        sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
+        dev_root: Directory containing `/dev/vfio/*` or `/dev/accel*` device nodes.
+        require_char_device: When `True`, requires character-special device nodes in auto mode.
+    """
+    ...
+
+def query_compute_provenance(
+    *,
+    device_id: int = 0,
+    cdll_override: object | None = None,
+    sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
+    dev_root: str | os.PathLike[str] = "/dev",
+    require_char_device: bool = True,
+) -> str:
+    """Queries truthful tensor compute execution provenance (`ComputeExecutionProvenance`).
+
+    Args:
+        device_id: Target logical TPU device ordinal (`>= 0`).
+        cdll_override: Optional `ctypes.CDLL`-compatible handle for C FFI querying.
         sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
         dev_root: Directory containing `/dev/vfio/*` or `/dev/accel*` device nodes.
         require_char_device: When `True`, requires character-special device nodes in auto mode.
@@ -336,7 +374,9 @@ __all__ = [
     "get_host_simd_capabilities",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
+    "query_compute_provenance",
     "query_execution_backend",
+    "query_pci_attachment",
     "read_compiler_metadata",
     "read_core_dump",
     "read_stall_summaries",

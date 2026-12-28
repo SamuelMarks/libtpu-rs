@@ -18,8 +18,9 @@ use libtpu_core::proto::{
     TpuCoreProgramProto, TpuExecutableProto, tpu_memory_segment_proto,
 };
 use libtpu_core::types::{
-    Bar0MmioOffset, Bar2MmioOffset, GasketDeviceFd, MsixVectorIndex, VfioContainerFd, VfioDeviceFd,
-    VfioGroupFd, VfioPciRegionKind, VfioRegionIndex,
+    Bar0MmioOffset, Bar2MmioOffset, GasketDeviceFd, MsixVectorIndex, VfioBar0Offset64,
+    VfioBar4Offset64, VfioContainerFd, VfioDeviceFd, VfioGroupFd, VfioPciRegionKind,
+    VfioRegionIndex,
 };
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -187,6 +188,39 @@ impl SiliconTraceInterposerState {
         return_code: i64,
         symbol_name: String,
     ) -> SiliconMmioTraceRecordProto {
+        self.push_record_with_payload(
+            kind,
+            fd_or_bar,
+            offset_or_cmd,
+            value_or_size,
+            return_code,
+            symbol_name,
+            Vec::new(),
+        )
+    }
+
+    /// Allocates the next monotonic 1-based sequence index and appends a trace record carrying `struct_payload`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Event classification (`"mmio_read"`, `"mmio_write"`, `"dma_snapshot"`, etc.).
+    /// * `fd_or_bar` - POSIX `fd` or resolved BAR number (`0`, `2`, `4`).
+    /// * `offset_or_cmd` - BAR byte offset, `mmap` file offset, or `ioctl` command code.
+    /// * `value_or_size` - Observed CSR word, region length, or `ioctl` payload word.
+    /// * `return_code` - Syscall return value (`0` or child `fd` on success).
+    /// * `symbol_name` - Resolved `VFIO_*` / `GASKET_IOCTL_*` / GCSR register name.
+    /// * `struct_payload` - Optional raw binary payload attached to the trace record.
+    #[allow(clippy::too_many_arguments)]
+    fn push_record_with_payload(
+        &mut self,
+        kind: &str,
+        fd_or_bar: i32,
+        offset_or_cmd: u64,
+        value_or_size: u64,
+        return_code: i64,
+        symbol_name: String,
+        struct_payload: Vec<u8>,
+    ) -> SiliconMmioTraceRecordProto {
         self.next_seq = self.next_seq.saturating_add(1);
         let rec = SiliconMmioTraceRecordProto {
             seq: self.next_seq,
@@ -197,7 +231,7 @@ impl SiliconTraceInterposerState {
             cmd_or_offset: offset_or_cmd,
             value_or_size,
             return_code,
-            struct_payload: Vec::new(),
+            struct_payload,
             symbol_name,
         };
         self.records.push(rec.clone());
@@ -618,8 +652,7 @@ impl SiliconTraceInterposerState {
         )
     }
 
-    /// Records a `SIGSEGV` single-step MMIO page-fault read or write inside a mapped BAR0/BAR2 window,
-    /// validating strong [`Bar0MmioOffset`] / [`Bar2MmioOffset`] offset conversion.
+    /// Records a `SIGSEGV` single-step MMIO page-fault read or write inside a mapped BAR0/BAR2/BAR4 window.
     ///
     /// # Arguments
     ///
@@ -637,6 +670,36 @@ impl SiliconTraceInterposerState {
         is_write: bool,
         observed_word: u64,
     ) -> LibTpuResult<SiliconMmioTraceRecordProto> {
+        self.record_sigsegv_mmio_fault_sized(fault_vaddr, 8, is_write, observed_word)
+    }
+
+    /// Records a width-annotated (`4`-byte or `8`-byte) `SIGSEGV` MMIO page-fault transaction
+    /// across `BAR0` (`4 GiB` `VfioBar0Offset64`), `BAR2` (`Bar2MmioOffset`), or `BAR4` (`16 MiB` `VfioBar4Offset64`).
+    ///
+    /// # Arguments
+    ///
+    /// * `fault_vaddr` - Faulting virtual address (`siginfo_t::si_addr`).
+    /// * `width_bytes` - Access byte width (`1`, `2`, `4`, or `8`).
+    /// * `is_write` - `true` when the page-fault error code indicates a store (`PF_WRITE`).
+    /// * `observed_word` - Observed register word read or written at `fault_vaddr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `width_bytes` is not in `{1, 2, 4, 8}`, or
+    /// [`LibTpuError::VfioRegionMapError`] if `fault_vaddr` lies outside all mapped BAR windows.
+    pub fn record_sigsegv_mmio_fault_sized(
+        &mut self,
+        fault_vaddr: u64,
+        width_bytes: u8,
+        is_write: bool,
+        observed_word: u64,
+    ) -> LibTpuResult<SiliconMmioTraceRecordProto> {
+        if !matches!(width_bytes, 1 | 2 | 4 | 8) {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "width_bytes",
+                reason: format!("Expected MMIO access width in {{1, 2, 4, 8}}, got {width_bytes}"),
+            });
+        }
         let hit = self
             .mapped_windows
             .values()
@@ -647,7 +710,7 @@ impl SiliconTraceInterposerState {
                     0,
                     0,
                     fault_vaddr,
-                    8,
+                    u64::from(width_bytes),
                     None,
                     format!(
                         "SIGSEGV address {fault_vaddr:#x} lies outside all mapped BAR apertures"
@@ -657,21 +720,69 @@ impl SiliconTraceInterposerState {
         let rel_offset = fault_vaddr.saturating_sub(hit.base_vaddr);
         let (bar_num, canonical_off, sym) = match hit.region_kind {
             VfioPciRegionKind::Bar0 => {
-                let b0 = Bar0MmioOffset(rel_offset);
-                (0, b0.0, format!("BAR0_CSR({b0})"))
+                let b0 = VfioBar0Offset64::new_checked(rel_offset, u64::from(width_bytes))
+                    .map_or(Bar0MmioOffset(rel_offset).0, |v| v.0);
+                (0, b0, format!("BAR0_CSR({b0:#x},w={width_bytes})"))
             }
             VfioPciRegionKind::Bar2 => {
                 let b2 = Bar2MmioOffset(rel_offset);
-                (2, b2.0, format!("BAR2_CSR({b2})"))
+                (2, b2.0, format!("BAR2_CSR({b2},w={width_bytes})"))
+            }
+            VfioPciRegionKind::Bar4 => {
+                let b4 = VfioBar4Offset64::new_checked(rel_offset, u64::from(width_bytes))
+                    .map_or(rel_offset, |v| v.0);
+                (4, b4, format!("BAR4_CSR({b4:#x},w={width_bytes})"))
             }
             other => (
                 hit.bar_number(),
                 rel_offset,
-                format!("{other:?}_CSR({rel_offset:#x})"),
+                format!("{other:?}_CSR({rel_offset:#x},w={width_bytes})"),
             ),
         };
         let kind = if is_write { "mmio_write" } else { "mmio_read" };
-        Ok(self.push_record(kind, bar_num, canonical_off, observed_word, 0, sym))
+        Ok(self.push_record_with_payload(
+            kind,
+            bar_num,
+            canonical_off,
+            observed_word,
+            0,
+            sym,
+            vec![width_bytes],
+        ))
+    }
+
+    /// Snapshots host memory bytes from a `VFIO_IOMMU_MAP_DMA` or `GASKET_IOCTL_MAP_BUFFER` arena
+    /// at doorbell launch time so `IMEM`/`CMEM`/`continuation_bootloader` bytes are preserved (§7.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_fd` - Owning `VfioContainerFd` or `GasketDeviceFd`.
+    /// * `iova` - Mapped device IOVA start address.
+    /// * `arena_size` - Total IOMMU-mapped arena byte length.
+    /// * `snapshot_bytes` - Captured raw host memory bytes from the mapped arena.
+    /// * `is_vfio` - `true` for `VFIO_IOMMU_MAP_DMA`, `false` for `GASKET_IOCTL_MAP_BUFFER`.
+    pub fn record_dma_arena_snapshot(
+        &mut self,
+        device_fd: i32,
+        iova: u64,
+        arena_size: u64,
+        snapshot_bytes: &[u8],
+        is_vfio: bool,
+    ) -> SiliconMmioTraceRecordProto {
+        let driver_tag = if is_vfio { "VFIO_DMA" } else { "GASKET_DMA" };
+        let sym = format!(
+            "{driver_tag}_SNAPSHOT(iova={iova:#x},arena={arena_size:#x},captured={}B)",
+            snapshot_bytes.len()
+        );
+        self.push_record_with_payload(
+            "dma_snapshot",
+            device_fd,
+            iova,
+            arena_size,
+            0,
+            sym,
+            snapshot_bytes.to_vec(),
+        )
     }
 
     /// Records a `close` syscall and removes `fd` from the active descriptor table.
@@ -1488,6 +1599,36 @@ mod tests {
             libtpu_rs_mmio_trace_string_free(jsonl_ptr);
             libtpu_rs_mmio_trace_reset();
         }
+
+        // Exercise BAR4 + PCI_CONFIG width-annotated SIGSEGV faults and VFIO/Gasket DMA snapshots (§7.2)
+        let mut st = SiliconTraceInterposerState::new();
+        st.record_open("/dev/vfio/0", 2, 11, false)?;
+        st.record_vfio_get_device_fd(11, "0000:00:04.0", 12)?;
+        st.record_vfio_region_info(12, VfioRegionIndex::BAR4, 0x4000_0000, 0x0100_0000)?;
+        st.record_vfio_region_info(12, VfioRegionIndex::PCI_CONFIG, 0x7000_0000, 0x1000)?;
+        st.record_mmap(12, 0x4000_0000, 0x0100_0000, 0x7F00_0000_0000, true);
+        st.record_mmap(12, 0x7000_0000, 0x1000, 0x7F01_0000_0000, true);
+        assert!(
+            st.record_sigsegv_mmio_fault_sized(0x7F00_0000_0010, 3, true, 0x1)
+                .is_err()
+        );
+        assert!(
+            st.record_sigsegv_mmio_fault_sized(0x9999_0000_0000, 4, false, 0x0)
+                .is_err()
+        );
+        let b4_w = st.record_sigsegv_mmio_fault_sized(0x7F00_0000_0020, 4, true, 0xABCD)?;
+        assert_eq!(b4_w.fd_or_bar, 4);
+        assert_eq!(b4_w.struct_payload, vec![4]);
+        let cfg_r = st.record_sigsegv_mmio_fault_sized(0x7F01_0000_0004, 2, false, 0x0006)?;
+        assert_eq!(cfg_r.fd_or_bar, 7);
+        assert_eq!(cfg_r.struct_payload, vec![2]);
+
+        let snap_vfio = st.record_dma_arena_snapshot(12, 0x1000_0000, 65_536, &[0x53, 0x01], true);
+        assert_eq!(snap_vfio.event_kind, "dma_snapshot");
+        assert!(snap_vfio.symbol_name.starts_with("VFIO_DMA_SNAPSHOT"));
+        assert_eq!(snap_vfio.struct_payload, vec![0x53, 0x01]);
+        let snap_gsk = st.record_dma_arena_snapshot(12, 0x2000_0000, 4_096, &[0x55], false);
+        assert!(snap_gsk.symbol_name.starts_with("GASKET_DMA_SNAPSHOT"));
         Ok(())
     }
 }

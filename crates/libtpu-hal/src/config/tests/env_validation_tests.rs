@@ -229,6 +229,10 @@ fn test_execution_target_mode_and_provenance() {
         "PhysicalSiliconOrOfflineEmulator"
     );
     assert_eq!(
+        TpuExecutionTargetMode::PciAttachedHostCpu.as_str(),
+        "PciAttachedHostCpu"
+    );
+    assert_eq!(
         TpuExecutionTargetMode::VirtualEmulatorOnly.as_str(),
         "VirtualEmulatorOnly"
     );
@@ -241,10 +245,47 @@ fn test_execution_target_mode_and_provenance() {
         Ok(TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator)
     );
     assert_eq!(
+        TpuExecutionTargetMode::from_driver_mode_flag("pci_attached_cpu"),
+        Ok(TpuExecutionTargetMode::PciAttachedHostCpu)
+    );
+    assert_eq!(
+        TpuExecutionTargetMode::from_driver_mode_flag("pci-attached-cpu"),
+        Ok(TpuExecutionTargetMode::PciAttachedHostCpu)
+    );
+    assert_eq!(
         TpuExecutionTargetMode::from_driver_mode_flag("simulated"),
         Ok(TpuExecutionTargetMode::VirtualEmulatorOnly)
     );
     assert!(TpuExecutionTargetMode::from_driver_mode_flag("bogus").is_err());
+
+    let mut memo_cfg = TpuInitConfig::default();
+    assert_eq!(
+        memo_cfg.output_memoization_policy(),
+        crate::types::OutputMemoizationPolicy::Disabled
+    );
+    assert!(
+        memo_cfg
+            .apply_init_args("--xla_tpu_enable_pure_output_memoization=invalid")
+            .is_err()
+    );
+    assert!(
+        memo_cfg
+            .apply_init_args("--xla_tpu_enable_pure_output_memoization=true")
+            .is_ok()
+    );
+    assert_eq!(
+        memo_cfg.output_memoization_policy(),
+        crate::types::OutputMemoizationPolicy::OptInPureLineage
+    );
+    assert!(
+        memo_cfg
+            .apply_init_args("--xla_tpu_enable_pure_output_memoization=false")
+            .is_ok()
+    );
+    assert_eq!(
+        memo_cfg.output_memoization_policy(),
+        crate::types::OutputMemoizationPolicy::Disabled
+    );
 
     assert_eq!(ExecutionBackendProvenance::PhysicalTpuSilicon.as_raw(), 1);
     assert_eq!(ExecutionBackendProvenance::VirtualEmulator.as_raw(), 2);

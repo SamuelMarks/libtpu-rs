@@ -6,7 +6,49 @@ use super::*;
 use crate::proto::{ProgramRelocationProtoExt as _, ProtoSchemaMessage as _};
 
 impl LinuxDeviceHal {
-    /// Probes BAR0/BAR2 aperture state and `TensorCore` (`TC0`) sequencer readiness for `device_id`.
+    /// Resolves the `DeepSea` `TensorCore` / `SparseCore` / `ICI` GCSR [`MappedBarAperture`] for `device_id`.
+    ///
+    /// Routes `Gasket` (`v4`) through `2 GiB` `BAR2` and `VFIO` (`v5e`, `v5p`, `v6e`, where `BAR2`
+    /// is `0` B) through the unified `4 GiB` `BAR0` aperture.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn resolve_deepsea_gcsr_aperture(&self, device_id: DeviceId) -> Option<MappedBarAperture> {
+        let rmap = ChipRegisterMap::for_generation(self.topology.generation);
+        let min_csr_span = rmap
+            .tc0_run_status_csr
+            .max(rmap.tc0_pc_csr)
+            .max(rmap.tc0_program_location_csr)
+            .max(rmap.tc0_vwait_sync_flag_state_csr)
+            .saturating_add(8);
+        let (bar0_ap, bar2_ap) = self.chip_handles.lock().get(&device_id).map_or_else(
+            || (*self.bar0_aperture.lock(), *self.bar2_aperture.lock()),
+            |h| (h.bar0_aperture, h.bar2_aperture),
+        );
+        bar2_ap
+            .or_else(|| bar0_ap.filter(|ap| u64::try_from(ap.size.0).unwrap_or(0) >= min_csr_span))
+    }
+
+    /// Resolves the HIB/PCIe host-management queue [`MappedBarAperture`] for `device_id`.
+    ///
+    /// Routes `VFIO` (`v5e`, `v5p`, `v6e`) through the `16 MiB` `BAR4` aperture when mapped,
+    /// falling back to `64 MiB` `BAR0` on `Gasket` (`v4`).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn resolve_hib_mgmt_aperture(&self, device_id: DeviceId) -> Option<MappedBarAperture> {
+        let (bar0_ap, bar4_ap) = self.chip_handles.lock().get(&device_id).map_or_else(
+            || (*self.bar0_aperture.lock(), *self.bar4_aperture.lock()),
+            |h| (h.bar0_aperture, h.bar4_aperture),
+        );
+        bar4_ap.or(bar0_ap)
+    }
+
+    /// Probes BAR0/BAR2/BAR4 aperture state and `TensorCore` (`TC0`) sequencer readiness for `device_id`.
     ///
     /// On real POSIX kernel character devices (`is_real_posix_kernel_driver() == true`), avoids
     /// issuing raw MMIO reads to potentially clock-gated `PXC_CSRS` tile blocks after

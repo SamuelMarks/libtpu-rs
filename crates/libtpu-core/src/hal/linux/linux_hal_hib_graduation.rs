@@ -279,26 +279,37 @@ impl LinuxDeviceHal {
         &self,
         host_mode: PhysicalBringUpHostMode,
     ) -> LibTpuResult<Vec<PhysicalChipBringUpReport>> {
-        let generation = self.topology.generation;
-        let chip_snapshots: Vec<(
+        /// Snapshot of an attached physical chip's file descriptor and mapped BAR apertures.
+        type PhysicalChipApertureSnapshot = (
             DeviceId,
             i32,
             KernelDriverMode,
             MappedBarAperture,
             Option<MappedBarAperture>,
-        )> = {
+            Option<MappedBarAperture>,
+        );
+        let generation = self.topology.generation;
+        let chip_snapshots: Vec<PhysicalChipApertureSnapshot> = {
             let guard = self.chip_handles.lock();
             guard
                 .values()
                 .filter_map(|h| {
-                    h.bar0_aperture
-                        .map(|ap0| (h.device_id, h.fd.0, h.mode, ap0, h.bar2_aperture))
+                    h.bar0_aperture.map(|ap0| {
+                        (
+                            h.device_id,
+                            h.fd.0,
+                            h.mode,
+                            ap0,
+                            h.bar2_aperture,
+                            h.bar4_aperture,
+                        )
+                    })
                 })
                 .collect()
         };
         let mut reports = Vec::with_capacity(chip_snapshots.len());
-        for (primary_dev, raw_fd, mode, ap0, ap2) in chip_snapshots {
-            let transport = PhysicalMmioTransport::new(Some(ap0), ap2, None);
+        for (primary_dev, raw_fd, mode, ap0, ap2, ap4) in chip_snapshots {
+            let transport = PhysicalMmioTransport::new(Some(ap0), ap2, ap4);
             let mut cfg = PhysicalChipBringUpConfig::for_chip(primary_dev, generation, mode);
             cfg.host_mode = host_mode;
             let report = self.bring_up_chip_sequencer_over_transport(cfg, &transport)?;
@@ -674,10 +685,12 @@ impl LinuxDeviceHal {
     pub fn active_bar_vmas_per_chip(&self, device_id: DeviceId) -> u8 {
         if let Some(handle) = self.chip_handles.lock().get(&device_id) {
             return u8::from(handle.bar0_aperture.is_some())
-                + u8::from(handle.bar2_aperture.is_some());
+                + u8::from(handle.bar2_aperture.is_some())
+                + u8::from(handle.bar4_aperture.is_some());
         }
         u8::from(self.bar0_aperture.lock().is_some())
             + u8::from(self.bar2_aperture.lock().is_some())
+            + u8::from(self.bar4_aperture.lock().is_some())
     }
 
     /// Schedules and stages a multi-tile double-buffered HBM <-> VMEM ping-pong `AsyncDmaSlot` VLIW pipeline for an un-elided (`--xla_tpu_disable_dead_output_elision=true`)

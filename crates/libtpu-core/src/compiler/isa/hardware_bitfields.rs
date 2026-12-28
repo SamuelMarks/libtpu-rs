@@ -544,7 +544,52 @@ pub fn verify_official_imem_stream_roundtrip(
         }
     }
 
-    let _ = reencoded;
+    compare_reencoded_imem_stream(
+        isa_family,
+        sequencer_kind,
+        bundle_count,
+        &reencoded,
+        official_imem,
+    )
+}
+
+/// Compares `reencoded` `IMEM` bytes against `official_imem`, reporting exact differing bit counts.
+///
+/// # Arguments
+///
+/// * `isa_family` - Canonical `DeepSea` ISA family identifier.
+/// * `sequencer_kind` - Sequencer engine identifier.
+/// * `bundle_count` - Number of decoded hardware instruction bundles.
+/// * `reencoded` - Re-packed `IMEM` stream produced by [`verify_official_imem_stream_roundtrip`].
+/// * `official_imem` - Reference `IMEM` byte stream from official `libtpu.so`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::DeepseaHardwareIsaEncodeError`] if `reencoded != official_imem`.
+fn compare_reencoded_imem_stream(
+    isa_family: &str,
+    sequencer_kind: &str,
+    bundle_count: usize,
+    reencoded: &[u8],
+    official_imem: &[u8],
+) -> LibTpuResult<usize> {
+    if reencoded != official_imem {
+        let bit_diffs: u64 = reencoded
+            .iter()
+            .zip(official_imem.iter())
+            .map(|(&a, &b)| u64::from((a ^ b).count_ones()))
+            .sum();
+        return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+            String::from(isa_family),
+            0,
+            String::from(sequencer_kind),
+            String::from("roundtrip_bit_parity"),
+            bit_diffs,
+            format!(
+                "Re-encoded IMEM stream diverged from official_imem by {bit_diffs} bits across {bundle_count} bundles"
+            ),
+        ));
+    }
     Ok(bundle_count)
 }
 
@@ -876,6 +921,7 @@ mod tests {
             verified_live_bundles >= 13_000,
             "Expected >= 13,000 real Cloud TPU IMEM bundles verified with 0 bit diffs, got {verified_live_bundles}"
         );
+        assert!(compare_reencoded_imem_stream("glc", "tensorcore", 1, &[0x01], &[0x03]).is_err());
         Ok(())
     }
 }

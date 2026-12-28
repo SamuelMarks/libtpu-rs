@@ -270,7 +270,7 @@ impl CoordinationServiceState {
                 self.handle_insert_key_value(r)
             }),
             "GetKeyValue" => Self::decode_and_run("GetKeyValue", req_bytes, |r| {
-                self.handle_get_key_value(&r, Duration::from_millis(250))
+                self.handle_get_key_value(&r, Duration::from_millis(2_000))
             }),
             "TryGetKeyValue" => Self::decode_and_run("TryGetKeyValue", req_bytes, |r| {
                 self.handle_try_get_key_value(&r)

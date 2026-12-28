@@ -55,6 +55,8 @@ class LibTpuRuntimeInfoDict(TypedDict):
     version: str
     pjrt_api_version: str
     execution_backend: str
+    pci_attachment: str
+    compute_provenance: str
     active_simd_isa: str
     physical_simd_isa: str
     host_os_arch: str
@@ -383,11 +385,23 @@ def collect_runtime_info(
     caps = caps_override if caps_override is not None else get_host_simd_capabilities()
     gen, topo, quota_bytes = parse_init_args_topology_and_quota()
     eff_quota = int(caps["emulated_hbm_quota_bytes"]) or quota_bytes
+    from libtpu import TpuError
+    from libtpu.sdk.diagnostics import query_execution_backend
+
+    try:
+        prov_rep = query_execution_backend()
+        pci_att = prov_rep["pci_attachment"]
+        comp_prov = prov_rep["compute_provenance"]
+    except TpuError:
+        pci_att = "OfflineUnattached"
+        comp_prov = "HostCpuSimdRuntime"
     return {
         "library_path": lib_path,
         "version": version,
         "pjrt_api_version": "0.119",
         "execution_backend": caps["execution_backend"],
+        "pci_attachment": pci_att,
+        "compute_provenance": comp_prov,
         "active_simd_isa": caps["simd_isa_name"],
         "physical_simd_isa": caps["physical_simd_isa_name"],
         "host_os_arch": f"{platform.system()} {platform.machine()}",
@@ -562,6 +576,8 @@ def main(
     print(
         f"libtpu-rs v{info['version']} (PJRT_Api v{info['pjrt_api_version']})\n"
         f"  library_path           : {info['library_path']}\n"
+        f"  pci_attachment         : {info['pci_attachment']}\n"
+        f"  compute_provenance     : {info['compute_provenance']}\n"
         f"  execution_backend      : {info['execution_backend']}\n"
         f"  active_simd_isa        : {info['active_simd_isa']} "
         f"(physical: {info['physical_simd_isa']}, fused_bf16_pair={fused_pair})\n"

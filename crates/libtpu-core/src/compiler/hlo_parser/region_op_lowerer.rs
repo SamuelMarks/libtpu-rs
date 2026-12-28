@@ -19,7 +19,7 @@ pub fn lower_ast_module_to_parsed_hlo(ast: &AstModule) -> LibTpuResult<ParsedHlo
     if !ast.hlo_computations.is_empty() {
         return Ok(lower_hlo_computations(ast));
     }
-    let parsed = lower_mlir_functions_and_ops(ast);
+    let mut parsed = lower_mlir_functions_and_ops(ast);
     if !ast.sdy_meshes.is_empty() {
         for bundle in &parsed.bundles {
             if bundle.opcode == TpuOpCode::DotGeneralF32 {
@@ -51,6 +51,208 @@ pub fn lower_ast_module_to_parsed_hlo(ast: &AstModule) -> LibTpuResult<ParsedHlo
                             column: ast.span.column,
                         });
                     }
+                }
+            }
+        }
+        return Ok(parsed);
+    }
+
+    let has_dot_general_ast_op = ast
+        .functions
+        .iter()
+        .flat_map(|f| f.body.blocks.iter())
+        .flat_map(|b| b.operations.iter())
+        .chain(ast.top_level_operations.iter())
+        .any(|o| o.mnemonic == "dot_general");
+
+    let is_mx_payload = |et: ElementType| {
+        matches!(
+            et,
+            ElementType::F4E2M1Fn | ElementType::F8E4M3Fn | ElementType::F8E5M2
+        )
+    };
+
+    for bundle in &mut parsed.bundles {
+        if bundle.opcode != TpuOpCode::DotGeneralF32 {
+            continue;
+        }
+        // Handle trailing `ext_operands` (`jax.lax.dot_general_ext` block-scale tensors vs sparse 1:m extensions):
+        if bundle.operand_slots.len() > 2 {
+            if let [l_sh, l_sc_sh, r_sh, r_sc_sh] = bundle.attrs.input_shapes.as_slice()
+                && (
+                    l_sc_sh.element_type,
+                    r_sc_sh.element_type,
+                    is_mx_payload(l_sh.element_type),
+                    is_mx_payload(r_sh.element_type),
+                ) == (ElementType::F8E8M0Fnu, ElementType::F8E8M0Fnu, true, true)
+            {
+                // Interleaved `(lhs, lhs_scale, rhs, rhs_scale)` Ironwood MX form handled by `elementwise_mx_fusion`.
+                continue;
+            }
+            if let (&[l_s, r_s, l_sc_s, r_sc_s], [l_sh, r_sh, l_sc_sh, r_sc_sh]) = (
+                bundle.operand_slots.as_slice(),
+                bundle.attrs.input_shapes.as_slice(),
+            ) && (
+                l_sc_sh.element_type,
+                r_sc_sh.element_type,
+                is_mx_payload(l_sh.element_type),
+                is_mx_payload(r_sh.element_type),
+                l_sh.dims.len(),
+                r_sh.dims.len(),
+            ) == (
+                ElementType::F8E8M0Fnu,
+                ElementType::F8E8M0Fnu,
+                true,
+                true,
+                2,
+                2,
+            ) {
+                let lc = bundle
+                    .attrs
+                    .dot_lhs_contracting_dims
+                    .first()
+                    .copied()
+                    .unwrap_or(1);
+                let rc = bundle
+                    .attrs
+                    .dot_rhs_contracting_dims
+                    .first()
+                    .copied()
+                    .unwrap_or(0);
+                let m = usize::try_from(
+                    l_sh.dims
+                        .get(1_usize.saturating_sub(lc))
+                        .copied()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(0);
+                let k = usize::try_from(l_sh.dims.get(lc).copied().unwrap_or(0)).unwrap_or(0);
+                let n = usize::try_from(
+                    r_sh.dims
+                        .get(1_usize.saturating_sub(rc))
+                        .copied()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(0);
+                let sc_pair = (l_sc_sh.element_count(), r_sc_sh.element_count());
+                let is_b32 = (k > 0, k % 32, sc_pair) == (true, 0, (m * (k / 32), n * (k / 32)));
+                let is_b64 = (k > 0, k % 64, sc_pair) == (true, 0, (m * (k / 64), n * (k / 64)));
+                let block_size = if is_b32 {
+                    crate::types::MxScalingBlockSize::Block32OcpMxV1
+                } else if is_b64 {
+                    crate::types::MxScalingBlockSize::Block64IronwoodWide
+                } else {
+                    return Err(LibTpuError::CompilationFailed {
+                        reason: format!(
+                            "Invalid dot_general_ext MX block-scale shapes: lhs={:?}, rhs={:?}, lhs_scale={:?}, rhs_scale={:?}",
+                            l_sh.dims, r_sh.dims, l_sc_sh.dims, r_sc_sh.dims
+                        ),
+                    });
+                };
+                // Validate block alignment via `IronwoodMxBlockScalePort`:
+                let _ = crate::types::IronwoodMxBlockScalePort::quantize_f32_to_mx_blocks(
+                    &crate::types::DefaultIronwoodMxBlockScaler,
+                    &vec![0.0_f32; block_size.as_usize()],
+                    l_sh.element_type,
+                    block_size,
+                )?;
+                let (l_sh_c, l_sc_sh_c, r_sh_c, r_sc_sh_c) =
+                    (l_sh.clone(), l_sc_sh.clone(), r_sh.clone(), r_sc_sh.clone());
+                bundle.operand_slots = vec![l_s, l_sc_s, r_s, r_sc_s];
+                bundle.attrs.input_shapes =
+                    vec![l_sh_c.clone(), l_sc_sh_c, r_sh_c.clone(), r_sc_sh_c];
+                bundle.attrs.ironwood_mx_dot = Some(opcode::IronwoodMxBlockScaledDotAttrs {
+                    lhs_payload_dtype: l_sh_c.element_type,
+                    rhs_payload_dtype: r_sh_c.element_type,
+                    block_size,
+                    rows_m: m,
+                    inner_k: k,
+                    cols_n: n,
+                });
+                continue;
+            }
+            return Err(LibTpuError::CompilationFailed {
+                reason: format!(
+                    "Unsupported dot_general_ext trailing operands (operand_count={}): sparse 1:m extensions are not supported",
+                    bundle.operand_slots.len()
+                ),
+            });
+        }
+
+        for (lhs_sh, rhs_sh) in bundle
+            .attrs
+            .input_shapes
+            .first()
+            .into_iter()
+            .zip(bundle.attrs.input_shapes.get(1))
+        {
+            let has_explicit_axes = (
+                bundle.attrs.dot_lhs_contracting_dims.is_empty(),
+                bundle.attrs.dot_rhs_contracting_dims.is_empty(),
+                bundle.attrs.dot_lhs_batch_dims.is_empty(),
+                bundle.attrs.dot_rhs_batch_dims.is_empty(),
+            ) != (true, true, true, true);
+            let out_dims_slice: &[i64] = bundle
+                .attrs
+                .output_shape
+                .as_ref()
+                .map_or(&[][..], |s| s.dims.as_slice());
+            if has_explicit_axes {
+                validate_dot_general_shape_contract(
+                    &lhs_sh.dims,
+                    &rhs_sh.dims,
+                    out_dims_slice,
+                    &bundle.attrs.dot_lhs_batch_dims,
+                    &bundle.attrs.dot_rhs_batch_dims,
+                    &bundle.attrs.dot_lhs_contracting_dims,
+                    &bundle.attrs.dot_rhs_contracting_dims,
+                )?;
+            } else if (has_dot_general_ast_op, out_dims_slice.is_empty()) == (true, false) {
+                let is_outer_product = (out_dims_slice.len()
+                    == lhs_sh.dims.len().saturating_add(rhs_sh.dims.len()))
+                    && lhs_sh
+                        .dims
+                        .iter()
+                        .chain(&rhs_sh.dims)
+                        .zip(out_dims_slice)
+                        .all(|(&a, &b)| (a == b, a.min(b) < 0) != (false, false));
+                let l_r = lhs_sh.dims.len();
+                let r_r = rhs_sh.dims.len();
+                let is_legacy_shorthand_dot = (l_r >= 2)
+                    && ((
+                        r_r,
+                        rhs_sh.dims.get(..r_r.saturating_sub(2)),
+                        lhs_sh.dims.get(l_r - 1),
+                        out_dims_slice.len(),
+                        out_dims_slice.get(..out_dims_slice.len().saturating_sub(2)),
+                        out_dims_slice.get(out_dims_slice.len().saturating_sub(2)),
+                        out_dims_slice.get(out_dims_slice.len().saturating_sub(1)),
+                    ) == (
+                        l_r,
+                        lhs_sh.dims.get(..l_r - 2),
+                        rhs_sh.dims.get(r_r.saturating_sub(2)),
+                        l_r,
+                        lhs_sh.dims.get(..l_r - 2),
+                        lhs_sh.dims.get(l_r - 2),
+                        rhs_sh.dims.get(r_r.saturating_sub(1)),
+                    ));
+                let is_rank1_inner_dot =
+                    (l_r, r_r, &lhs_sh.dims, out_dims_slice) == (1, 1, &rhs_sh.dims, &[1_i64][..]);
+                if (
+                    is_outer_product,
+                    is_legacy_shorthand_dot,
+                    is_rank1_inner_dot,
+                ) == (false, false, false)
+                {
+                    validate_dot_general_shape_contract(
+                        &lhs_sh.dims,
+                        &rhs_sh.dims,
+                        out_dims_slice,
+                        &bundle.attrs.dot_lhs_batch_dims,
+                        &bundle.attrs.dot_rhs_batch_dims,
+                        &bundle.attrs.dot_lhs_contracting_dims,
+                        &bundle.attrs.dot_rhs_contracting_dims,
+                    )?;
                 }
             }
         }

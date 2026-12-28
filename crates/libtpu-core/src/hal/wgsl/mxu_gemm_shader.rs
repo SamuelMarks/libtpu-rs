@@ -43,6 +43,18 @@ pub struct WgslGemmGeometry {
     pub k_depth: u32,
     /// Right-hand free column count `N` (`>= 1`).
     pub n_cols: u32,
+    /// Element stride between consecutive LHS batch slices.
+    pub lhs_batch_stride: u32,
+    /// Element stride between consecutive LHS logical rows (`M`).
+    pub lhs_row_stride: u32,
+    /// Element stride between consecutive LHS logical contracting columns (`K`).
+    pub lhs_col_stride: u32,
+    /// Element stride between consecutive RHS batch slices.
+    pub rhs_batch_stride: u32,
+    /// Element stride between consecutive RHS logical contracting rows (`K`).
+    pub rhs_row_stride: u32,
+    /// Element stride between consecutive RHS logical columns (`N`).
+    pub rhs_col_stride: u32,
     /// Left-hand operand [`ElementType`].
     pub lhs_dtype: ElementType,
     /// Right-hand operand [`ElementType`].
@@ -124,11 +136,65 @@ pub fn extract_gemm_geometry(
     let k_depth = dim_product(lhs_sh, &contract_lhs);
     let n_cols = dim_product(rhs_sh, &free_rhs);
 
+    let row_major_strides = |sh_opt: Option<&Shape>, rank: usize| -> Vec<u32> {
+        let Some(sh) = sh_opt else {
+            return vec![1_u32; rank];
+        };
+        let mut st = Vec::with_capacity(rank);
+        let mut cur = 1_u32;
+        for ax in (0..rank).rev() {
+            st.push(cur);
+            let dim_u32 = sh
+                .dims
+                .get(ax)
+                .copied()
+                .and_then(|v| u32::try_from(v.max(1)).ok())
+                .unwrap_or(1);
+            cur = cur.saturating_mul(dim_u32);
+        }
+        st.reverse();
+        st
+    };
+    let lhs_st = row_major_strides(lhs_sh, lhs_rank);
+    let rhs_st = row_major_strides(rhs_sh, rhs_rank);
+    let lhs_row_stride = free_lhs
+        .last()
+        .and_then(|&ax| lhs_st.get(ax).copied())
+        .unwrap_or(k_depth);
+    let lhs_col_stride = contract_lhs
+        .last()
+        .and_then(|&ax| lhs_st.get(ax).copied())
+        .unwrap_or(1);
+    let lhs_batch_stride = batch_axes_lhs
+        .last()
+        .and_then(|&ax| lhs_st.get(ax).copied())
+        .unwrap_or_else(|| m_rows.saturating_mul(k_depth));
+    let rhs_row_stride = contract_rhs
+        .last()
+        .and_then(|&ax| rhs_st.get(ax).copied())
+        .unwrap_or(n_cols);
+    let rhs_col_stride = free_rhs
+        .last()
+        .and_then(|&ax| rhs_st.get(ax).copied())
+        .unwrap_or(1);
+    let rhs_batch_stride = bundle
+        .attrs
+        .dot_rhs_batch_dims
+        .last()
+        .and_then(|&ax| rhs_st.get(ax).copied())
+        .unwrap_or_else(|| k_depth.saturating_mul(n_cols));
+
     Ok(WgslGemmGeometry {
         batch_count,
         m_rows,
         k_depth,
         n_cols,
+        lhs_batch_stride,
+        lhs_row_stride,
+        lhs_col_stride,
+        rhs_batch_stride,
+        rhs_row_stride,
+        rhs_col_stride,
         lhs_dtype,
         rhs_dtype,
         out_dtype,
@@ -278,6 +344,12 @@ const BATCH_COUNT: u32 = {batch}u;
 const M_ROWS: u32 = {m}u;
 const K_DEPTH: u32 = {k}u;
 const N_COLS: u32 = {n}u;
+const LHS_BATCH_STRIDE: u32 = {lbs}u;
+const LHS_ROW_STRIDE: u32 = {lrs}u;
+const LHS_COL_STRIDE: u32 = {lcs}u;
+const RHS_BATCH_STRIDE: u32 = {rbs}u;
+const RHS_ROW_STRIDE: u32 = {rrs}u;
+const RHS_COL_STRIDE: u32 = {rcs}u;
 
 var<workgroup> vmem_a: array<f32, 1024>;
 var<workgroup> vmem_b: array<f32, 1024>;
@@ -306,7 +378,7 @@ fn {entry_point}(
             let gr = tile_row0 + ar;
             let gk = k_base + ak;
             if (batch_idx < BATCH_COUNT && gr < M_ROWS && gk < K_DEPTH) {{
-                let a_idx = (batch_idx * M_ROWS + gr) * K_DEPTH + gk;
+                let a_idx = batch_idx * LHS_BATCH_STRIDE + gr * LHS_ROW_STRIDE + gk * LHS_COL_STRIDE;
                 vmem_a[slot] = {lhs_val};
             }} else {{
                 vmem_a[slot] = 0.0;
@@ -317,7 +389,7 @@ fn {entry_point}(
             let gbk = k_base + bk;
             let gbc = tile_col0 + bc;
             if (batch_idx < BATCH_COUNT && gbk < K_DEPTH && gbc < N_COLS) {{
-                let b_idx = (batch_idx * K_DEPTH + gbk) * N_COLS + gbc;
+                let b_idx = batch_idx * RHS_BATCH_STRIDE + gbk * RHS_ROW_STRIDE + gbc * RHS_COL_STRIDE;
                 vmem_b[slot] = {rhs_val};
             }} else {{
                 vmem_b[slot] = 0.0;
@@ -362,6 +434,12 @@ fn {entry_point}(
         m = geom.m_rows,
         k = geom.k_depth,
         n = geom.n_cols,
+        lbs = geom.lhs_batch_stride,
+        lrs = geom.lhs_row_stride,
+        lcs = geom.lhs_col_stride,
+        rbs = geom.rhs_batch_stride,
+        rrs = geom.rhs_row_stride,
+        rcs = geom.rhs_col_stride,
     );
 
     let wg = WgslWorkgroupSize::TILED_MXU_16X16;
@@ -452,6 +530,12 @@ const BATCH_COUNT: u32 = {batch}u;
 const M_ROWS: u32 = {m}u;
 const K_DEPTH: u32 = {k}u;
 const N_COLS: u32 = {n}u;
+const LHS_BATCH_STRIDE: u32 = {lbs}u;
+const LHS_ROW_STRIDE: u32 = {lrs}u;
+const LHS_COL_STRIDE: u32 = {lcs}u;
+const RHS_BATCH_STRIDE: u32 = {rbs}u;
+const RHS_ROW_STRIDE: u32 = {rrs}u;
+const RHS_COL_STRIDE: u32 = {rcs}u;
 
 var<workgroup> skinny_a_cache: array<f32, 256>;
 
@@ -471,7 +555,7 @@ fn {entry_point}(
         let k_off = kb * 64u + lid.x;
         let cache_slot = lid.y * 64u + lid.x;
         if (batch_idx < BATCH_COUNT && row_idx < M_ROWS && k_off < K_DEPTH) {{
-            let a_idx = (batch_idx * M_ROWS + row_idx) * K_DEPTH + k_off;
+            let a_idx = batch_idx * LHS_BATCH_STRIDE + row_idx * LHS_ROW_STRIDE + k_off * LHS_COL_STRIDE;
             skinny_a_cache[cache_slot] = {lhs_val};
         }} else {{
             skinny_a_cache[cache_slot] = 0.0;
@@ -482,7 +566,7 @@ fn {entry_point}(
         if (batch_idx < BATCH_COUNT && row_idx < M_ROWS && col_idx < N_COLS) {{
             let kk_lim = min(64u, K_DEPTH - kb * 64u);
             for (var kk: u32 = 0u; kk < kk_lim; kk = kk + 1u) {{
-                let b_idx = (batch_idx * K_DEPTH + (kb * 64u + kk)) * N_COLS + col_idx;
+                let b_idx = batch_idx * RHS_BATCH_STRIDE + (kb * 64u + kk) * RHS_ROW_STRIDE + col_idx * RHS_COL_STRIDE;
                 acc_val = fma(skinny_a_cache[lid.y * 64u + kk], {rhs_val}, acc_val);
             }}
         }}
@@ -499,6 +583,12 @@ fn {entry_point}(
         m = geom.m_rows,
         k = geom.k_depth,
         n = geom.n_cols,
+        lbs = geom.lhs_batch_stride,
+        lrs = geom.lhs_row_stride,
+        lcs = geom.lhs_col_stride,
+        rbs = geom.rhs_batch_stride,
+        rrs = geom.rhs_row_stride,
+        rcs = geom.rhs_col_stride,
     );
 
     let wg = WgslWorkgroupSize { x: 64, y: 4, z: 1 };

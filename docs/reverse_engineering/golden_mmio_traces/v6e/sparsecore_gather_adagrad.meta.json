@@ -1,0 +1,1 @@
+{"workload": "sparsecore_gather_adagrad", "device_count": 4, "device_kind": "TPU v6 lite", "serialized_bytes": 326762}

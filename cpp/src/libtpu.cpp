@@ -868,6 +868,28 @@ ExecutionBackend Client::execution_backend() const noexcept {
   return static_cast<ExecutionBackend>(raw_prov);
 }
 
+PciAttachment Client::pci_attachment() const noexcept {
+  if (handle_ == nullptr) {
+    return PciAttachment::OfflineUnattached;
+  }
+  uint8_t raw_att = 0U;
+  LibTpuCStatus st = libtpu_rs_query_pci_attachment(handle_, &raw_att);
+  libtpu_rs_status_free(st);
+  return static_cast<PciAttachment>(raw_att);
+}
+
+ComputeProvenance
+Client::compute_provenance(uint32_t device_id) const noexcept {
+  if (handle_ == nullptr) {
+    return ComputeProvenance::HostCpuSimdRuntime;
+  }
+  uint8_t raw_prov = 0U;
+  LibTpuCStatus st =
+      libtpu_rs_query_compute_provenance(handle_, device_id, &raw_prov);
+  libtpu_rs_status_free(st);
+  return static_cast<ComputeProvenance>(raw_prov);
+}
+
 Result<HostSimdCapabilities> Client::host_simd_capabilities() const noexcept {
   if (handle_ == nullptr) {
     return Result<HostSimdCapabilities>(

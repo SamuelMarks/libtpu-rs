@@ -43,8 +43,10 @@ impl VhloVersion {
     pub const V1_6_0: Self = Self::new(1, 6, 0);
     /// `v1.9.0` introducing `result_accuracy_v1` transcendental `*_v2` ops (`exp_v2`, `log_v2`, `tanh_v2`, etc.).
     pub const V1_9_0: Self = Self::new(1, 9, 0);
+    /// `v1.11.0` introducing `vhlo.dot_general_v3` (`block_scaling_config`, `sparsity_config`, `ext_operands`).
+    pub const V1_11_0: Self = Self::new(1, 11, 0);
     /// Current target `vhlo` version (`v1.11.0`).
-    pub const CURRENT: Self = Self::new(1, 11, 0);
+    pub const CURRENT: Self = Self::V1_11_0;
     /// Upstream `libtpu==0.0.54` (`PJRT_Api` `v0.119`) advertised `stablehlo_current_version` (`v1.27.1`).
     pub const V1_27_1: Self = Self::new(1, 27, 1);
 
@@ -694,7 +696,7 @@ impl VhloCustomType {
 ///
 mod attr_codec;
 pub use self::attr_codec::*;
-/// 140-op `VHLO_OP_SPECS` version registry, `vhlo <-> stablehlo` passes, and portable artifacts.
+/// 141-op `VHLO_OP_SPECS` version registry, `vhlo <-> stablehlo` passes, and portable artifacts.
 ///
 mod op_version_table;
 pub use self::op_version_table::*;

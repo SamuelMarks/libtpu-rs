@@ -22,6 +22,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
+sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
+
+from scripts._mmio_sigsegv_tracer import (  # noqa: E402
+    generate_ld_preload_mmio_tracer_c_source as _generate_upgraded_mmio_tracer_c,
+)
+from scripts._mmio_sigsegv_tracer import (  # noqa: E402
+    load_dma_snapshot_manifest,
+)
+
 TPU_ORACLE_TOPOLOGIES: tuple[tuple[str, str], ...] = (
     ("v2", "TPU v2:2x2"),
     ("v3", "TPU v3:2x2"),
@@ -1259,307 +1268,12 @@ def run_differential_corpus(
 
 
 def generate_ld_preload_mmio_tracer_c_source() -> str:
-    """Generates the C11 `LD_PRELOAD` + `userfaultfd`/`SIGSEGV` MMIO & `ioctl` tracer source.
-
-    Hooks `/dev/vfio/*` and `/dev/accel0..N` `open`, `openat`, `close`, `fcntl`, `ioctl`
-    (capturing `VFIO_GROUP_GET_DEVICE_FD` child FDs, `VFIO_DEVICE_GET_REGION_INFO` BAR0/BAR2
-    offsets, `VFIO_IOMMU_MAP_DMA`, `VFIO_DEVICE_SET_IRQS`, and `GASKET_IOCTL_*`), `mmap`/`mmap64`
-    (`BAR0` at `0x0` or VFIO region `0`, `BAR2` at `0x10000000L` or VFIO region `2`), `munmap`,
-    `eventfd`/`eventfd2`, `poll`/`epoll_wait`, and optional `LIBTPU_TRACE_MMIO_SIGSEGV=1`
-    `SIGSEGV` / `userfaultfd` shadow aperture traps capturing ordered BAR0/BAR2 CSR reads/writes.
+    """Generates the C11 `LD_PRELOAD` + `mprotect`/`SIGSEGV` MMIO & DMA payload tracer source.
 
     Returns:
         Complete C11 source string compilable with `cc -O2 -std=c11 -shared -fPIC -ldl -pthread`.
     """
-    nl = chr(10)
-    bs = chr(92)
-    lines = [
-        "/* SPDX-License-Identifier: Apache-2.0 */",
-        "#define _GNU_SOURCE",
-        "#include <dlfcn.h>",
-        "#include <fcntl.h>",
-        "#include <linux/userfaultfd.h>",
-        "#include <poll.h>",
-        "#include <signal.h>",
-        "#include <stdarg.h>",
-        "#include <stdatomic.h>",
-        "#include <stdint.h>",
-        "#include <stdio.h>",
-        "#include <stdlib.h>",
-        "#include <string.h>",
-        "#include <sys/epoll.h>",
-        "#include <sys/ioctl.h>",
-        "#include <sys/mman.h>",
-        "#include <sys/syscall.h>",
-        "#include <unistd.h>",
-        "",
-        "struct ltpu_vfio_region_info {",
-        "  uint32_t argsz;",
-        "  uint32_t flags;",
-        "  uint32_t index;",
-        "  uint32_t cap_offset;",
-        "  uint64_t size;",
-        "  uint64_t offset;",
-        "};",
-        "",
-        "struct ltpu_vfio_dma_map {",
-        "  uint32_t argsz;",
-        "  uint32_t flags;",
-        "  uint64_t vaddr;",
-        "  uint64_t iova;",
-        "  uint64_t size;",
-        "};",
-        "",
-        "static atomic_ullong g_seq = 0;",
-        "static int g_trace_out_fd = -2;",
-        "static uint8_t g_traced_fds[1024];",
-        "static uint64_t g_vfio_bar0_off[1024];",
-        "static uint64_t g_vfio_bar0_sz[1024];",
-        "static uint64_t g_vfio_bar2_off[1024];",
-        "static uint64_t g_vfio_bar2_sz[1024];",
-        "static uintptr_t g_bar0_base = 0;",
-        "static size_t g_bar0_len = 0;",
-        "static uintptr_t g_bar2_base = 0;",
-        "static size_t g_bar2_len = 0;",
-        "static int g_sigsegv_armed = 0;",
-        "",
-        "static int resolve_trace_fd(void) {",
-        "  if (g_trace_out_fd != -2) return g_trace_out_fd;",
-        '  const char *out_path = getenv("LIBTPU_TRACE_OUT");',
-        "  if (!out_path || !out_path[0]) {",
-        "    g_trace_out_fd = STDERR_FILENO; return g_trace_out_fd;",
-        "  }",
-        '  int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");',
-        "  int flg = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;",
-        "  int fd = real_open ? real_open(out_path, flg, 0644) : -1;",
-        "  g_trace_out_fd = (fd >= 0) ? fd : STDERR_FILENO;",
-        "  return g_trace_out_fd;",
-        "}",
-        "",
-        "static void emit_trace("
-        "const char *kind, int fd_or_bar, unsigned long off, unsigned long val) {",
-        "  unsigned long long seq = atomic_fetch_add(&g_seq, 1ULL) + 1ULL;",
-        "  char buf[256];",
-        f'  int n = snprintf(buf, sizeof(buf), "{{{bs}"seq{bs}":%llu,{bs}"kind{bs}":{bs}"%s{bs}",'
-        f'{bs}"fd_or_bar{bs}":%d,{bs}"offset_or_cmd{bs}":%lu,'
-        f'{bs}"value_or_size{bs}":%lu}}{bs}n", seq, kind, fd_or_bar, off, val);',
-        "  if (n > 0) {",
-        "    int out_fd = resolve_trace_fd();",
-        "    size_t wn = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1);",
-        "    ssize_t _w = write(out_fd, buf, wn);",
-        "    (void)_w;",
-        "  }",
-        "}",
-        "",
-        "static int is_tpu_dev_path(const char *p) {",
-        "  if (!p) return 0;",
-        '  return (strncmp(p, "/dev/accel", 10) == 0 || '
-        'strncmp(p, "/dev/vfio/", 10) == 0) ? 1 : 0;',
-        "}",
-        "",
-        "static int probe_reset_on_open(int accel_idx) {",
-        "  char sys_path[128];",
-        "  snprintf(sys_path, sizeof(sys_path), "
-        '"/sys/class/accel/accel%d/device/reset_on_open", accel_idx);',
-        '  int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");',
-        '  int (*real_close)(int) = dlsym(RTLD_NEXT, "close");',
-        "  if (!real_open || !real_close) return 0;",
-        "  int sfd = real_open(sys_path, O_RDONLY);",
-        "  if (sfd < 0) return 0;",
-        "  char ch = '0';",
-        "  ssize_t n = read(sfd, &ch, 1);",
-        "  real_close(sfd);",
-        "  return (n == 1 && ch == '1') ? 1 : 0;",
-        "}",
-        "",
-        "static void mmio_sigsegv_handler(int sig, siginfo_t *info, void *ucontext) {",
-        "  (void)sig; (void)ucontext;",
-        "  uintptr_t fault = (uintptr_t)info->si_addr;",
-        "  int bar = -1;",
-        "  uintptr_t base = 0;",
-        "  if (g_bar0_len > 0 && fault >= g_bar0_base && fault < g_bar0_base + g_bar0_len) {",
-        "    bar = 0; base = g_bar0_base;",
-        "  } else if ("
-        "g_bar2_len > 0 && fault >= g_bar2_base && fault < g_bar2_base + g_bar2_len) {",
-        "    bar = 2; base = g_bar2_base;",
-        "  }",
-        "  if (bar >= 0) {",
-        "    uintptr_t page = fault & ~(uintptr_t)0xFFFULL;",
-        "    mprotect((void *)page, 4096, PROT_READ | PROT_WRITE);",
-        "    uint64_t word = *(volatile uint64_t *)(fault & ~(uintptr_t)0x7ULL);",
-        '    emit_trace("mmio_read", bar, (unsigned long)(fault - base), (unsigned long)word);',
-        "  }",
-        "}",
-        "",
-        "static int init_userfaultfd_or_sigsegv(void) {",
-        '  const char *en = getenv("LIBTPU_TRACE_MMIO_SIGSEGV");',
-        "  if (!en || en[0] != '1') return -1;",
-        "  if (g_sigsegv_armed) return 0;",
-        "  g_sigsegv_armed = 1;",
-        "  int uffd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);",
-        "  struct sigaction sa;",
-        "  memset(&sa, 0, sizeof(sa));",
-        "  sa.sa_sigaction = mmio_sigsegv_handler;",
-        "  sa.sa_flags = SA_SIGINFO;",
-        "  sigaction(SIGSEGV, &sa, NULL);",
-        "  return uffd;",
-        "}",
-        "",
-        "static void register_opened_tpu_fd(const char *pathname, int flags, int fd) {",
-        "  if (fd >= 0 && fd < 1024 && is_tpu_dev_path(pathname)) {",
-        "    g_traced_fds[fd] = 1;",
-        "    int idx = (pathname[9] == 'l') ? (pathname[10] - '0') : 0;",
-        "    int rst = (pathname[9] == 'l' && idx >= 0) ? probe_reset_on_open(idx) : 0;",
-        "    (void)init_userfaultfd_or_sigsegv();",
-        '    emit_trace("open", fd, (unsigned long)flags, (unsigned long)rst);',
-        "  }",
-        "}",
-        "",
-        "int open(const char *pathname, int flags, ...) {",
-        "  mode_t mode = 0;",
-        "  if (flags & O_CREAT) {",
-        "    va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);",
-        "  }",
-        '  int (*real_fn)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");',
-        "  int fd = real_fn(pathname, flags, mode);",
-        "  register_opened_tpu_fd(pathname, flags, fd);",
-        "  return fd;",
-        "}",
-        "",
-        "int openat(int dirfd, const char *pathname, int flags, ...) {",
-        "  mode_t mode = 0;",
-        "  if (flags & O_CREAT) {",
-        "    va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);",
-        "  }",
-        '  int (*real_fn)(int, const char *, int, ...) = dlsym(RTLD_NEXT, "openat");',
-        "  int fd = real_fn(dirfd, pathname, flags, mode);",
-        "  register_opened_tpu_fd(pathname, flags, fd);",
-        "  return fd;",
-        "}",
-        "",
-        "int close(int fd) {",
-        '  int (*real_fn)(int) = dlsym(RTLD_NEXT, "close");',
-        "  if (fd >= 0 && fd < 1024 && g_traced_fds[fd]) {",
-        "    g_traced_fds[fd] = 0;",
-        '    emit_trace("close", fd, 0UL, 0UL);',
-        "  }",
-        "  return real_fn(fd);",
-        "}",
-        "",
-        "int fcntl(int fd, int cmd, ...) {",
-        "  va_list ap; va_start(ap, cmd);",
-        "  unsigned long arg = va_arg(ap, unsigned long); va_end(ap);",
-        '  int (*real_fn)(int, int, ...) = dlsym(RTLD_NEXT, "fcntl");',
-        "  if (fd >= 0 && fd < 1024 && g_traced_fds[fd]) {",
-        '    emit_trace("fcntl", fd, (unsigned long)cmd, arg);',
-        "  }",
-        "  return real_fn(fd, cmd, arg);",
-        "}",
-        "",
-        "int eventfd(unsigned int initval, int flags) {",
-        '  int (*real_fn)(unsigned int, int) = dlsym(RTLD_NEXT, "eventfd");',
-        "  int efd = real_fn(initval, flags);",
-        "  if (efd >= 0 && efd < 1024) {",
-        "    g_traced_fds[efd] = 2;",
-        '    emit_trace("eventfd2", efd, (unsigned long)flags, (unsigned long)initval);',
-        "  }",
-        "  return efd;",
-        "}",
-        "",
-        "int ioctl(int fd, unsigned long request, ...) {",
-        "  va_list ap; va_start(ap, request); void *argp = va_arg(ap, void *); va_end(ap);",
-        '  int (*real_fn)(int, unsigned long, void *) = dlsym(RTLD_NEXT, "ioctl");',
-        "  int rc = real_fn(fd, request, argp);",
-        "  unsigned long magic = (request >> 8) & 0xFFUL;",
-        "  int tracked = (fd >= 0 && fd < 1024 && g_traced_fds[fd] == 1);",
-        "  if (magic == 0xDCUL || magic == 0x3BUL || tracked) {",
-        "    unsigned long val = (rc >= 0) ? (unsigned long)rc : 0UL;",
-        "    if (request == 0x3B6AUL && rc >= 0 && rc < 1024) {",
-        "      g_traced_fds[rc] = 1;",
-        "      val = (unsigned long)rc;",
-        "    } else if (request == 0x3B6CUL && rc == 0 && argp && fd >= 0 && fd < 1024) {",
-        "      struct ltpu_vfio_region_info *ri = (struct ltpu_vfio_region_info *)argp;",
-        "      if (ri->index == 0U) {",
-        "        g_vfio_bar0_off[fd] = ri->offset; g_vfio_bar0_sz[fd] = ri->size;",
-        "      }",
-        "      if (ri->index == 2U) {",
-        "        g_vfio_bar2_off[fd] = ri->offset; g_vfio_bar2_sz[fd] = ri->size;",
-        "      }",
-        "      val = (unsigned long)ri->size;",
-        "    } else if (request == 0x3B71UL && rc == 0 && argp) {",
-        "      struct ltpu_vfio_dma_map *dm = (struct ltpu_vfio_dma_map *)argp;",
-        "      val = (unsigned long)dm->size;",
-        "    }",
-        '    emit_trace("ioctl", fd, request, val);',
-        "  }",
-        "  return rc;",
-        "}",
-        "",
-        "static void track_bar_mmap(void *mapped, size_t length, int fd, off_t offset) {",
-        "  if (mapped == MAP_FAILED || fd < 0 || fd >= 1024 || g_traced_fds[fd] != 1) return;",
-        "  int is_bar0 = (offset == 0) || "
-        "(g_vfio_bar0_sz[fd] > 0 && (uint64_t)offset == g_vfio_bar0_off[fd]);",
-        "  int is_bar2 = (offset == 0x10000000L) || "
-        "(g_vfio_bar2_sz[fd] > 0 && (uint64_t)offset == g_vfio_bar2_off[fd]);",
-        "  if (is_bar0) {",
-        "    g_bar0_base = (uintptr_t)mapped; g_bar0_len = length;",
-        "    if (g_sigsegv_armed && length >= 4096) {",
-        "      mprotect(mapped, length < 65536 ? length : 65536, PROT_NONE);",
-        "    }",
-        "  }",
-        "  if (is_bar2) {",
-        "    g_bar2_base = (uintptr_t)mapped; g_bar2_len = length;",
-        "  }",
-        "  unsigned long off_u = is_bar2 ? 0x10000000UL : (is_bar0 ? 0UL : (unsigned long)offset);",
-        '  emit_trace("mmap", fd, off_u, (unsigned long)length);',
-        "}",
-        "",
-        "void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {",
-        '  void *(*real_fn)(void *, size_t, int, int, int, off_t) = dlsym(RTLD_NEXT, "mmap");',
-        "  void *mapped = real_fn(addr, length, prot, flags, fd, offset);",
-        "  track_bar_mmap(mapped, length, fd, offset);",
-        "  return mapped;",
-        "}",
-        "",
-        "void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {",
-        '  void *(*real_fn)(void *, size_t, int, int, int, off_t) = dlsym(RTLD_NEXT, "mmap64");',
-        '  if (!real_fn) real_fn = dlsym(RTLD_NEXT, "mmap");',
-        "  void *mapped = real_fn(addr, length, prot, flags, fd, offset);",
-        "  track_bar_mmap(mapped, length, fd, offset);",
-        "  return mapped;",
-        "}",
-        "",
-        "int munmap(void *addr, size_t length) {",
-        '  int (*real_fn)(void *, size_t) = dlsym(RTLD_NEXT, "munmap");',
-        "  uintptr_t u = (uintptr_t)addr;",
-        "  if ((g_bar0_len > 0 && u == g_bar0_base) || (g_bar2_len > 0 && u == g_bar2_base)) {",
-        '    emit_trace("munmap", (u == g_bar2_base) ? 2 : 0, '
-        "(unsigned long)u, (unsigned long)length);",
-        "  }",
-        "  return real_fn(addr, length);",
-        "}",
-        "",
-        "int poll(struct pollfd *fds, nfds_t nfds, int timeout) {",
-        '  int (*real_fn)(struct pollfd *, nfds_t, int) = dlsym(RTLD_NEXT, "poll");',
-        "  int rc = real_fn(fds, nfds, timeout);",
-        "  if (fds && nfds > 0 && fds[0].fd >= 0 && fds[0].fd < 1024 && g_traced_fds[fds[0].fd]) {",
-        "    unsigned long t_u = (unsigned long)(timeout >= 0 ? timeout : 0);",
-        '    emit_trace("poll", fds[0].fd, t_u, (unsigned long)(rc >= 0 ? rc : 0));',
-        "  }",
-        "  return rc;",
-        "}",
-        "",
-        "int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout) {",
-        '  int (*real_fn)(int, struct epoll_event *, int, int) = dlsym(RTLD_NEXT, "epoll_wait");',
-        "  int rc = real_fn(epfd, events, maxevents, timeout);",
-        "  if (rc > 0 && events && g_seq > 0 && g_seq < 512) {",
-        "    unsigned long t_u = (unsigned long)(timeout >= 0 ? timeout : 0);",
-        '    emit_trace("epoll_wait", epfd, t_u, (unsigned long)rc);',
-        "  }",
-        "  return rc;",
-        "}",
-    ]
-    return nl.join(lines) + nl
+    return _generate_upgraded_mmio_tracer_c()
 
 
 def _normalize_csr_gen_key(generation: str) -> str:
@@ -2471,8 +2185,11 @@ def run_live_reference_workload_traces(
         meta_p = artifacts_dir / f"{wname}.meta.json"
         imem_p = artifacts_dir / f"{wname}.imem.bin"
         cmem_p = artifacts_dir / f"{wname}.cmem.bin"
+        dma_snap_p = artifacts_dir / f"{wname}.dma_arenas.json"
         if jsonl_p.exists():
             jsonl_p.unlink()
+        if dma_snap_p.exists():
+            dma_snap_p.unlink()
 
         run_env = dict(env_root)
         existing_preload = run_env.get("LD_PRELOAD", "").strip()
@@ -2480,8 +2197,8 @@ def run_live_reference_workload_traces(
             f"{tracer_so}:{existing_preload}" if existing_preload else str(tracer_so)
         )
         run_env["LIBTPU_TRACE_OUT"] = str(jsonl_p)
-        if idx == 0:
-            run_env.setdefault("LIBTPU_TRACE_MMIO_SIGSEGV", "0")
+        run_env["LIBTPU_TRACE_DMA_SNAPSHOT_OUT"] = str(dma_snap_p)
+        run_env.setdefault("LIBTPU_TRACE_MMIO_SIGSEGV", "1")
 
         w_rc = subprocess_runner(
             [py_bin, str(worker_py), wname, str(exec_p), str(meta_p)],
@@ -2506,6 +2223,7 @@ def run_live_reference_workload_traces(
             imem_p.write_bytes(imem_bytes)
         if cmem_bytes:
             cmem_p.write_bytes(cmem_bytes)
+        dma_arenas = load_dma_snapshot_manifest(dma_snap_p)
         meta_obj: dict[str, object] = (
             json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
         )
@@ -2520,9 +2238,18 @@ def run_live_reference_workload_traces(
                 "imem_code_bytes": len(imem_bytes),
                 "imem_code_sha256": hashlib.sha256(imem_bytes).hexdigest() if imem_bytes else "",
                 "cmem_data_bytes": len(cmem_bytes),
+                "cmem_data_sha256": hashlib.sha256(cmem_bytes).hexdigest() if cmem_bytes else "",
+                "dma_arena_snapshot_count": len(dma_arenas),
+                "dma_arenas": dma_arenas,
                 "metadata": meta_obj,
             }
         )
+
+    manifest_out = artifacts_dir / "workload_manifest.json"
+    manifest_out.write_text(
+        json.dumps({"generation": norm, "workloads": workload_summaries}, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     transitions = symbolize_sequencer_trace(norm, combined_events, csr_lookup=csr_lookup)
     return {

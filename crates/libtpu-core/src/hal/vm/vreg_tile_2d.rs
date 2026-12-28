@@ -397,6 +397,7 @@ impl TpuCoreVmState {
     /// * `bundle` - Architectural VLIW [`crate::compiler::LloBundle`] to execute.
     #[allow(clippy::too_many_lines)]
     pub fn step_vliw_bundle(&mut self, bundle: &crate::compiler::LloBundle) {
+        record_host_vm_bundle_executions(1);
         let s0 = bundle.scalar_slot();
         let v0 = bundle.vector_slot();
         let m0 = bundle.matrix_slot();

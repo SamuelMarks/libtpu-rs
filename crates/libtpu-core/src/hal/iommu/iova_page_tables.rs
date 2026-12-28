@@ -484,11 +484,13 @@ pub struct VfioChipSession {
     pub device_fd: crate::types::VfioDeviceFd,
     /// Updated 16-bit `PCI_COMMAND` register value after enabling `MEMORY_SPACE | BUS_MASTER`.
     pub pci_command_reg: crate::types::PcieCommandRegFlags,
-    /// Mapped physical `BAR0` MMIO aperture (`4 GiB` on `v5e`/`v6e`, `64 MiB` on `v4`/`v5p`).
+    /// Full `0..num_regions` `VFIO_DEVICE_GET_REGION_INFO` descriptor table queried during attach.
+    pub region_descriptors: Vec<VfioRegionInfoIoctl>,
+    /// Mapped physical `BAR0` MMIO aperture (`4 GiB` on `v5e`/`v5p`/`v6e`, `64 MiB` on `v4`).
     pub bar0_aperture: MappedBarAperture,
-    /// Optional mapped physical `BAR2` MMIO aperture (when `BAR2` size `> 0`).
+    /// Optional mapped physical `BAR2` MMIO aperture (`0` B / `None` on `v5e`/`v5p`/`v6e`).
     pub bar2_aperture: Option<MappedBarAperture>,
-    /// Optional mapped physical `BAR4` MMIO aperture (`16 MiB` on `v5e`/`v6e`).
+    /// Optional mapped physical `BAR4` MMIO aperture (`16 MiB` HIB/PCIe management on `v5e`/`v5p`/`v6e`).
     pub bar4_aperture: Option<MappedBarAperture>,
     /// Registered non-blocking MSI-X `(MsixVectorIndex, EventFdHandle)` descriptors.
     pub msix_eventfds: Vec<(crate::types::MsixVectorIndex, crate::types::EventFdHandle)>,
@@ -847,34 +849,69 @@ impl VfioChipSession {
             Ok(r)
         };
 
-        let bar0_info = match query_region(VfioRegionIndex::BAR0) {
-            Ok(r) => r,
-            Err(e) => {
-                cleanup_device(&*syscalls);
-                return Err(e);
-            }
+        let region_limit = dev_info.num_regions.min(9);
+        let mut region_descriptors = Vec::with_capacity(usize::try_from(region_limit).unwrap_or(9));
+        let mut bar0_info = VfioRegionInfoIoctl {
+            argsz: 32,
+            flags: 0,
+            index: 0,
+            cap_offset: 0,
+            size: 0,
+            offset: 0,
         };
-        let bar2_info = match query_region(VfioRegionIndex::BAR2) {
-            Ok(r) => r,
-            Err(e) => {
-                cleanup_device(&*syscalls);
-                return Err(e);
-            }
+        let mut bar2_info = VfioRegionInfoIoctl {
+            argsz: 32,
+            flags: 0,
+            index: 2,
+            cap_offset: 0,
+            size: 0,
+            offset: 0,
         };
-        let bar4_info = match query_region(VfioRegionIndex::BAR4) {
-            Ok(r) => r,
-            Err(e) => {
-                cleanup_device(&*syscalls);
-                return Err(e);
-            }
+        let mut bar4_info = VfioRegionInfoIoctl {
+            argsz: 32,
+            flags: 0,
+            index: 4,
+            cap_offset: 0,
+            size: 0,
+            offset: 0,
         };
-        let cfg_info = match query_region(VfioRegionIndex::PCI_CONFIG) {
-            Ok(r) => r,
-            Err(e) => {
-                cleanup_device(&*syscalls);
-                return Err(e);
-            }
+        let mut cfg_info = VfioRegionInfoIoctl {
+            argsz: 32,
+            flags: 0,
+            index: 7,
+            cap_offset: 0,
+            size: 0,
+            offset: 0,
         };
+        for reg_idx in 0..region_limit {
+            let is_mandatory = matches!(reg_idx, 0 | 2 | 4 | 7);
+            match query_region(VfioRegionIndex(reg_idx)) {
+                Ok(r) => {
+                    match reg_idx {
+                        0 => bar0_info = r,
+                        2 => bar2_info = r,
+                        4 => bar4_info = r,
+                        7 => cfg_info = r,
+                        _ => {}
+                    }
+                    region_descriptors.push(r);
+                }
+                Err(e) if is_mandatory => {
+                    cleanup_device(&*syscalls);
+                    return Err(e);
+                }
+                Err(_) => {
+                    region_descriptors.push(VfioRegionInfoIoctl {
+                        argsz: 32,
+                        flags: 0,
+                        index: reg_idx,
+                        cap_offset: 0,
+                        size: 0,
+                        offset: 0,
+                    });
+                }
+            }
+        }
 
         // Enable PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER at PCI config offset 0x04.
         let cmd_off = cfg_info.offset.saturating_add(PCI_CONFIG_COMMAND_OFFSET);
@@ -974,14 +1011,29 @@ impl VfioChipSession {
         let bar4_aperture =
             if bar4_info.size > 0 && (bar4_info.flags & VFIO_REGION_INFO_FLAG_MMAP) != 0 {
                 let bar4_len = ByteSize(usize::try_from(bar4_info.size).unwrap_or(65_536));
-                syscalls
-                    .mmap_device_region(
-                        FileDescriptor(device_fd.as_raw_fd()),
-                        4,
-                        bar4_len,
-                        bar4_info.offset,
-                    )
-                    .ok()
+                match syscalls.mmap_device_region(
+                    FileDescriptor(device_fd.as_raw_fd()),
+                    4,
+                    bar4_len,
+                    bar4_info.offset,
+                ) {
+                    Ok(ap) => Some(ap),
+                    Err(err) => {
+                        if let Some(ap2) = bar2_aperture {
+                            let _ = syscalls.munmap_device_region(ap2);
+                        }
+                        let _ = syscalls.munmap_device_region(bar0_aperture);
+                        cleanup_device(&*syscalls);
+                        return Err(LibTpuError::vfio_region_map_error(
+                            spec.chip_ordinal,
+                            VfioRegionIndex::BAR4.0,
+                            bar4_info.offset,
+                            bar4_info.size,
+                            Some(12),
+                            format!("BAR4 mmap failed: {err}"),
+                        ));
+                    }
+                }
             } else {
                 None
             };
@@ -1083,6 +1135,7 @@ impl VfioChipSession {
             group_fd,
             device_fd,
             pci_command_reg: target_flags,
+            region_descriptors,
             bar0_aperture,
             bar2_aperture,
             bar4_aperture,
@@ -1189,6 +1242,72 @@ impl VfioChipSession {
             self.bar2_aperture,
             self.bar4_aperture,
         )
+    }
+
+    /// Reads an aligned 64-bit `DeepSea` GCSR word from the `4 GiB` `BAR0` aperture (`v5e`/`v5p`/`v6e`).
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Validated [`crate::types::VfioBar0Offset64`] inside `[0, 4 GiB)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if `offset` exceeds `self.bar0_aperture.size` or is unaligned.
+    pub fn read_bar0_gcsr_u64(&self, offset: crate::types::VfioBar0Offset64) -> LibTpuResult<u64> {
+        self.physical_mmio_transport()
+            .read_gcsr_u64(0, crate::types::MmioOffset(offset.0))
+    }
+
+    /// Writes an aligned 64-bit `DeepSea` GCSR word into the `4 GiB` `BAR0` aperture (`v5e`/`v5p`/`v6e`).
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Validated [`crate::types::VfioBar0Offset64`] inside `[0, 4 GiB)`.
+    /// * `value` - 64-bit GCSR register word to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if `offset` exceeds `self.bar0_aperture.size`, is read-only, or is unaligned.
+    pub fn write_bar0_gcsr_u64(
+        &self,
+        offset: crate::types::VfioBar0Offset64,
+        value: u64,
+    ) -> LibTpuResult<()> {
+        self.physical_mmio_transport()
+            .write_gcsr_u64(0, crate::types::MmioOffset(offset.0), value)
+    }
+
+    /// Reads an aligned 64-bit HIB/PCIe management CSR word from the `16 MiB` `BAR4` aperture (`v5e`/`v5p`/`v6e`).
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Validated [`crate::types::VfioBar4Offset64`] inside `[0, 16 MiB)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if `BAR4` is unmapped, out of bounds, or unaligned.
+    pub fn read_bar4_hib_u64(&self, offset: crate::types::VfioBar4Offset64) -> LibTpuResult<u64> {
+        self.physical_mmio_transport()
+            .read_gcsr_u64(4, crate::types::MmioOffset(offset.0))
+    }
+
+    /// Writes an aligned 64-bit HIB/PCIe management CSR word into the `16 MiB` `BAR4` aperture (`v5e`/`v5p`/`v6e`).
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Validated [`crate::types::VfioBar4Offset64`] inside `[0, 16 MiB)`.
+    /// * `value` - 64-bit HIB/PCIe register word to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if `BAR4` is unmapped, read-only, out of bounds, or unaligned.
+    pub fn write_bar4_hib_u64(
+        &self,
+        offset: crate::types::VfioBar4Offset64,
+        value: u64,
+    ) -> LibTpuResult<()> {
+        self.physical_mmio_transport()
+            .write_gcsr_u64(4, crate::types::MmioOffset(offset.0), value)
     }
 
     /// Deterministically unmaps all remaining IOMMU ranges, disables MSI-X vectors, unmaps BAR0/BAR2/BAR4, closes `device_fd`,

@@ -219,6 +219,29 @@ pub struct LibTpuHostSimdCapabilities {
 
 const _: () = assert!(size_of::<LibTpuHostSimdCapabilities>() == 64);
 
+/// Maps [`crate::types::ComputeExecutionProvenance`] onto the C-ABI `execution_backend_code` discriminant.
+///
+/// # Arguments
+///
+/// * `prov` - Active [`crate::types::ComputeExecutionProvenance`] for device `0`.
+/// * `phys_code` - Raw discriminant for physical TPU ASIC execution.
+/// * `virtual_code` - Raw discriminant for host-CPU / virtual execution.
+#[must_use]
+const fn select_host_capabilities_backend_code(
+    prov: crate::types::ComputeExecutionProvenance,
+    phys_code: u32,
+    virtual_code: u32,
+) -> u32 {
+    if matches!(
+        prov,
+        crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+    ) {
+        phys_code
+    } else {
+        virtual_code
+    }
+}
+
 /// Samples the live 64-byte [`LibTpuHostSimdCapabilities`] snapshot across host SIMD detection,
 /// [`crate::hal::GemmWorkerPool`], [`crate::hal::PackedPanelCache`], and emulated HBM state.
 #[must_use]
@@ -249,8 +272,14 @@ pub fn query_global_host_simd_capabilities() -> LibTpuHostSimdCapabilities {
         .unwrap_or(0);
     let virtual_code =
         u32::from(crate::config::ExecutionBackendProvenance::VirtualEmulator.as_raw());
+    let phys_code =
+        u32::from(crate::config::ExecutionBackendProvenance::PhysicalTpuSilicon.as_raw());
     let backend_code = super::try_create_default_hal(&cfg).map_or(virtual_code, |h| {
-        u32::from(h.execution_backend_provenance().as_raw())
+        select_host_capabilities_backend_code(
+            h.compute_execution_provenance(DeviceId(0)),
+            phys_code,
+            virtual_code,
+        )
     });
     LibTpuHostSimdCapabilities {
         simd_isa_level: u32::from(active_isa.as_raw()),
@@ -1529,6 +1558,22 @@ mod tests {
             ),
             Err(LibTpuError::MultiRackPtpXSpaceMergeError(_))
         ));
+        assert_eq!(
+            select_host_capabilities_backend_code(
+                crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore,
+                1,
+                0,
+            ),
+            1
+        );
+        assert_eq!(
+            select_host_capabilities_backend_code(
+                crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime,
+                1,
+                0,
+            ),
+            0
+        );
         Ok(())
     }
 }

@@ -25,7 +25,10 @@ use super::pci::KernelDriverMode;
 use super::pcie::SysfsPcieEnumerator;
 use crate::config::ExecutionBackendProvenance;
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::TpuGeneration;
+use crate::types::{
+    ComputeExecutionProvenance, HostBusyCoreCount, HostVmExecutionCount, OutputMemoizationPolicy,
+    ProcessCpuTimeNs, TpuGeneration,
+};
 
 /// Observation record for **Proof 1** (`Backend Provenance & Zero Host-SIMD Invocations`, §13.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +128,91 @@ pub struct RealSiliconProofReport {
     pub host_rss_delta_bytes: u64,
     /// `true` once monotonic BAR0/BAR2 GCSR and `PMU` counter advancement passed Proof 4.
     pub gcsr_deltas_verified: bool,
+}
+
+/// **Proof 1** input for the Uncheatable 6-Proof Gate (`Zero Host-CPU Emulator & Zero Host-GEMM`, §7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiliconGate6Proof1ZeroHostCpu {
+    /// Observed tensor compute execution provenance (`must` be [`ComputeExecutionProvenance::PhysicalAsicTensorCore`]).
+    pub compute_provenance: ComputeExecutionProvenance,
+    /// Value of `SyscallProvider::is_hardware_emulated_device()` (`must` be `false`).
+    pub is_hardware_emulated_device: bool,
+    /// Delta of `global_host_gemm_invocations()` across compilation, H2D, execution, and D2H (`must` be `0`).
+    pub host_gemm_invocations_delta: u64,
+    /// Delta of `global_host_vm_bundle_executions()` across compilation, H2D, execution, and D2H (`must` be `0`).
+    pub host_vm_bundle_executions_delta: HostVmExecutionCount,
+}
+
+/// **Proof 2** input for the Uncheatable 6-Proof Gate (`8 Chained 8192x8192 BF16 at Physical MXU Speed`, §7.4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiliconGate6Proof2Chained8x8192Mxu {
+    /// Target Cloud TPU hardware generation.
+    pub generation: TpuGeneration,
+    /// Whether `--xla_tpu_disable_dead_output_elision=true` was active (`must` be `true`).
+    pub dead_output_elision_disabled: bool,
+    /// Active PJRT output memoization policy (`must` be [`OutputMemoizationPolicy::Disabled`]).
+    pub memoization_policy: OutputMemoizationPolicy,
+    /// Measured sustained per-chip `TFLOP/s` across `8` chained `8192x8192` `bf16` products (`16 * 8192^3 / elapsed_s`).
+    pub sustained_chained_8x8192_tflops: f64,
+}
+
+/// **Proof 3** input for the Uncheatable 6-Proof Gate (`Low Host-CPU Core Utilization via getrusage`, §7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiliconGate6Proof3LowHostCpuRusage {
+    /// Total process user + system CPU nanoseconds (`Δru_utime + Δru_stime`) consumed during Proof 2.
+    pub process_cpu_delta: ProcessCpuTimeNs,
+    /// Wall-clock nanoseconds (`Δwall_time`) elapsed during Proof 2 (`> 0`).
+    pub wall_delta_ns: u64,
+}
+
+/// **Proof 4** input for the Uncheatable 6-Proof Gate (`Written Multi-GiB Physical HBM With Flat VmRSS`, §7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiliconGate6Proof4WrittenMultiGibHbm {
+    /// Total distinct HBM bytes allocated, written via `write_device_memory`, and computed over (`>= 4 GiB`).
+    pub written_and_computed_hbm_bytes: u64,
+    /// Host `/proc/self/status` `VmRSS` in bytes before multi-GiB HBM writes.
+    pub host_vm_rss_before_bytes: u64,
+    /// Host `/proc/self/status` `VmRSS` in bytes after multi-GiB HBM writes (`growth < 128 MiB`).
+    pub host_vm_rss_after_bytes: u64,
+}
+
+/// **Proof 5** input for the Uncheatable 6-Proof Gate (`Volatile Physical BAR0/BAR4 or BAR0/BAR2 CSR Progression`, §7.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiliconGate6Proof5VolatileBarCsr {
+    /// Volatile hardware CSR snapshot sampled before kernel launch.
+    pub before: SiliconProof4GcsrSnapshot,
+    /// Volatile hardware CSR snapshot sampled after kernel completion.
+    pub after: SiliconProof4GcsrSnapshot,
+}
+
+/// **Proof 6** input for the Uncheatable 6-Proof Gate (`Fresh-Input Numerical Parity & Non-Memoization`, §7.4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiliconGate6Proof6FreshInputParity {
+    /// Active PJRT output memoization policy (`must` be [`OutputMemoizationPolicy::Disabled`]).
+    pub memoization_policy: OutputMemoizationPolicy,
+    /// Whether two consecutive runs with distinct fresh inputs produced distinct outputs (`must` be `true`).
+    pub fresh_outputs_distinct: bool,
+    /// Maximum absolute elementwise difference on `bf16` contractions vs. `float64` reference (`<= 1e-2`).
+    pub max_abs_diff_bf16: f64,
+    /// Maximum absolute elementwise difference on `f32` operations vs. `float64` reference (`<= 1e-5`).
+    pub max_abs_diff_f32: f64,
+    /// Diagnostic flag recording whether physical MXU accumulation rounding differed from host-CPU emulator bits.
+    pub differs_from_cpu_emulator_bits: bool,
+}
+
+/// Certified verdict emitted when **all 6** anti-emulation proofs in `TODO_PLAN.md` §7.4 pass simultaneously.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Uncheatable6ProofVerdict {
+    /// Verified physical Cloud TPU generation.
+    pub generation: TpuGeneration,
+    /// Sustained per-chip `TFLOP/s` on `8` chained `8192x8192` `bf16` products.
+    pub chained_8x8192_tflops: f64,
+    /// Measured host busy CPU core count `(Δru_utime + Δru_stime) / Δwall_time` (`<= 2.5`).
+    pub busy_host_cores: HostBusyCoreCount,
+    /// Observed host `VmRSS` growth in bytes during `>= 4 GiB` written HBM residency (`< 128 MiB`).
+    pub host_rss_growth_bytes: u64,
+    /// Whether physical silicon bit patterns differed from the host-CPU accumulator reference.
+    pub differs_from_cpu_emulator_bits: bool,
 }
 
 /// Non-bypassable anti-emulation hardware proof auditor (`RealSiliconProofSuite`, §13.1).
@@ -455,6 +543,255 @@ impl RealSiliconProofSuite {
             sustained_ici_gbps,
             host_rss_delta_bytes,
             gcsr_deltas_verified: true,
+        })
+    }
+
+    /// Minimum sustained per-chip `TFLOP/s` required on `8` chained un-elided `8192x8192` `bf16`
+    /// matrix products by **Proof 2** of the Uncheatable 6-Proof Gate (`TODO_PLAN.md` §7.4).
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub const fn min_chained_8x8192_mxu_tflops(generation: TpuGeneration) -> f64 {
+        match generation {
+            TpuGeneration::V2 | TpuGeneration::V3 | TpuGeneration::V4Lite => 40.0,
+            TpuGeneration::V4 | TpuGeneration::V5e => 100.0,
+            TpuGeneration::V5p => 200.0,
+            TpuGeneration::V6e | TpuGeneration::V7x => 400.0,
+        }
+    }
+
+    /// Samples cumulative process user + system CPU nanoseconds via `libc::getrusage(RUSAGE_SELF)`.
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn sample_process_cpu_time_ns() -> ProcessCpuTimeNs {
+        #[cfg(unix)]
+        {
+            /// Invokes `libc::getrusage(RUSAGE_SELF, out)`.
+            ///
+            /// # Arguments
+            ///
+            /// * `out` - Writable `*mut libc::rusage` pointer.
+            fn host_getrusage(out: *mut libc::rusage) -> i32 {
+                // SAFETY: `out` points to valid writable stack storage for `libc::rusage`.
+                unsafe { libc::getrusage(libc::RUSAGE_SELF, out) }
+            }
+            Self::sample_process_cpu_time_ns_with(host_getrusage)
+        }
+        #[cfg(not(unix))]
+        {
+            ProcessCpuTimeNs(0)
+        }
+    }
+
+    /// Samples cumulative process user + system CPU nanoseconds using an injectable `getrusage` function pointer.
+    ///
+    /// # Arguments
+    ///
+    /// * `getrusage_fn` - Function populating `*mut libc::rusage` and returning `0` on success.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn sample_process_cpu_time_ns_with(
+        getrusage_fn: fn(*mut libc::rusage) -> i32,
+    ) -> ProcessCpuTimeNs {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        let rc = getrusage_fn(usage.as_mut_ptr());
+        if rc == 0 {
+            // SAFETY: `getrusage_fn` returned `0`, leaving `usage` zero-initialized or populated.
+            let ru = unsafe { usage.assume_init() };
+            let user_secs = u64::try_from(ru.ru_utime.tv_sec).unwrap_or(0);
+            let user_micros = u64::try_from(ru.ru_utime.tv_usec).unwrap_or(0);
+            let sys_secs = u64::try_from(ru.ru_stime.tv_sec).unwrap_or(0);
+            let sys_micros = u64::try_from(ru.ru_stime.tv_usec).unwrap_or(0);
+            let total_ns = user_secs
+                .saturating_mul(1_000_000_000)
+                .saturating_add(user_micros.saturating_mul(1_000))
+                .saturating_add(sys_secs.saturating_mul(1_000_000_000))
+                .saturating_add(sys_micros.saturating_mul(1_000));
+            return ProcessCpuTimeNs(total_ns);
+        }
+        ProcessCpuTimeNs(0)
+    }
+
+    /// Verifies **all 6** anti-emulation proofs required by `TODO_PLAN.md` §7.4 in strict order.
+    ///
+    /// Rejects any host-CPU SIMD/VM fallback (`1.35 TFLOP/s` on `~33` cores), dead-output elision,
+    /// output memoization, host-RAM HBM backing, or frozen CSRs with
+    /// [`LibTpuError::SiliconAntiEmulationGateFailed`].
+    ///
+    /// # Arguments
+    ///
+    /// * `proof1` - [`SiliconGate6Proof1ZeroHostCpu`] (`PhysicalAsicTensorCore` + `0` host GEMM/VM deltas).
+    /// * `proof2` - [`SiliconGate6Proof2Chained8x8192Mxu`] (`8` chained `8192x8192` `bf16` MXU speed).
+    /// * `proof3` - [`SiliconGate6Proof3LowHostCpuRusage`] (`busy_host_cores <= 2.5` via `getrusage`).
+    /// * `proof4` - [`SiliconGate6Proof4WrittenMultiGibHbm`] (`>= 4 GiB` written HBM, `< 128 MiB` `VmRSS` growth).
+    /// * `proof5` - [`SiliconGate6Proof5VolatileBarCsr`] (monotonic volatile BAR CSR progression).
+    /// * `proof6` - [`SiliconGate6Proof6FreshInputParity`] (un-memoized fresh-input numerical accuracy).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SiliconAntiEmulationGateFailed`] whenever any of Proofs 1–6 fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn verify_uncheatable_six_proofs(
+        proof1: &SiliconGate6Proof1ZeroHostCpu,
+        proof2: &SiliconGate6Proof2Chained8x8192Mxu,
+        proof3: &SiliconGate6Proof3LowHostCpuRusage,
+        proof4: &SiliconGate6Proof4WrittenMultiGibHbm,
+        proof5: &SiliconGate6Proof5VolatileBarCsr,
+        proof6: &SiliconGate6Proof6FreshInputParity,
+    ) -> LibTpuResult<Uncheatable6ProofVerdict> {
+        let gen_name = proof2.generation.short_name();
+        let min_tf = Self::min_chained_8x8192_mxu_tflops(proof2.generation);
+        let max_cores = 2.5_f64;
+        let busy_cores = if proof3.wall_delta_ns == 0 {
+            f64::INFINITY
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let ratio = (proof3.process_cpu_delta.0 as f64) / (proof3.wall_delta_ns as f64);
+            ratio
+        };
+        let host_inv_delta = proof1
+            .host_gemm_invocations_delta
+            .saturating_add(proof1.host_vm_bundle_executions_delta.0);
+
+        // Proof 1: PhysicalAsicTensorCore provenance + zero host GEMM & VM bundle executions.
+        if proof1.compute_provenance != ComputeExecutionProvenance::PhysicalAsicTensorCore
+            || proof1.is_hardware_emulated_device
+            || host_inv_delta != 0
+        {
+            return Err(LibTpuError::silicon_anti_emulation_gate_failed(
+                1,
+                "zero_host_cpu_vm_and_gemm_invocations",
+                gen_name,
+                proof2.sustained_chained_8x8192_tflops,
+                min_tf,
+                busy_cores,
+                max_cores,
+                host_inv_delta,
+                format!(
+                    "expected PhysicalAsicTensorCore with 0 host invocations, got provenance={}, emulated={}, gemm_delta={}, vm_delta={}",
+                    proof1.compute_provenance,
+                    proof1.is_hardware_emulated_device,
+                    proof1.host_gemm_invocations_delta,
+                    proof1.host_vm_bundle_executions_delta.0
+                ),
+            ));
+        }
+
+        // Proof 2: 8 chained un-elided, un-memoized 8192x8192 BF16 products at physical MXU speed.
+        if !proof2.dead_output_elision_disabled
+            || proof2.memoization_policy != OutputMemoizationPolicy::Disabled
+            || proof2.sustained_chained_8x8192_tflops < min_tf
+        {
+            return Err(LibTpuError::silicon_anti_emulation_gate_failed(
+                2,
+                "chained_8x_8192x8192_bf16_physical_mxu_tflops",
+                gen_name,
+                proof2.sustained_chained_8x8192_tflops,
+                min_tf,
+                busy_cores,
+                max_cores,
+                0,
+                format!(
+                    "8x 8192x8192 bf16 achieved {:.2} TFLOP/s (required >= {:.2} TFLOP/s, elision_disabled={}, memoization={})",
+                    proof2.sustained_chained_8x8192_tflops,
+                    min_tf,
+                    proof2.dead_output_elision_disabled,
+                    proof2.memoization_policy
+                ),
+            ));
+        }
+
+        // Proof 3: Low host-CPU core utilization via getrusage (<= 2.5 busy host cores; `wall_delta_ns == 0` yields `INFINITY`).
+        if busy_cores > max_cores {
+            return Err(LibTpuError::silicon_anti_emulation_gate_failed(
+                3,
+                "low_host_cpu_core_utilization_getrusage",
+                gen_name,
+                proof2.sustained_chained_8x8192_tflops,
+                min_tf,
+                busy_cores,
+                max_cores,
+                0,
+                format!(
+                    "host CPU busy cores {:.2} exceeded physical-offload ceiling {:.2} (cpu_ns={}, wall_ns={})",
+                    busy_cores, max_cores, proof3.process_cpu_delta.0, proof3.wall_delta_ns
+                ),
+            ));
+        }
+
+        // Proof 4: >= 4 GiB written & computed HBM per chip with < 128 MiB host VmRSS growth.
+        let four_gib = 4_u64 * 1024 * 1024 * 1024;
+        let max_rss_growth = 128_u64 * 1024 * 1024;
+        let rss_growth = proof4
+            .host_vm_rss_after_bytes
+            .saturating_sub(proof4.host_vm_rss_before_bytes);
+        if proof4.written_and_computed_hbm_bytes < four_gib || rss_growth >= max_rss_growth {
+            return Err(LibTpuError::silicon_anti_emulation_gate_failed(
+                4,
+                "written_4gib_physical_hbm_flat_vmrss",
+                gen_name,
+                proof2.sustained_chained_8x8192_tflops,
+                min_tf,
+                busy_cores,
+                max_cores,
+                0,
+                format!(
+                    "written HBM = {} B (min {} B), host VmRSS growth = {} B (must be < {} B)",
+                    proof4.written_and_computed_hbm_bytes, four_gib, rss_growth, max_rss_growth
+                ),
+            ));
+        }
+
+        // Proof 5: Monotonic volatile physical BAR CSR progression.
+        if let Err(csr_err) =
+            Self::verify_proof4_monotonic_gcsr_advancement(&proof5.before, &proof5.after)
+        {
+            return Err(LibTpuError::silicon_anti_emulation_gate_failed(
+                5,
+                "volatile_physical_bar_csr_progression",
+                gen_name,
+                proof2.sustained_chained_8x8192_tflops,
+                min_tf,
+                busy_cores,
+                max_cores,
+                0,
+                csr_err.to_string(),
+            ));
+        }
+
+        // Proof 6: Un-memoized fresh-input numerical accuracy.
+        if proof6.memoization_policy != OutputMemoizationPolicy::Disabled
+            || !proof6.fresh_outputs_distinct
+            || proof6.max_abs_diff_bf16 > 1.0e-2
+            || proof6.max_abs_diff_f32 > 1.0e-5
+        {
+            return Err(LibTpuError::silicon_anti_emulation_gate_failed(
+                6,
+                "fresh_input_numerical_parity_unmemoized",
+                gen_name,
+                proof2.sustained_chained_8x8192_tflops,
+                min_tf,
+                busy_cores,
+                max_cores,
+                0,
+                format!(
+                    "fresh_outputs_distinct={}, memoization={}, max_bf16_diff={:.3e}, max_f32_diff={:.3e}",
+                    proof6.fresh_outputs_distinct,
+                    proof6.memoization_policy,
+                    proof6.max_abs_diff_bf16,
+                    proof6.max_abs_diff_f32
+                ),
+            ));
+        }
+
+        Ok(Uncheatable6ProofVerdict {
+            generation: proof2.generation,
+            chained_8x8192_tflops: proof2.sustained_chained_8x8192_tflops,
+            busy_host_cores: HostBusyCoreCount(busy_cores),
+            host_rss_growth_bytes: rss_growth,
+            differs_from_cpu_emulator_bits: proof6.differs_from_cpu_emulator_bits,
         })
     }
 
@@ -844,6 +1181,211 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_uncheatable_six_proofs_exhaustive() -> LibTpuResult<()> {
+        for (g, req) in [
+            (TpuGeneration::V2, 40.0),
+            (TpuGeneration::V3, 40.0),
+            (TpuGeneration::V4Lite, 40.0),
+            (TpuGeneration::V4, 100.0),
+            (TpuGeneration::V5e, 100.0),
+            (TpuGeneration::V5p, 200.0),
+            (TpuGeneration::V6e, 400.0),
+            (TpuGeneration::V7x, 400.0),
+        ] {
+            assert!((RealSiliconProofSuite::min_chained_8x8192_mxu_tflops(g) - req).abs() < 1e-6);
+        }
+        let sampled_cpu = RealSiliconProofSuite::sample_process_cpu_time_ns();
+        let _ = sampled_cpu.0;
+
+        let p1 = SiliconGate6Proof1ZeroHostCpu {
+            compute_provenance: ComputeExecutionProvenance::PhysicalAsicTensorCore,
+            is_hardware_emulated_device: false,
+            host_gemm_invocations_delta: 0,
+            host_vm_bundle_executions_delta: HostVmExecutionCount(0),
+        };
+        let p2 = SiliconGate6Proof2Chained8x8192Mxu {
+            generation: TpuGeneration::V6e,
+            dead_output_elision_disabled: true,
+            memoization_policy: OutputMemoizationPolicy::Disabled,
+            sustained_chained_8x8192_tflops: 512.0,
+        };
+        let p3 = SiliconGate6Proof3LowHostCpuRusage {
+            process_cpu_delta: ProcessCpuTimeNs(150_000_000),
+            wall_delta_ns: 100_000_000,
+        };
+        let p4 = SiliconGate6Proof4WrittenMultiGibHbm {
+            written_and_computed_hbm_bytes: 5 * 1024 * 1024 * 1024,
+            host_vm_rss_before_bytes: 64 * 1024 * 1024,
+            host_vm_rss_after_bytes: 96 * 1024 * 1024,
+        };
+        let p5 = SiliconGate6Proof5VolatileBarCsr {
+            before: SiliconProof4GcsrSnapshot::default(),
+            after: SiliconProof4GcsrSnapshot {
+                pc: 128,
+                vwait_sync_flag_state: 1,
+                vwait_counter: 2,
+                pmu_mxu_cycles: 900_000,
+                pmu_vpu_cycles: 10_000,
+                pmu_hbm_bytes: 1_048_576,
+                pmu_ici_bytes: 0,
+            },
+        };
+        let p6 = SiliconGate6Proof6FreshInputParity {
+            memoization_policy: OutputMemoizationPolicy::Disabled,
+            fresh_outputs_distinct: true,
+            max_abs_diff_bf16: 2.0e-3,
+            max_abs_diff_f32: 1.0e-6,
+            differs_from_cpu_emulator_bits: true,
+        };
+        let ok_verdict =
+            RealSiliconProofSuite::verify_uncheatable_six_proofs(&p1, &p2, &p3, &p4, &p5, &p6)?;
+        assert_eq!(ok_verdict.generation, TpuGeneration::V6e);
+        assert!(ok_verdict.differs_from_cpu_emulator_bits);
+
+        // Proof 1 failure branches
+        for bad_p1 in [
+            SiliconGate6Proof1ZeroHostCpu {
+                compute_provenance: ComputeExecutionProvenance::HostCpuSimdRuntime,
+                ..p1
+            },
+            SiliconGate6Proof1ZeroHostCpu {
+                is_hardware_emulated_device: true,
+                ..p1
+            },
+            SiliconGate6Proof1ZeroHostCpu {
+                host_gemm_invocations_delta: 1,
+                ..p1
+            },
+            SiliconGate6Proof1ZeroHostCpu {
+                host_vm_bundle_executions_delta: HostVmExecutionCount(1),
+                ..p1
+            },
+        ] {
+            assert!(matches!(
+                RealSiliconProofSuite::verify_uncheatable_six_proofs(
+                    &bad_p1, &p2, &p3, &p4, &p5, &p6
+                ),
+                Err(LibTpuError::SiliconAntiEmulationGateFailed(ref d)) if d.proof_index == 1
+            ));
+        }
+
+        // Proof 2 failure branches
+        for bad_p2 in [
+            SiliconGate6Proof2Chained8x8192Mxu {
+                dead_output_elision_disabled: false,
+                ..p2
+            },
+            SiliconGate6Proof2Chained8x8192Mxu {
+                memoization_policy: OutputMemoizationPolicy::OptInPureLineage,
+                ..p2
+            },
+            SiliconGate6Proof2Chained8x8192Mxu {
+                sustained_chained_8x8192_tflops: 1.35,
+                ..p2
+            },
+        ] {
+            assert!(matches!(
+                RealSiliconProofSuite::verify_uncheatable_six_proofs(
+                    &p1, &bad_p2, &p3, &p4, &p5, &p6
+                ),
+                Err(LibTpuError::SiliconAntiEmulationGateFailed(ref d)) if d.proof_index == 2
+            ));
+        }
+
+        // Proof 3 failure branches (`wall_delta_ns == 0` and `busy_cores > 2.5`)
+        for bad_p3 in [
+            SiliconGate6Proof3LowHostCpuRusage {
+                wall_delta_ns: 0,
+                ..p3
+            },
+            SiliconGate6Proof3LowHostCpuRusage {
+                process_cpu_delta: ProcessCpuTimeNs(33_000_000_000),
+                wall_delta_ns: 1_000_000_000,
+            },
+        ] {
+            assert!(matches!(
+                RealSiliconProofSuite::verify_uncheatable_six_proofs(
+                    &p1, &p2, &bad_p3, &p4, &p5, &p6
+                ),
+                Err(LibTpuError::SiliconAntiEmulationGateFailed(ref d)) if d.proof_index == 3
+            ));
+        }
+
+        // Proof 4 failure branches (`< 4 GiB` written HBM and `>= 128 MiB` VmRSS growth)
+        for bad_p4 in [
+            SiliconGate6Proof4WrittenMultiGibHbm {
+                written_and_computed_hbm_bytes: 1024 * 1024,
+                ..p4
+            },
+            SiliconGate6Proof4WrittenMultiGibHbm {
+                host_vm_rss_after_bytes: p4.host_vm_rss_before_bytes + 256 * 1024 * 1024,
+                ..p4
+            },
+        ] {
+            assert!(matches!(
+                RealSiliconProofSuite::verify_uncheatable_six_proofs(
+                    &p1, &p2, &p3, &bad_p4, &p5, &p6
+                ),
+                Err(LibTpuError::SiliconAntiEmulationGateFailed(ref d)) if d.proof_index == 4
+            ));
+        }
+
+        // Proof 5 failure branch (frozen CSRs)
+        let bad_p5 = SiliconGate6Proof5VolatileBarCsr {
+            before: p5.after,
+            after: p5.after,
+        };
+        assert!(matches!(
+            RealSiliconProofSuite::verify_uncheatable_six_proofs(&p1, &p2, &p3, &p4, &bad_p5, &p6),
+            Err(LibTpuError::SiliconAntiEmulationGateFailed(ref d)) if d.proof_index == 5
+        ));
+
+        // Proof 6 failure branches
+        for bad_p6 in [
+            SiliconGate6Proof6FreshInputParity {
+                memoization_policy: OutputMemoizationPolicy::OptInPureLineage,
+                ..p6
+            },
+            SiliconGate6Proof6FreshInputParity {
+                fresh_outputs_distinct: false,
+                ..p6
+            },
+            SiliconGate6Proof6FreshInputParity {
+                max_abs_diff_bf16: 0.25,
+                ..p6
+            },
+            SiliconGate6Proof6FreshInputParity {
+                max_abs_diff_f32: 1.0e-2,
+                ..p6
+            },
+        ] {
+            assert!(matches!(
+                RealSiliconProofSuite::verify_uncheatable_six_proofs(
+                    &p1, &p2, &p3, &p4, &p5, &bad_p6
+                ),
+                Err(LibTpuError::SiliconAntiEmulationGateFailed(ref d)) if d.proof_index == 6
+            ));
+        }
+        #[cfg(unix)]
+        {
+            /// Stub `getrusage` returning `-1` to exercise error fallback.
+            ///
+            /// # Arguments
+            ///
+            /// * `_out` - Unused `*mut libc::rusage` pointer.
+            const fn failing_getrusage(_out: *mut libc::rusage) -> i32 {
+                -1
+            }
+            assert_eq!(
+                RealSiliconProofSuite::sample_process_cpu_time_ns_with(failing_getrusage),
+                ProcessCpuTimeNs(0)
+            );
+        }
         Ok(())
     }
 }

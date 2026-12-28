@@ -1,4 +1,4 @@
-//! 140-op `VHLO_OP_SPECS` version registry, `vhlo <-> stablehlo` passes, and portable artifacts.
+//! 141-op `VHLO_OP_SPECS` version registry, `vhlo <-> stablehlo` passes, and portable artifacts.
 
 #[allow(clippy::wildcard_imports, unused_imports)]
 use super::*;
@@ -44,7 +44,33 @@ macro_rules! op_v2 {
     };
 }
 
-/// Complete 140-entry versioned table covering all `VHLO_*OpV*` operations (`v1` + `v2` evolutions) from `openxla/stablehlo/dialect/VhloOps.td`.
+/// Constructs a `v3` [`VhloOpSpec`] valid starting at `$min_version`.
+macro_rules! op_v3 {
+    ($vhlo_name:expr, $mnemonic:expr, $min_version:expr) => {
+        VhloOpSpec {
+            vhlo_name: $vhlo_name,
+            target_dialect: DialectKind::StableHlo,
+            stablehlo_mnemonic: $mnemonic,
+            op_version: 3,
+            min_version: $min_version,
+        }
+    };
+}
+
+/// Strips a trailing `"_v<digits>"` version suffix (`_v1`, `_v2`, `_v3`, ...) from a VHLO mnemonic.
+///
+/// # Arguments
+///
+/// * `mnemonic` - Potentially version-suffixed VHLO mnemonic.
+#[must_use]
+fn strip_vhlo_version_suffix(mnemonic: &str) -> &str {
+    mnemonic
+        .rsplit_once("_v")
+        .filter(|(_, ver)| ver.parse::<u16>().is_ok())
+        .map_or(mnemonic, |(stem, _)| stem)
+}
+
+/// Complete 141-entry versioned table covering all `VHLO_*OpV*` operations (`v1`..`v3` evolutions) from `openxla/stablehlo/dialect/VhloOps.td`.
 pub const VHLO_OP_SPECS: &[VhloOpSpec] = &[
     op_v1!("vhlo.abs_v1", "abs"),
     op_v1!("vhlo.add_v1", "add"),
@@ -102,6 +128,7 @@ pub const VHLO_OP_SPECS: &[VhloOpSpec] = &[
     op_v1!("vhlo.divide_v1", "divide"),
     op_v1!("vhlo.dot_general_v1", "dot_general"),
     op_v2!("vhlo.dot_general_v2", "dot_general", VhloVersion::V1_6_0),
+    op_v3!("vhlo.dot_general_v3", "dot_general", VhloVersion::V1_27_1),
     op_v1!("vhlo.dot_v1", "dot"),
     op_v1!(
         "vhlo.dynamic_broadcast_in_dim_v1",
@@ -260,10 +287,7 @@ pub fn select_vhlo_op_for_stablehlo(
             ),
         });
     }
-    let clean = mnemonic
-        .strip_suffix("_v1")
-        .or_else(|| mnemonic.strip_suffix("_v2"))
-        .unwrap_or(mnemonic);
+    let clean = strip_vhlo_version_suffix(mnemonic);
     let best = VHLO_OP_SPECS
         .iter()
         .filter(|spec| spec.stablehlo_mnemonic == clean && spec.min_version <= target_version)
@@ -301,11 +325,7 @@ pub(super) fn upgrade_vhlo_op(op: &mut AstOperation) {
             op.dialect = spec.target_dialect;
             op.mnemonic = String::from(spec.stablehlo_mnemonic);
         } else {
-            let stripped = op
-                .mnemonic
-                .strip_suffix("_v1")
-                .or_else(|| op.mnemonic.strip_suffix("_v2"))
-                .unwrap_or(&op.mnemonic);
+            let stripped = strip_vhlo_version_suffix(&op.mnemonic);
             op.dialect = if matches!(stripped, "return" | "call" | "func") {
                 DialectKind::Func
             } else {

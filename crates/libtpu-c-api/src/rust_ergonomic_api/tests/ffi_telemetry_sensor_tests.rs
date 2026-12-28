@@ -903,6 +903,101 @@ fn test_libtpu_rs_ffi_telemetry_megascale_and_sensors() {
         assert!(simd_caps.subteam_threads_per_chip >= 1);
         assert!(simd_caps.emulated_hbm_quota_bytes > 0);
 
+        let null_pci_st = libtpu_rs_query_pci_attachment(opt_client, ptr::null_mut());
+        assert_ne!(null_pci_st.code, 0);
+        libtpu_rs_status_free(null_pci_st);
+
+        let mut pci_code = 255_u8;
+        let cli_pci_st = libtpu_rs_query_pci_attachment(opt_client, ptr::addr_of_mut!(pci_code));
+        assert_eq!(cli_pci_st.code, 0);
+        assert!(pci_code <= 2);
+
+        let glob_pci_st = libtpu_rs_query_pci_attachment(ptr::null(), ptr::addr_of_mut!(pci_code));
+        assert_eq!(glob_pci_st.code, 0);
+        assert!(pci_code <= 2);
+
+        let bad_pci_st = query_pci_attachment_with_config(
+            Err(LibTpuError::InvalidArgument {
+                parameter: "cfg",
+                reason: String::from("bad"),
+            }),
+            ptr::addr_of_mut!(pci_code),
+        );
+        assert_ne!(bad_pci_st.code, 0);
+        libtpu_rs_status_free(bad_pci_st);
+
+        let mut strict_pci_cfg = libtpu_core::config::TpuInitConfig::default();
+        let _ = strict_pci_cfg.apply_init_args("--tpu_driver_mode=hardware");
+        let strict_pci_st =
+            query_pci_attachment_with_config(Ok(strict_pci_cfg), ptr::addr_of_mut!(pci_code));
+        if strict_pci_st.code != 0 {
+            libtpu_rs_status_free(strict_pci_st);
+        }
+
+        let null_comp_status = libtpu_rs_query_compute_provenance(opt_client, 0, ptr::null_mut());
+        assert_ne!(null_comp_status.code, 0);
+        libtpu_rs_status_free(null_comp_status);
+
+        let mut cprov_code = 255_u8;
+        let cli_cprov_st =
+            libtpu_rs_query_compute_provenance(opt_client, 0, ptr::addr_of_mut!(cprov_code));
+        assert_eq!(cli_cprov_st.code, 0);
+        assert!(cprov_code <= 3);
+
+        let glob_cprov_st =
+            libtpu_rs_query_compute_provenance(ptr::null(), 0, ptr::addr_of_mut!(cprov_code));
+        assert_eq!(glob_cprov_st.code, 0);
+        assert!(cprov_code <= 3);
+
+        let proxy_cprov_st = query_compute_provenance_with_config(
+            Ok(libtpu_core::config::TpuInitConfig::default()),
+            Some("/opt/official/libtpu.so"),
+            0,
+            ptr::addr_of_mut!(cprov_code),
+        );
+        assert_eq!(proxy_cprov_st.code, 0);
+        assert_eq!(
+            cprov_code,
+            u8::from(libtpu_core::types::ComputeExecutionProvenance::ExternalPjrtPluginProxy)
+        );
+
+        let bad_cprov_st = query_compute_provenance_with_config(
+            Err(LibTpuError::InvalidArgument {
+                parameter: "cfg",
+                reason: String::from("bad"),
+            }),
+            None,
+            0,
+            ptr::addr_of_mut!(cprov_code),
+        );
+        assert_ne!(bad_cprov_st.code, 0);
+        libtpu_rs_status_free(bad_cprov_st);
+
+        let mut strict_cprov_cfg = libtpu_core::config::TpuInitConfig::default();
+        let _ = strict_cprov_cfg.apply_init_args("--tpu_driver_mode=hardware");
+        let strict_cprov_st = query_compute_provenance_with_config(
+            Ok(strict_cprov_cfg),
+            None,
+            0,
+            ptr::addr_of_mut!(cprov_code),
+        );
+        if strict_cprov_st.code != 0 {
+            libtpu_rs_status_free(strict_cprov_st);
+        }
+
+        let mut gemm_cnt = 0_u64;
+        let mut vm_cnt = 0_u64;
+        let null_cnt_st =
+            libtpu_rs_query_host_emulator_counters(ptr::null_mut(), ptr::addr_of_mut!(vm_cnt));
+        assert_ne!(null_cnt_st.code, 0);
+        libtpu_rs_status_free(null_cnt_st);
+        let ok_cnt_st = libtpu_rs_query_host_emulator_counters(
+            ptr::addr_of_mut!(gemm_cnt),
+            ptr::addr_of_mut!(vm_cnt),
+        );
+        assert_eq!(ok_cnt_st.code, 0);
+        let _ = (gemm_cnt, vm_cnt);
+
         libtpu_rs_client_destroy(opt_client);
     }
 }

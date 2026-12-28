@@ -6,6 +6,9 @@ use crate::error::LibTpuError;
 /// Post-`v0.0.54` `SiliconErrorEnvelopeProto` bidirectional wire encoders and decoders.
 ///
 mod post_v054_envelopes;
+/// Strict hardware provenance, `dot_general`, and anti-emulation gate `SiliconErrorEnvelopeProto` wire codecs.
+///
+mod provenance_audit_envelopes;
 /// `WebGPU`, `WGSL`, and `WebAssembly` `SiliconErrorEnvelopeProto` bidirectional wire encoders and decoders.
 ///
 mod web_wgsl_envelopes;
@@ -564,3 +567,10 @@ mod tests;
 #[allow(clippy::indexing_slicing)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod post_v054_tests;
+
+/// Unit tests for provenance, `dot_general`, and anti-emulation gate `SiliconErrorEnvelopeProto` roundtrips.
+///
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod provenance_audit_tests;

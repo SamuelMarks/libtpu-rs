@@ -2,10 +2,10 @@
 
 `libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.54). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.119 + `PJRT_TPU_LIBRARY_PATH` external proxy + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`, including `0.0.54` `MegascaleErrorDigestEvent`), TensorFlow `NextPluggableDevice` & `StreamExecutor` TPU symbols (`TFNPD_InitPlugin`, `TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded + `Pyodide` `wasm32-unknown-emscripten`) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop, and dedicated leaf crates for cross-platform `wgpu` GPUs (`Metal`, `Vulkan`, `DirectX 12`, Browser `WebGPU` + `WGSL`), Browser JS/TS (`wasm-bindgen` zero-header `+simd128` + opt-in `SharedArrayBuffer` workers in `1.62 MiB` Brotli-11 `.wasm.br`), and `WASI` (`wasm32-wasip1`/`wasm32-wasip2`).
 
-By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes directly via `PhysicalPosixHardwareBackend` (`ExecutionBackendProvenance::PhysicalTpuSilicon`, acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and driving hardware HIB DMA & `TensorCore`/`SparseCore` doorbells). When physical TPU silicon is absent across **Linux (`x86_64` / `aarch64`), macOS (`arm64` Apple Silicon), and Windows (`x86_64`)**, the same library falls back automatically to `LinuxDeviceHal<VirtualVfioGasketDevice>` — an architectural emulated TPU accelerated with multi-core host SIMD (`32×32×32` `AMX-BF16`, `AVX-512_BF16`, `AVX2`, zero-spill `8×16` ARMv8.6 `BFMMLA`, `NEON`, and `FP8`/`MXFP4` LUTs) that:
+On standard hosts and multi-tenant Cloud TPU guest VMs (where post-FLR `PXC_CSRS` systolic clock islands are hypervisor-gated without vendor-signed bare-metal HIB firmware), tensor computation in `libtpu-rs` executes on the **multi-core host CPU SIMD runtime** (`ComputeExecutionProvenance::HostCpuSimdRuntime`: `32×32×32` `AMX-BF16`, `AVX-512_BF16`, `AVX2+FMA`, Apple AMX / ARMv8.6 `8×16` `BFMMLA`, `NEON`, and `FP8`/`MXFP4` LUTs), on cross-platform GPUs & browsers via **`wgpu` / `WebGPU` (`WGSL`) & `WasmSimd128`** (`ComputeExecutionProvenance::WgpuComputeShader`), or via loop-safe **`PJRT_TPU_LIBRARY_PATH`** delegation to an external PJRT library (`ComputeExecutionProvenance::ExternalPjrtPluginProxy`). On Linux hosts with PCIe `0x1ae0` TPU devices (`/dev/vfio/*` `BAR0` `4 GiB` + `BAR4` `16 MiB` on `v5e`/`v5p`/`v6e`, `/dev/accel*` `BAR0` `64 MiB` + `BAR2` `2 GiB` on `v4`), `libtpu-rs` reports PCIe device attachment (`PciDeviceAttachmentKind`) orthogonally from compute provenance (`ComputeExecutionProvenance`), and setting **`LIBTPU_REQUIRE_REAL_HARDWARE=1`** (or `--tpu_driver_mode=hardware`) **fails fast** with `LibTpuError::RealHardwareComputeUnavailable` whenever physical `TensorCore`/`MXU` compute is unavailable — never silently falling back to host CPU threads. This architecture:
 
 0. **Opens up less-supported and unsupported CPU ecosystems (like `XLA:CPU`)** to native Pallas Mosaic (`interpret=False`) kernels, `BF16` / `FP8` / `TPU7x` `MXFP4` contractions, `SparseCore` embeddings, and GPU/TPU-centric stacks (`SGLang-JAX`, `SGLang-TorchTPU`, `vLLM-JAX` / `tpu-inference`, `vLLM-TorchTPU`, `MaxText`, `Tokamax`, `TorchTPU`, `TPUStrategy`) with zero upstream code changes; and
-1. **Enables local & CI testing and simulation of TPU-specific code, compiler optimisations, 2D/3D torus sharding, and distribution** without waiting on expensive or quota-constrained real Cloud TPUs *(complementing, rather than replacing, real Cloud TPU silicon; see [`BENCHMARKS.md`](BENCHMARKS.md))*.
+1. **Enables local & CI testing and simulation of TPU-specific code, compiler optimisations, 2D/3D torus sharding, and distribution** without waiting on expensive or quota-constrained real Cloud TPUs *(complementing, rather than replacing, real Cloud TPU silicon; see [`BENCHMARKS.md`](BENCHMARKS.md) and [`IMPLEMENTATION_DETAILS.md`](IMPLEMENTATION_DETAILS.md))*.
 
 ---
 
@@ -31,6 +31,19 @@ By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create
 - **Rust**: Toolchain supporting Rust 2024 edition (`rustc >= 1.85`; nightly + `cargo-llvm-cov` only required for branch coverage reports).
 - **Python** *(for Python wheel, SDK, and JAX integration)*: Python `>= 3.9` (`abi3-py39` standard wheels + `3.14t`/`3.15t` free-threaded wheels via `maturin`), `numpy`, `ml_dtypes`, `pytest`, `ruff`, `mypy`.
 - **C/C++** *(optional, for C11/C++20 SDK)*: `cmake >= 3.20`, C11 & C++20 compiler (`clang` / `clang++`), and `doxygen`.
+
+### Unified Cross-Platform Build & Test Runner ([`Makefile`](Makefile) / [`make.bat`](make.bat))
+
+[`Makefile`](Makefile) (macOS / Linux) and [`make.bat`](make.bat) (Windows Batch, 1:1 target parity) wrap the Rust workspace, C11/C++20 CMake SDK, WebAssembly/WebGPU bundle, drop-in Python wheel, and 8-stage verification pipeline:
+
+```bash
+make build              # Build 17-crate Rust workspace, C11/C++20 SDK, and WebAssembly bundle
+make build_production   # Build stripped release binaries, Release C++20 SDK, WASM, and wheel
+make test               # Run all local Rust, Python, and C11/C++20 test suites
+make check              # Run unified 8-stage pre-commit verification pipeline (--check)
+```
+
+*(On Windows `cmd.exe`, substitute `make.bat <target>`, e.g., `make.bat build` and `make.bat check`.)*
 
 ### Build the Shared & Static Libraries (`libtpu.so` / `libtpu.dylib` / `tpu.dll` / `libtpu.a`)
 
@@ -65,21 +78,35 @@ pip install .
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
 | `TPU_LIBRARY_PATH` | Auto-detected | Explicit path to `libtpu.so` / `libtpu.dylib` / `tpu.dll` consumed by JAX, TorchTPU, and XLA. |
-| `PJRT_TPU_LIBRARY_PATH` | Unset | `0.0.54` external PJRT plugin proxy path inspected by `GetPjrtApi()`; guarded via `(st_dev, st_ino)` inode identity against recursive self-`dlopen` loops. |
+| `PJRT_TPU_LIBRARY_PATH` | Unset | `0.0.54` external PJRT plugin proxy path inspected by `GetPjrtApi()` (`ComputeExecutionProvenance::ExternalPjrtPluginProxy`); guarded via `(st_dev, st_ino)` inode identity against recursive self-`dlopen` loops. |
+| `LIBTPU_REQUIRE_REAL_HARDWARE` | `"0"` | When set to `"1"` (equivalent to `--tpu_driver_mode=hardware`), activates `PhysicalSiliconStrict` fail-fast mode: forbids host-CPU execution (`TpuCoreVmState` / `GemmWorkerPool`) and returns `LibTpuError::RealHardwareComputeUnavailable` if physical `TensorCore`/`MXU` silicon compute is unavailable. |
+| `LIBTPU_HIB_FIRMWARE_PATH` | Unset | Optional filesystem path to a vendor-signed bare-metal HIB management-controller firmware manifest inspected by `LinuxDeviceHal` (falls back to `/lib/firmware/google/`). |
 | `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` | `TPU_LIBRARY_PATH` | Shared library path loaded by TensorFlow `NextPluggableDevice` (`TFNPD_InitPlugin`). |
 | `PJRT_NAMES_AND_LIBRARY_PATHS` | `tpu:<path>` | OpenXLA PJRT plugin registration mapping (`<platform>:<library_path>`). |
 | `LIBTPU_WARN_TCMALLOC` | `"0"` | When set to `"1"` on Linux, `libtpu._suggest_tcmalloc_preload()` emits `0.0.54`'s `UserWarning` tip if `libtcmalloc` is absent from `/proc/self/maps`. |
-| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode={hardware,auto,simulated}`, `--xla_tpu_host_isa={scalar_portable,aarch64_neon,aarch64_neon_bf16,x86_avx2_fma,x86_avx512_fma,x86_avx512_bf16,x86_avx512_fp16_fp8,x86_amx_bf16,wasm32_simd128}`, `--xla_tpu_wgsl_mode={auto,fused_kernels,raw_vliw_vm,wasm_simd128}`, `--xla_tpu_wgpu_power={high_performance,low_power}`, `--xla_tpu_emulated_hbm_limit_mib=<MiB>`, `--xla_tpu_virtual_chip_threads={auto,<N>}`, `--xla_tpu_hw_dispatch={auto,true,false}`, `--xla_tpu_disable_dead_output_elision={false,true}`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
+| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode={hardware,auto,pci_attached_cpu,simulated}`, `--xla_tpu_host_isa={scalar_portable,aarch64_neon,aarch64_neon_bf16,x86_avx2_fma,x86_avx512_fma,x86_avx512_bf16,x86_avx512_fp16_fp8,x86_amx_bf16,wasm32_simd128}`, `--xla_tpu_wgsl_mode={auto,fused_kernels,raw_vliw_vm,wasm_simd128}`, `--xla_tpu_wgpu_power={high_performance,low_power}`, `--xla_tpu_emulated_hbm_limit_mib=<MiB>`, `--xla_tpu_virtual_chip_threads={auto,<N>}`, `--xla_tpu_hw_dispatch={auto,true,false}`, `--xla_tpu_disable_dead_output_elision={false,true}`, `--xla_tpu_enable_pure_output_memoization={false,true}` [default `false`], `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
 | `TPU_ACCELERATOR_TYPE` | Auto / `"v5e"` | Target generation (`v2`, `v3`, `v4`, `v4lite`, `v5e`/`v5lite`, `v5p`, `v6e`/`trillium`, `v7x`/`tpu7x`/`ironwood`); auto-detected from Linux `sysfs`/`TPU_ENV` when `0x1ae0` hardware is present. |
 | `TPU_CHIPS_PER_HOST_BOUNDS` | `"2,2,1"` | 3D torus chip mesh dimensions per host (`X,Y,Z` or `XxYxZ`). |
 | `TPU_HOST_BOUNDS` | `"1,1,1"` | Global 3D host mesh dimensions across the slice (`X,Y,Z`). |
 | `TPU_WORKER_ID` | `"0"` | Zero-based worker process index in multi-host slices. |
 | `TPU_VISIBLE_DEVICES` | All chips | Comma-separated logical device indices visible to the current process (e.g., `"0,1"`). |
+| `TPU_MEGACORE` | Auto | Controls unified Megacore / Megachip HBM addressing (`"true"`/`"megacore"` vs. `"false"`/`"split"`) on Megacore TPU generations (`v4`, `v5p`, `v7x`). |
 | `TPU_PREMAPPED_BUFFER_SIZE` | `67108864` | Host pinned / premapped DMA staging buffer size in bytes (`64 MiB` default). |
+| `TPU_PREMAPPED_BUFFER_PARTITION_COUNT` | `"4"` | Number of host premapped DMA staging ring partitions (`1..=64`). |
+| `TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES` | `16777216` | Byte threshold (`>= 4096`, `16 MiB` default) above which H2D/D2H transfers use direct zero-copy IOMMU page pinning. |
 | `MEGASCALE_NUM_SLICES` | `"1"` | Number of DCN-connected TPU slices for MegaScale collectives. |
 | `MEGASCALE_SLICE_ID` | `"0"` | Zero-based MegaScale slice identifier for this worker. |
 | `LIBTPU_PJRT_API_MINOR_VERSION` | Auto (`119`) | Optional PJRT minor-version override (`-1..=256`); advertises `v0.119` by default while negotiating `v0.54..=v0.118` seamlessly. |
 | `LIBTPU_TRACE_PJRT` | Unset | When set to any value, traces every PJRT C-API vtable call to `stderr`. |
+
+### 2.1 Execution Driver Modes, Benchmark Integrity Flags & Provenance Semantics
+
+- **`LIBTPU_REQUIRE_REAL_HARDWARE=1` / `--tpu_driver_mode=hardware` (`PhysicalSiliconStrict`)**: Requires verified physical TPU `TensorCore`/`MXU` execution (or explicit `PJRT_TPU_LIBRARY_PATH` external delegation). Never silently falls back to host CPU threads — returns `LibTpuError::RealHardwareComputeUnavailable` (`PJRT_Error_Code_UNAVAILABLE`) immediately if PCIe `0x1ae0` hardware is absent or guest-VM `PXC_CSRS` clock islands are hypervisor-gated.
+- **`--tpu_driver_mode=auto` (Default)**: Attaches `/dev/vfio/*` (`BAR0` `4 GiB` + `BAR4` `16 MiB`) or `/dev/accel*` (`BAR0` `64 MiB` + `BAR2` `2 GiB`) when available and runs tensor compute on the multi-core host CPU SIMD runtime (`ComputeExecutionProvenance::HostCpuSimdRuntime`) whenever physical `TensorCore` dispatch is gated or offline.
+- **`--tpu_driver_mode=pci_attached_cpu` (`PciAttachedHostCpu`)**: Exercises real Linux `/dev/vfio/*` and `/dev/accel*` device leasing, BAR MMIO probing, and IOMMU page pinning while intentionally running tensor compute on the host CPU SIMD runtime (`ComputeExecutionProvenance::HostCpuSimdRuntime`).
+- **`--tpu_driver_mode=simulated` (`VirtualEmulatorOnly`)**: Pure offline software emulator (`SimulatedTpuHal`) bypassing Linux `sysfs`/`/dev` hardware discovery.
+- **`--xla_tpu_enable_pure_output_memoization={false,true}` (Default `false`)**: Pure-output lineage memoization (`OutputMemoizationPolicy`) is **disabled by default** (`Disabled`) so warm `Execute` benchmarks always execute real kernels; when explicitly opted in (`true`), memoized cache hits record `0` compute FLOPs.
+- **`--xla_tpu_disable_dead_output_elision=true`**: Disables compile-time prefix-slice (`[:k, :k]`) and `SlicedDiagonalDotPass` (`jnp.diag(...)[:k]`) sub-output elision so full dense matrices are materialized end-to-end.
 
 ---
 
@@ -160,8 +187,9 @@ python3 examples/llm_serving_tpu_showcase.py --steps 4 --batch-size 4 --hidden-d
 # Cap emulated per-chip HBM to 16 GiB (v5e) or any custom MiB budget to catch TPU OOMs locally
 eval "$(python3 -m libtpu --print-env --for=maxtext --generation=v5e --topology=2,2,1 --emulated-hbm-limit-mib=16384)"
 
-# Inspect detected host SIMD ISA (e.g. aarch64_neon_bf16 / x86_amx_bf16), sub-team threads, and HBM caps
+# Inspect detected host SIMD ISA (e.g. aarch64_neon_bf16 / x86_amx_bf16), sub-team threads, and HBM caps (human-readable or --info-json; also accepts --host-isa and --virtual-chip-threads)
 python3 -m libtpu --info
+python3 -m libtpu --info-json
 ```
 
 #### 4. `Keras 3` & `KerasHub` (`DeviceMesh` + `ModelParallel` `bfloat16`)
@@ -259,6 +287,10 @@ print("Host:", sdk_slice.get_host_name(), "Chips:", len(sdk_slice.get_chip_coord
 print("Core summary:", tpuz.get_core_state_summary())
 print("Schema preview:", diagnostics.emit_proto_schema("xla.TileProto").splitlines()[0])
 
+# Orthogonal PCIe attachment vs. actual tensor compute provenance inspection
+print("PCIe attachment:", diagnostics.query_pci_attachment())
+print("Compute provenance (dev 0):", diagnostics.query_compute_provenance(device_id=0))
+
 # Hardware diagnostics & real CSR lookup
 csr_offset = libtpu.lookup_csr_by_path("pxc_tc_0_tcs_core_state.PC")
 cb_id = debug.register_debug_callback(lambda: print("TPU debug callback invoked"))
@@ -351,6 +383,11 @@ int verify_pjrt_c11_lifecycle(void) {
     return 2;
   }
 
+  uint8_t pci_attachment = 0;     /* 0=OfflineUnattached, 1=LinuxVfioPci, 2=LinuxGasketAccel */
+  uint8_t compute_provenance = 0; /* 0=HostCpuSimdRuntime, 1=Wgpu, 2=Proxy, 3=PhysicalAsic */
+  (void)libtpu_rs_query_pci_attachment(create_args.client, &pci_attachment);
+  (void)libtpu_rs_query_compute_provenance(create_args.client, 0U, &compute_provenance);
+
   PJRT_Client_Destroy_Args destroy_args = {
       sizeof(PJRT_Client_Destroy_Args),
       NULL,
@@ -381,13 +418,13 @@ int verify_pjrt_c11_lifecycle(void) {
     16. `PJRT_Layouts_Extension` (`ext_type = 4`, `80` B)
     17. `PJRT_RawBuffer_Extension` (`ext_type = 8`, `80` B)
     18. `PJRT_Profiler_Extension` (`ext_type = 1`, `40` B) + `PLUGIN_Profiler_Api` (`104` B)
-- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B on 64-bit / `80` B on 32-bit `wasm32`, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `71` ergonomic `libtpu_rs_*` C helpers (`548` exported C symbols total in `libtpu-c-api`, including `libtpu_rs_query_host_simd_capabilities`, `libtpu_rs_merge_multihost_xspace`, and `libtpu_rs_lower_hlo_to_wgsl_bundle_proto`).
+- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B on 64-bit / `80` B on 32-bit `wasm32`, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `74` ergonomic `libtpu_rs_*` C helpers (`551` exported C symbols total in `libtpu-c-api`, including `libtpu_rs_query_pci_attachment`, `libtpu_rs_query_compute_provenance`, `libtpu_rs_query_host_emulator_counters`, `libtpu_rs_query_host_simd_capabilities`, `libtpu_rs_merge_multihost_xspace`, and `libtpu_rs_lower_hlo_to_wgsl_bundle_proto`).
 
 ---
 
 ## 7. C++20 Zero-Exception RAII & `Result<T>` SDK (`libtpu.hpp`)
 
-`cpp/src/libtpu.hpp` and `cpp/src/libtpu.cpp` build with `-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror` and provide move-only RAII wrappers (`Plugin`, `Client`, `TopologyDescription`, `Device`, `DeviceDescription`, `Memory`, `Buffer`, `RawBuffer`, `AsyncTransferManager`, `CopyToDeviceStream`, `DlPackTensor`, `Executable`, `LoadedExecutable`, `PhaseCompiler`, `XlaTransform`, `ExecuteContext`, `Event`, `CollectiveCommunicator`, `MegaScaleContext`, `MultiSliceConfig`, `FfiCustomCallRegistry`, `Profiler`, `EmbeddingEngine`, `SdkClient`) plus monadic `libtpu::Result<T>`:
+`cpp/src/libtpu.hpp` and `cpp/src/libtpu.cpp` build with `-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror` and provide move-only RAII wrappers (`Plugin`, `PjrtApiView`, `Client`, `TopologyDescription` / `Topology`, `Device`, `DeviceDescription`, `Memory`, `Buffer`, `RawBuffer`, `AsyncTransferManager`, `CopyToDeviceStream`, `DlPackTensor`, `Executable`, `LoadedExecutable`, `TpuExecutableInspector`, `ShardingsInspector`, `PhaseCompiler`, `XlaTransform`, `ExecuteContext`, `Event`, `CollectiveCommunicator` / `Communicator`, `MegaScaleContext` / `MegascaleContext`, `MultiSliceConfig`, `Coordinator`, `FfiCustomCallRegistry` / `FfiRegistry`, `Profiler`, `EmbeddingEngine`, `SdkClient`) plus monadic `libtpu::Result<T>`:
 
 ```cpp
 #include "libtpu.hpp"
@@ -400,6 +437,10 @@ int main() {
   if (!libtpu::Client::create(&client).is_ok()) {
     return 1;
   }
+  const libtpu::PciAttachment pci_kind = client.pci_attachment();
+  const libtpu::ComputeProvenance compute_kind = client.compute_provenance(0U);
+  (void)pci_kind;
+  (void)compute_kind;
 
   const int64_t dims[1] = {4};
   const float a[4] = {1.0F, 2.0F, 3.0F, 4.0F};
@@ -582,7 +623,7 @@ wasmtime run -W simd=y target/wasm32-wasip1/release/examples/wasi_simd128_smoke.
 | **TPU v5e** | Viperfish Lite (`vfc`) | `0x0063` | VFIO (`0x3b`) | `0x10001` | `16 GiB` | `32 MiB` | `128x128` | `1` / `2` | `1` |
 | **TPU v5p** | Viperfish (`vfc`) | `0x0062` | VFIO (`0x3b`) | `0x10003` | `95 GiB` | `64 MiB` | `128x128` | `2` *(Megacore)* / `4` | `1` |
 | **TPU v6e** | Ghostfish / Trillium (`gfc`) | `0x006f` | VFIO (`0x3b`) | `0x10003` | `32 GiB` | `64 MiB` | `256x256` | `1` / `2` | `1` |
-| **TPU7x** | Ironwood (`iwc`) | `0x0076` | VFIO (`0x3b`) | `0x10003` | `192 GiB` | `64 MiB` | `256x256` | `2` *(Megacore)* / `4` | `1` |
+| **TPU7x** | Ironwood (`iwc`) | `0x0076` (`0x0073`/`0x007f`) | VFIO (`0x3b`) | `0x10003` | `192 GiB` | `64 MiB` | `256x256` | `2` *(Megacore)* / `4` | `1` |
 
 ---
 
@@ -591,7 +632,7 @@ wasmtime run -W simd=y target/wasm32-wasip1/release/examples/wasi_simd128_smoke.
 Run all formatting, native 17-crate + `wasm32` (`unknown-unknown` `+simd128` & `wasm-threads`, `wasip1`, `wasip2`) compilation & Clippy/Rustdoc/Ruff/Mypy/Doxygen lints, `<= 6.00 MiB` (`1.62 MiB` measured) `libtpu_web.wasm.br` footprint check, binary ABI verification, 1:1 `.proto` <-> `.rs` schema sync, Rust/Python/C11/C++20 + live JAX tests, and 100.0% doc/line/function/branch coverage checks with:
 
 ```bash
-python3 scripts/pre_commit.py all --check
+python3 scripts/pre_commit.py all --check  # or: make check (make.bat check on Windows)
 ```
 
 Individual stages can also be run directly (`fmt`, `build`, `clippy`, `abi`, `proto-sync`, `benchmarks`, `test`, `shields`). To rerun local or Cloud TPU benchmarks and refresh [`BENCHMARKS.md`](BENCHMARKS.md), use `python3 scripts/update_benchmarks.py --run-local` or `./scripts/experiment_runner.sh diff-jax` (verified via `python3 scripts/update_benchmarks.py --check --assert-budgets`).

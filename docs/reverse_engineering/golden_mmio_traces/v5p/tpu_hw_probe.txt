@@ -12,9 +12,9 @@ cpu cores	: 52
 processor	: 3
 model name	: Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz
 cpu cores	: 52
-MemTotal:       462223224 kB
-MemAvailable:   455957060 kB
-Shmem:             29428 kB
+MemTotal:       462223192 kB
+MemAvailable:   455957880 kB
+Shmem:             42456 kB
 ShmemHugePages:        0 kB
 ShmemPmdMapped:        0 kB
 HugePages_Total:       0
@@ -25,7 +25,7 @@ HugePages_Surp:        0
 === FILESYSTEMS (/ and /dev/shm) ===
 Filesystem      Size  Used Avail Use% Mounted on
 /dev/root        97G  4.6G   93G   5% /
-tmpfs           221G   27M  221G   1% /dev/shm
+tmpfs           221G   39M  221G   1% /dev/shm
 
 === PCIE 0x1ae0 DEVICES ===
 BDF=0000:00:03.0 vendor=0x1ae0 device=0x0062 subsys=0x00ad driver=vfio-pci iommu_group=2 numa=0
@@ -35,7 +35,7 @@ BDF=0000:00:03.0 vendor=0x1ae0 device=0x0062 subsys=0x00ad driver=vfio-pci iommu
 0x0000000000000000 0x0000000000000000 0x0000000000000000
 0x0000007300000000 0x0000007300ffffff 0x000000000014220c
 0x0000000000000000 0x0000000000000000 0x0000000000000000
-BDF=0000:00:04.0 vendor=0x1ae0 device=0x0062 subsys=0x00ad driver=vfio-pci iommu_group=1 numa=0
+BDF=0000:00:04.0 vendor=0x1ae0 device=0x0062 subsys=0x00ad driver=vfio-pci iommu_group=3 numa=0
 0x0000007200000000 0x00000072ffffffff 0x000000000014220c
 0x0000000000000000 0x0000000000000000 0x0000000000000000
 0x0000000000000000 0x0000000000000000 0x0000000000000000
@@ -56,7 +56,7 @@ BDF=0000:00:07.0 vendor=0x1ae0 device=0x001f subsys=0x0000 driver=nvme iommu_gro
 0x0000000000000000 0x0000000000000000 0x0000000000000000
 0x00000000c0101000 0x00000000c010107f 0x0000000000040200
 0x0000000000000000 0x0000000000000000 0x0000000000000000
-BDF=0000:80:00.0 vendor=0x1ae0 device=0x0062 subsys=0x00ad driver=vfio-pci iommu_group=3 numa=1
+BDF=0000:80:00.0 vendor=0x1ae0 device=0x0062 subsys=0x00ad driver=vfio-pci iommu_group=1 numa=1
 0x0000007400000000 0x00000074ffffffff 0x000000000014220c
 0x0000000000000000 0x0000000000000000 0x0000000000000000
 0x0000000000000000 0x0000000000000000 0x0000000000000000
@@ -72,31 +72,31 @@ BDF=0000:80:01.0 vendor=0x1ae0 device=0x0062 subsys=0x00ad driver=vfio-pci iommu
 0x0000000000000000 0x0000000000000000 0x0000000000000000
 
 === CHAR DEVICES (/dev/accel* /dev/vfio/*) ===
-crw-rw-rw- 1 root root 239,   0 Dec 16 23:17 /dev/vfio/0
-crw-rw-rw- 1 root root 239,   3 Dec 16 23:17 /dev/vfio/1
-crw-rw-rw- 1 root root 239,   2 Dec 16 23:17 /dev/vfio/2
-crw-rw-rw- 1 root root 239,   1 Dec 16 23:17 /dev/vfio/3
-crw-rw-rw- 1 root root  10, 196 Dec 16 23:17 /dev/vfio/vfio
+crw-rw-rw- 1 root root 239,   2 Dec 27 19:33 /dev/vfio/0
+crw-rw-rw- 1 root root 239,   1 Dec 27 19:33 /dev/vfio/1
+crw-rw-rw- 1 root root 239,   0 Dec 27 19:33 /dev/vfio/2
+crw-rw-rw- 1 root root 239,   3 Dec 27 19:33 /dev/vfio/3
+crw-rw-rw- 1 root root  10, 196 Dec 27 19:33 /dev/vfio/vfio
 
 /dev/vfio:
 total 0
-drwxr-xr-x  3 root root      160 Dec 16 23:17 .
-drwxr-xr-x 15 root root     3920 Dec 16 23:17 ..
-crw-rw-rw-  1 root root 239,   0 Dec 16 23:17 0
-crw-rw-rw-  1 root root 239,   3 Dec 16 23:17 1
-crw-rw-rw-  1 root root 239,   2 Dec 16 23:17 2
-crw-rw-rw-  1 root root 239,   1 Dec 16 23:17 3
-drwxr-xr-x  2 root root      120 Dec 16 23:17 devices
-crw-rw-rw-  1 root root  10, 196 Dec 16 23:17 vfio
+drwxr-xr-x  3 root root      160 Dec 27 19:33 .
+drwxr-xr-x 15 root root     3920 Dec 27 19:34 ..
+crw-rw-rw-  1 root root 239,   2 Dec 27 19:33 0
+crw-rw-rw-  1 root root 239,   1 Dec 27 19:33 1
+crw-rw-rw-  1 root root 239,   0 Dec 27 19:33 2
+crw-rw-rw-  1 root root 239,   3 Dec 27 19:33 3
+drwxr-xr-x  2 root root      120 Dec 27 19:33 devices
+crw-rw-rw-  1 root root  10, 196 Dec 27 19:33 vfio
 
 /dev/vfio/devices:
 total 0
-drwxr-xr-x 2 root root    120 Dec 16 23:17 .
-drwxr-xr-x 3 root root    160 Dec 16 23:17 ..
-crw------- 1 root root 238, 0 Dec 16 23:17 vfio0
-crw------- 1 root root 238, 1 Dec 16 23:17 vfio1
-crw------- 1 root root 238, 2 Dec 16 23:17 vfio2
-crw------- 1 root root 238, 3 Dec 16 23:17 vfio3
+drwxr-xr-x 2 root root    120 Dec 27 19:33 .
+drwxr-xr-x 3 root root    160 Dec 27 19:33 ..
+crw------- 1 root root 238, 0 Dec 27 19:33 vfio0
+crw------- 1 root root 238, 1 Dec 27 19:33 vfio1
+crw------- 1 root root 238, 2 Dec 27 19:33 vfio2
+crw------- 1 root root 238, 3 Dec 27 19:33 vfio3
 
 === KERNEL MODULES ===
 vfio_pci 16384 0 - Live 0x0000000000000000

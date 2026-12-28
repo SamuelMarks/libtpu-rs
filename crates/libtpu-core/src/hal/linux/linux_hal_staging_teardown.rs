@@ -147,12 +147,17 @@ impl LinuxDeviceHal {
         if self.syscalls.is_real_posix_kernel_driver() {
             let primary_bar0 = self.bar0_aperture.lock().take();
             let primary_bar2 = self.bar2_aperture.lock().take();
+            let primary_bar4 = self.bar4_aperture.lock().take();
             let mut unique_apertures = BTreeMap::new();
-            for ap in [primary_bar0, primary_bar2].into_iter().flatten().chain(
-                chip_map
-                    .values()
-                    .flat_map(|h| [h.bar0_aperture, h.bar2_aperture].into_iter().flatten()),
-            ) {
+            for ap in [primary_bar0, primary_bar2, primary_bar4]
+                .into_iter()
+                .flatten()
+                .chain(chip_map.values().flat_map(|h| {
+                    [h.bar0_aperture, h.bar2_aperture, h.bar4_aperture]
+                        .into_iter()
+                        .flatten()
+                }))
+            {
                 unique_apertures
                     .entry((ap.base_vaddr, ap.size.0))
                     .or_insert(ap);

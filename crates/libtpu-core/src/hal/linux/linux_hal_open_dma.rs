@@ -229,6 +229,13 @@ impl LinuxDeviceHal {
             rings.insert(dev.device_id, HardwareDoorbellRing::new(64));
             runtime_state.register_device_capacity(dev.device_id, cap_u64);
         }
+        let target_mode = config.execution_target_mode();
+        let (hw_dispatch_enabled, hw_dispatch_mode) =
+            if target_mode == crate::config::TpuExecutionTargetMode::PciAttachedHostCpu {
+                (false, crate::config::HardwareDispatchMode::ForceDisable)
+            } else {
+                (config.hw_dispatch_enabled(), config.hw_dispatch_mode())
+            };
         let mmio = EmulatedKernelDriverBackend::default();
         let hal = Self {
             mode,
@@ -238,9 +245,12 @@ impl LinuxDeviceHal {
             mmio,
             bar0_aperture: parking_lot::Mutex::new(None),
             bar2_aperture: parking_lot::Mutex::new(None),
+            bar4_aperture: parking_lot::Mutex::new(None),
             chip_handles: parking_lot::Mutex::new(BTreeMap::new()),
-            hw_dispatch_enabled: config.hw_dispatch_enabled(),
-            hw_dispatch_mode: config.hw_dispatch_mode(),
+            hw_dispatch_enabled,
+            hw_dispatch_mode,
+            execution_target_mode: target_mode,
+            output_memoization_policy: config.output_memoization_policy(),
             hw_dispatch_timeout_ms: config.hw_dispatch_timeout_ms(),
             emulated_hbm_quota_override: config.emulated_hbm_quota_override(),
             sequencer_ready_devices: parking_lot::Mutex::new(std::collections::BTreeSet::new()),

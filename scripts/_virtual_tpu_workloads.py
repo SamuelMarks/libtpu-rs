@@ -18,6 +18,12 @@ from typing import Final, Protocol, TypedDict, cast
 import numpy as np
 import numpy.typing as npt
 
+from scripts._benchmark_integrity import (
+    WorkloadProvenanceTelemetryDict,
+    compute_telemetry_delta,
+    sample_rusage_and_counters,
+)
+
 F64Array = npt.NDArray[np.float64]
 F32Array = npt.NDArray[np.float32]
 I32Array = npt.NDArray[np.int32]
@@ -247,7 +253,13 @@ class IsaScalingSpec:
         return 2 * self.m * self.k * self.n
 
 
-class BackendTimingSample(TypedDict):
+class _OptionalBackendTelemetry(TypedDict, total=False):
+    """Optional `getrusage` host-CPU utilization & provenance telemetry on `BackendTimingSample`."""
+
+    telemetry: WorkloadProvenanceTelemetryDict
+
+
+class BackendTimingSample(_OptionalBackendTelemetry):
     """Per-backend measurement payload emitted by an isolated worker run."""
 
     status: str
@@ -842,6 +854,37 @@ def execute_tpu_gemm_via_pjrt(
             bb = client.buffer_from_bytes(
                 0, libtpu.DataType.BF16, encode_bf16_bytes(b_f64), [k_dim, n_dim]
             )
+            warm_pairs = [
+                (ba, bb),
+                (
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.BF16,
+                        encode_bf16_bytes(a_f64 + 0.0078125),
+                        [m_dim, k_dim],
+                    ),
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.BF16,
+                        encode_bf16_bytes(b_f64 - 0.0078125),
+                        [k_dim, n_dim],
+                    ),
+                ),
+                (
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.BF16,
+                        encode_bf16_bytes(a_f64 - 0.0078125),
+                        [m_dim, k_dim],
+                    ),
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.BF16,
+                        encode_bf16_bytes(b_f64 + 0.0078125),
+                        [k_dim, n_dim],
+                    ),
+                ),
+            ]
         elif dtype == "fp8_e4m3":
             ta8, tb8 = f"tensor<{m_dim}x{k_dim}xf8E4M3FN>", f"tensor<{k_dim}x{n_dim}xf8E4M3FN>"
             tab, tbb = f"tensor<{m_dim}x{k_dim}xbf16>", f"tensor<{k_dim}x{n_dim}xbf16>"
@@ -860,6 +903,21 @@ def execute_tpu_gemm_via_pjrt(
             bb_raw, _ = encode_fp8_e4m3fn_bytes(b_f64)
             ba = client.buffer_from_bytes(0, libtpu.DataType.F8E4M3FN, ab_raw, [m_dim, k_dim])
             bb = client.buffer_from_bytes(0, libtpu.DataType.F8E4M3FN, bb_raw, [k_dim, n_dim])
+            ab_raw1, _ = encode_fp8_e4m3fn_bytes(a_f64 + 0.0625)
+            bb_raw1, _ = encode_fp8_e4m3fn_bytes(b_f64 - 0.0625)
+            ab_raw2, _ = encode_fp8_e4m3fn_bytes(a_f64 - 0.0625)
+            bb_raw2, _ = encode_fp8_e4m3fn_bytes(b_f64 + 0.0625)
+            warm_pairs = [
+                (ba, bb),
+                (
+                    client.buffer_from_bytes(0, libtpu.DataType.F8E4M3FN, ab_raw1, [m_dim, k_dim]),
+                    client.buffer_from_bytes(0, libtpu.DataType.F8E4M3FN, bb_raw1, [k_dim, n_dim]),
+                ),
+                (
+                    client.buffer_from_bytes(0, libtpu.DataType.F8E4M3FN, ab_raw2, [m_dim, k_dim]),
+                    client.buffer_from_bytes(0, libtpu.DataType.F8E4M3FN, bb_raw2, [k_dim, n_dim]),
+                ),
+            ]
         else:
             taf, tbf = f"tensor<{m_dim}x{k_dim}xf32>", f"tensor<{k_dim}x{n_dim}xf32>"
             mlir = (
@@ -881,8 +939,39 @@ def execute_tpu_gemm_via_pjrt(
             bb = client.buffer_from_bytes(
                 0, libtpu.DataType.F32, b_f64.astype("<f4").tobytes(), [k_dim, n_dim]
             )
+            warm_pairs = [
+                (ba, bb),
+                (
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.F32,
+                        (a_f64 + 0.0078125).astype("<f4").tobytes(),
+                        [m_dim, k_dim],
+                    ),
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.F32,
+                        (b_f64 - 0.0078125).astype("<f4").tobytes(),
+                        [k_dim, n_dim],
+                    ),
+                ),
+                (
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.F32,
+                        (a_f64 - 0.0078125).astype("<f4").tobytes(),
+                        [m_dim, k_dim],
+                    ),
+                    client.buffer_from_bytes(
+                        0,
+                        libtpu.DataType.F32,
+                        (b_f64 + 0.0078125).astype("<f4").tobytes(),
+                        [k_dim, n_dim],
+                    ),
+                ),
+            ]
 
-        with ba, bb:
+        try:
             t_c0 = time.perf_counter()
             with client.compile(mlir, fmt="mlir") as exe:
                 with exe.execute(0, [ba, bb]) as out0:
@@ -891,15 +980,21 @@ def execute_tpu_gemm_via_pjrt(
                 out_arr = (
                     np.frombuffer(raw_out, dtype="<f4").astype(np.float64).reshape((m_dim, n_dim))
                 )
-                for _ in range(min(12, max(1, iterations * 2))):
-                    with exe.execute(0, [ba, bb]) as warm_i:
+                for warm_idx in range(min(12, max(1, iterations * 2))):
+                    wa, wb = warm_pairs[warm_idx % len(warm_pairs)]
+                    with exe.execute(0, [wa, wb]) as warm_i:
                         _ = warm_i
                 timings: list[float] = []
-                for _ in range(max(2, iterations)):
+                for step_idx in range(max(2, iterations)):
+                    sa, sb = warm_pairs[step_idx % len(warm_pairs)]
                     t0 = time.perf_counter()
-                    with exe.execute(0, [ba, bb]) as out_i:
+                    with exe.execute(0, [sa, sb]) as out_i:
                         _ = out_i
                     timings.append((time.perf_counter() - t0) * 1000.0)
+        finally:
+            for pair_a, pair_b in warm_pairs:
+                pair_a.close()
+                pair_b.close()
     return (cold_ms, float(min(timings)), float(statistics.median(timings)), out_arr)
 
 
@@ -1042,14 +1137,26 @@ def execute_single_workload_in_process(
         raise ValueError(f"Unknown workload {workload_name!r}")
     spec = catalog[workload_name]
 
+    rusage_before = sample_rusage_and_counters()
     if spec.framework == "jax":
-        return fw_eval.eval_jax_or_serving_workload(
+        sample = fw_eval.eval_jax_or_serving_workload(
             spec, backend, iterations, quick=quick, importer=importer
         )
-    if spec.framework == "pytorch":
-        return fw_eval.eval_pytorch_workload(
+    elif spec.framework == "pytorch":
+        sample = fw_eval.eval_pytorch_workload(
             spec, backend, iterations, quick=quick, importer=importer
         )
-    return fw_eval.eval_tensorflow_or_keras_workload(
-        spec, backend, iterations, quick=quick, importer=importer
+    else:
+        sample = fw_eval.eval_tensorflow_or_keras_workload(
+            spec, backend, iterations, quick=quick, importer=importer
+        )
+    rusage_after = sample_rusage_and_counters()
+    sample["telemetry"] = compute_telemetry_delta(
+        rusage_before,
+        rusage_after,
+        is_official_libtpu=False,
+        workload_name=workload_name,
+        warm_median_ms=sample["warm_median_ms"],
+        explicit_flops=spec.flops if spec.flops > 0 else None,
     )
+    return sample

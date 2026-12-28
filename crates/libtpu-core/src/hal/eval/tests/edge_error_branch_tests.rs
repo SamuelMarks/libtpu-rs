@@ -742,3 +742,130 @@ fn test_eval_ironwood_mx_dot_operand_and_layout_branches() {
             < 1.0e-6_f32
     );
 }
+
+/// Covers broadcast `Clamp`, `Ieee754Full` multi-strip `F32` unary kernels (`>= 64` B),
+/// `eval_dot_general` shape-mismatch fallbacks, and `< 262_144` parallel `S32` binary shards.
+#[test]
+fn test_eval_ieee754_unary_strip_broadcast_clamp_and_dot_fallbacks() -> LibTpuResult<()> {
+    let clamp_t: Vec<u8> = [-2.0_f32, 0.25_f32, 1.5_f32, 3.0_f32]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let clamped = SimulatedTpuHal::eval_select_or_clamp(
+        TpuOpCode::Clamp,
+        ElementType::F32,
+        &[&0.0_f32.to_le_bytes(), &clamp_t, &1.0_f32.to_le_bytes()],
+    );
+    assert_eq!(clamped.len(), 16);
+    let cond_f32_pair: Vec<u8> = [0.0_f32, 1.0_f32]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let selected_non_pred = SimulatedTpuHal::eval_select_or_clamp(
+        TpuOpCode::Select,
+        ElementType::F32,
+        &[&cond_f32_pair, &clamp_t, &clamp_t],
+    );
+    assert_eq!(selected_non_pred.len(), 16);
+
+    {
+        let _ieee = ScopedVpuTranscendentalProfile::enter(VpuTranscendentalProfile::Ieee754Full);
+        let mut strip_vals = Vec::with_capacity(300);
+        strip_vals.push(f32::NAN);
+        strip_vals.push(-2.5_f32);
+        strip_vals.push(0.0_f32);
+        strip_vals.push(2.5_f32);
+        for idx in 4..300_u16 {
+            strip_vals.push(f32::from(idx).mul_add(0.01_f32, -1.5_f32));
+        }
+        let strip_bytes: Vec<u8> = strip_vals.into_iter().flat_map(f32::to_le_bytes).collect();
+        for op in [
+            TpuOpCode::NegF32,
+            TpuOpCode::Abs,
+            TpuOpCode::ExpF32,
+            TpuOpCode::Expm1,
+            TpuOpCode::Log,
+            TpuOpCode::Log1p,
+            TpuOpCode::Sqrt,
+            TpuOpCode::Rsqrt,
+            TpuOpCode::TanhF32,
+            TpuOpCode::Logistic,
+            TpuOpCode::Sine,
+            TpuOpCode::Cosine,
+            TpuOpCode::Floor,
+            TpuOpCode::Ceil,
+            TpuOpCode::RoundNearestEven,
+            TpuOpCode::RoundNearestAfz,
+            TpuOpCode::Sign,
+        ] {
+            let res = SimulatedTpuHal::eval_unary_op(op, ElementType::F32, &strip_bytes);
+            assert_eq!(res.len(), strip_bytes.len());
+        }
+    }
+
+    let sh_2x3 = Shape::new(ElementType::F32, vec![2, 3], None, None)?;
+    let sh_4x5 = Shape::new(ElementType::F32, vec![4, 5], None, None)?;
+    let sh_3x5 = Shape::new(ElementType::F32, vec![3, 5], None, None)?;
+    let sh_bad = Shape::new(ElementType::F32, vec![9, 9], None, None)?;
+    let sh_scalar = Shape::new(ElementType::F32, Vec::new(), None, None)?;
+    let v_lhs = [1.0_f64; 6];
+    let v_rhs_bad = [1.0_f64; 20];
+    let v_rhs_ok = [1.0_f64; 15];
+
+    // Outer product rejected (`dot_rhs_contracting_dims` non-empty) + `lhs_k != rhs_k` fallback (`None` & `Some`).
+    let mismatch_none = InstructionAttrs {
+        input_shapes: vec![sh_2x3.clone(), sh_4x5.clone()],
+        dot_rhs_contracting_dims: vec![0],
+        ..InstructionAttrs::default()
+    };
+    assert_eq!(
+        SimulatedTpuHal::eval_dot_general(ElementType::F32, &v_lhs, &v_rhs_bad, &mismatch_none)
+            .len(),
+        0
+    );
+    let mismatch_some = InstructionAttrs {
+        input_shapes: vec![sh_2x3.clone(), sh_4x5],
+        output_shape: Some(sh_bad.clone()),
+        dot_rhs_contracting_dims: vec![0],
+        ..InstructionAttrs::default()
+    };
+    assert_eq!(
+        SimulatedTpuHal::eval_dot_general(ElementType::F32, &v_lhs, &v_rhs_bad, &mismatch_some)
+            .len(),
+        81 * 4
+    );
+    // `lhs_k == rhs_k` with mismatched `output_shape` (`out_matches == false`) and empty `dims` (`out_matches == true`).
+    let out_mismatch = InstructionAttrs {
+        input_shapes: vec![sh_2x3.clone(), sh_3x5.clone()],
+        output_shape: Some(sh_bad),
+        dot_rhs_contracting_dims: vec![0],
+        ..InstructionAttrs::default()
+    };
+    assert_eq!(
+        SimulatedTpuHal::eval_dot_general(ElementType::F32, &v_lhs, &v_rhs_ok, &out_mismatch).len(),
+        81 * 4
+    );
+    let out_empty_dims = InstructionAttrs {
+        input_shapes: vec![sh_2x3, sh_3x5],
+        output_shape: Some(sh_scalar),
+        dot_rhs_contracting_dims: vec![0],
+        ..InstructionAttrs::default()
+    };
+    assert_eq!(
+        SimulatedTpuHal::eval_dot_general(ElementType::F32, &v_lhs, &v_rhs_ok, &out_empty_dims)
+            .len(),
+        10 * 4
+    );
+
+    // `< 262_144`-element `S32` binary shard path (`n = 32`).
+    let s32_buf = vec![1_u8; 32 * 4];
+    let s32_out = SimulatedTpuHal::try_eval_large_parallel_binary_op_with_isa(
+        TpuOpCode::AddS32,
+        ElementType::S32,
+        &s32_buf,
+        &s32_buf,
+        SimdIsaLevel::ScalarPortable,
+    );
+    assert_eq!(s32_out.as_ref().map(Vec::len), Some(32 * 4));
+    Ok(())
+}

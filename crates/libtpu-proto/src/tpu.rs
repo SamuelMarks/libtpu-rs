@@ -11,14 +11,14 @@ use super::descriptor::ProtoSchemaMessage;
 use std::collections::BTreeMap;
 
 pub use super::descriptor::generated_prost_schemas::libtpu::ext::tpu::{
-    ChipThermalThrottleSummaryProto, CollatedTpuEmbeddingMemoryProto,
-    FrequencyScalingTelemetryProto, HloModuleFingerprintProto, MosaicBackendConfigProto,
-    MosaicDmaDescriptorProto, MosaicScratchpadLayoutProto, TpuCompilationFingerprintProto,
-    TpuCompilerEnvironmentFingerprintProto, TpuEmbeddingHostNetworkConfigProto,
-    TpuEmbeddingMemoryConfigProto, TpuEmbeddingPartitionedConfigProto, TpuPowerStateProto,
-    TpuzActiveHloExecutionTraceProto, TpuzCoreTelemetrySnapshotProto,
-    TpuzLiveBufferAllocationProto, WebGpuAdapterTelemetryProto, WgslComputeStageProto,
-    WgslExecutableBundleProto, WgslVliwVmExecutionSummaryProto,
+    ChainedGemmVerificationProto, ChipThermalThrottleSummaryProto, CollatedTpuEmbeddingMemoryProto,
+    ComputeProvenanceReportProto, FrequencyScalingTelemetryProto, HloModuleFingerprintProto,
+    MosaicBackendConfigProto, MosaicDmaDescriptorProto, MosaicScratchpadLayoutProto,
+    TpuCompilationFingerprintProto, TpuCompilerEnvironmentFingerprintProto,
+    TpuEmbeddingHostNetworkConfigProto, TpuEmbeddingMemoryConfigProto,
+    TpuEmbeddingPartitionedConfigProto, TpuPowerStateProto, TpuzActiveHloExecutionTraceProto,
+    TpuzCoreTelemetrySnapshotProto, TpuzLiveBufferAllocationProto, WebGpuAdapterTelemetryProto,
+    WgslComputeStageProto, WgslExecutableBundleProto, WgslVliwVmExecutionSummaryProto,
 };
 pub use super::descriptor::generated_prost_schemas::asic_sw::{
     AnalyzerInfo as CoredumpAnalyzerInfoProto, CoreDump as CoreDumpProto,

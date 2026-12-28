@@ -190,7 +190,7 @@ impl LibTpuError {
                     d.target_triple, d.feature, d.reason
                 ),
             ),
-            _ => return,
+            _ => return self.append_provenance_audit_payload(out),
         };
         out.push(ErrorPayload::new(String::from(key), body.into_bytes()));
     }
@@ -252,7 +252,7 @@ impl LibTpuError {
                 secondary_addr = 1;
                 reason = &d.reason;
             }
-            _ => return None,
+            _ => return self.encode_provenance_audit_envelope_wire_bytes(),
         }
 
         let mut buf = Vec::with_capacity(128);

@@ -85,7 +85,8 @@ impl LibTpuError {
             | Self::VirtualMeshThreadBudgetError(_)
             | Self::PipelinedLargeCollectiveChunkError(_)
             | Self::WgslShaderLoweringError(_)
-            | Self::WgslVliwBitstreamTrap(_) => PjrtErrorCode::InvalidArgument,
+            | Self::WgslVliwBitstreamTrap(_)
+            | Self::DotGeneralDimensionContractMismatch(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_)
@@ -185,7 +186,8 @@ impl LibTpuError {
             | Self::SparseCoreDispatchFailed { .. }
             | Self::AutotuneFailure { .. }
             | Self::SymbolExportManifestError(_)
-            | Self::HardwareAsicTrapError(_) => PjrtErrorCode::Internal,
+            | Self::HardwareAsicTrapError(_)
+            | Self::SiliconAntiEmulationGateFailed(_) => PjrtErrorCode::Internal,
             Self::HardwareIoError { .. }
             | Self::EventFdError { .. }
             | Self::SysfsDiscoveryFailed { .. }
@@ -219,6 +221,7 @@ impl LibTpuError {
             | Self::IronwoodPhysicalSiliconBringUpError(_)
             | Self::WebGpuAdapterUnavailable(_)
             | Self::WebGpuDeviceExecutionError(_)
+            | Self::RealHardwareComputeUnavailable(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
         }
@@ -336,7 +339,9 @@ impl LibTpuError {
             | Self::IronwoodPhysicalSiliconBringUpError(_)
             | Self::MultiRackPtpXSpaceMergeError(_)
             | Self::WebGpuAdapterUnavailable(_)
-            | Self::WebGpuDeviceExecutionError(_) => 3,
+            | Self::WebGpuDeviceExecutionError(_)
+            | Self::RealHardwareComputeUnavailable(_)
+            | Self::SiliconAntiEmulationGateFailed(_) => 3,
             _ => 0,
         }
     }

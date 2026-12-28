@@ -10,4 +10,6 @@ pub use libtpu_types::types::element::{
     validate_ironwood_silicon_csr_status,
 };
 pub use libtpu_types::types::*;
-pub use libtpu_types::types::{address, element, enums, hardware, ids, shape, silicon, web_wgsl};
+pub use libtpu_types::types::{
+    address, element, enums, hardware, ids, provenance, shape, silicon, web_wgsl,
+};

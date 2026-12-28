@@ -544,6 +544,27 @@ impl PjrtCoreClient {
         self.hal.execution_backend_provenance()
     }
 
+    /// Reports the physical Linux `PCIe` character-device attachment state of this client
+    /// ([`crate::types::PciDeviceAttachmentKind`]).
+    #[must_use]
+    pub fn pci_device_attachment(&self) -> crate::types::PciDeviceAttachmentKind {
+        self.hal.pci_device_attachment()
+    }
+
+    /// Reports where tensor operations actually execute for `device_id` on this client
+    /// ([`crate::types::ComputeExecutionProvenance`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    #[must_use]
+    pub fn compute_execution_provenance(
+        &self,
+        device_id: DeviceId,
+    ) -> crate::types::ComputeExecutionProvenance {
+        self.hal.compute_execution_provenance(device_id)
+    }
+
     /// Creates a [`PjrtCoreClient`] backed directly by [`crate::hal::HalBackend::from_config`].
     ///
     /// # Arguments

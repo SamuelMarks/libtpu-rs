@@ -4,6 +4,22 @@
 use super::*;
 use std::fmt::Write as _;
 
+/// Control-flow, function/composite/custom calls, SPMD collectives, and Shardy (`sdy`) emitters.
+///
+mod collectives_control_flow;
+/// Contraction, convolution, window-reduction, gather, and scatter emitters.
+///
+mod dot_conv_gather_scatter;
+
+pub(super) use self::collectives_control_flow::{
+    emit_call_or_composite_v6, emit_collective_or_channel_v6, emit_control_flow_v6,
+    emit_custom_call_v6, emit_sdy_manual_computation_v6,
+};
+pub(super) use self::dot_conv_gather_scatter::{
+    classify_and_decode_dot_general_v6, emit_convolution_v6, emit_dot_general_v6, emit_fft_v6,
+    emit_gather_v6, emit_ragged_dot_v6, emit_reduce_window_v6, emit_scatter_v6,
+};
+
 /// Skips an upstream LLVM MLIR `ver >= 3` `UseListOrders` payload for `num_values` SSA definitions.
 ///
 /// # Arguments
@@ -230,7 +246,6 @@ pub(super) fn parse_ir_region(
 /// * `next_tmp` - Mutable counter generating unique SSA result names.
 /// * `indent` - Leading indentation spaces.
 /// * `out` - Output MLIR text buffer.
-#[allow(clippy::too_many_lines)]
 #[cfg(test)]
 pub(super) fn emit_v6_op(
     op: &V6OpNode,
@@ -321,58 +336,18 @@ pub(super) fn emit_v6_op_with_consumers(
             let _ = writeln!(out, "{pad}{res_lhs}stablehlo.constant {dense_s} : {ty_s}");
         }
         "stablehlo.dot_general" => {
-            let (lb, rb, lc, rc) = if prop_vals.len() >= 5 {
-                // VHLO `dot_general_v2` (12 alphabetical ODS properties): [2, 4, 8, 10]
-                // VHLO `dot_general_v1` (5 alphabetical ODS properties):  [0, 1, 3, 4]
-                let slots = if prop_vals.len() >= 12 {
-                    [2_usize, 4, 8, 10]
-                } else {
-                    [0_usize, 1, 3, 4]
-                };
-                let fetch_dims = |pos: usize| -> Vec<i64> {
-                    let s_idx = slots.get(pos).copied().unwrap_or(0);
-                    let a_idx =
-                        usize::try_from(prop_vals.get(s_idx).copied().unwrap_or(0)).unwrap_or(0);
-                    tables.attr_as_i64_vec(a_idx)
-                };
-                (fetch_dims(0), fetch_dims(2), fetch_dims(1), fetch_dims(3))
-            } else {
-                prop_vals
-                    .iter()
-                    .find_map(|&pv| {
-                        let d_idx = usize::try_from(pv).unwrap_or(usize::MAX);
-                        match tables.attrs.get(d_idx) {
-                            Some(RawV6Attr::DotDims(a, b, c, d)) => {
-                                Some((a.clone(), b.clone(), c.clone(), d.clone()))
-                            }
-                            _ => None,
-                        }
-                    })
-                    .unwrap_or_else(|| (Vec::new(), Vec::new(), vec![1], vec![0]))
-            };
-            let precs = if prop_vals.len() >= 12 {
-                tables.extract_precision_config(prop_vals, &[], &[7], op.dict_attr_idx)
-            } else if prop_vals.len() >= 5 {
-                tables.extract_precision_config(prop_vals, &[], &[2], op.dict_attr_idx)
-            } else {
-                tables.extract_precision_config(prop_vals, &[1, 2], &[1, 2], op.dict_attr_idx)
-            };
-            let prec_suffix = if precs.iter().any(|&p| p != "DEFAULT") {
-                format!(", precision = [{}]", precs.join(", "))
-            } else {
-                String::new()
-            };
-            let fmt_list = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            let _ = writeln!(
-                out,
-                "{pad}{res_lhs}stablehlo.dot_general {}, {}, #stablehlo.dot<lhs_batching_dimensions = [{}], rhs_batching_dimensions = [{}], lhs_contracting_dimensions = [{}], rhs_contracting_dimensions = [{}]>{prec_suffix} : () -> {rty}",
-                opnd_strs.first().map_or("%arg0", String::as_str),
-                opnd_strs.get(1).map_or("%arg1", String::as_str),
-                fmt_list(&lb),
-                fmt_list(&rb),
-                fmt_list(&lc),
-                fmt_list(&rc),
+            emit_dot_general_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, out,
+            );
+        }
+        "stablehlo.ragged_dot" => {
+            emit_ragged_dot_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, out,
+            );
+        }
+        "stablehlo.fft" => {
+            emit_fft_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, out,
             );
         }
         "stablehlo.broadcast" => {
@@ -470,7 +445,6 @@ pub(super) fn emit_v6_op_with_consumers(
             );
         }
         "stablehlo.compare" => {
-            // ODS props = [compare_type(optional), comparison_direction]: scan for `CmpDir`.
             let dir = prop_vals
                 .iter()
                 .find_map(|&pv| {
@@ -520,7 +494,6 @@ pub(super) fn emit_v6_op_with_consumers(
             );
         }
         "stablehlo.pad" => {
-            // ODS alphabetical order: [edge_padding_high, edge_padding_low, interior_padding]
             let high = prop_vals
                 .first()
                 .map_or_else(Vec::new, |&pv| tables.prop_i64_vec(pv));
@@ -558,202 +531,22 @@ pub(super) fn emit_v6_op_with_consumers(
                 opnd_strs.first().map_or("%arg0", String::as_str),
             );
         }
-        "stablehlo.reduce_window" => {
-            // ODS alphabetical order: [base_dilations(opt), padding(opt), window_dilations(opt), window_dimensions, window_strides(opt)]
-            let fmt_v = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-            let b_dil = prop_vals
-                .first()
-                .map_or_else(Vec::new, |&pv| tables.prop_i64_vec(pv));
-            let pad_flat = prop_vals
-                .get(1)
-                .map_or_else(Vec::new, |&pv| tables.prop_i64_vec(pv));
-            let w_dil = prop_vals
-                .get(2)
-                .map_or_else(Vec::new, |&pv| tables.prop_i64_vec(pv));
-            let w_dims = prop_vals
-                .get(3)
-                .map_or_else(Vec::new, |&pv| tables.prop_i64_vec(pv));
-            let w_strides = prop_vals
-                .get(4)
-                .map_or_else(Vec::new, |&pv| tables.prop_i64_vec(pv));
-            let rty = if res_tys.len() <= 1 {
-                String::from(res_tys.first().map_or("tensor<f32>", String::as_str))
-            } else {
-                format!("({})", res_tys.join(", "))
-            };
-            let mut attr_parts = Vec::new();
-            if !w_dims.is_empty() {
-                attr_parts.push(format!(
-                    "window_dimensions = array<i64: {}>",
-                    fmt_v(&w_dims)
-                ));
-            }
-            if !w_strides.is_empty() {
-                attr_parts.push(format!(
-                    "window_strides = array<i64: {}>",
-                    fmt_v(&w_strides)
-                ));
-            }
-            if !pad_flat.is_empty() {
-                attr_parts.push(format!("padding = array<i64: {}>", fmt_v(&pad_flat)));
-            }
-            if !b_dil.is_empty() {
-                attr_parts.push(format!("lhs_dilation = array<i64: {}>", fmt_v(&b_dil)));
-            }
-            if !w_dil.is_empty() {
-                attr_parts.push(format!("rhs_dilation = array<i64: {}>", fmt_v(&w_dil)));
-            }
-            let attr_str = if attr_parts.is_empty() {
-                String::new()
-            } else {
-                format!(" {{{}}}", attr_parts.join(", "))
-            };
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}"stablehlo.reduce_window"({}) ({{"#,
-                opnd_strs.join(", ")
+        "stablehlo.reduce_window" | "stablehlo.select_and_scatter" => {
+            emit_reduce_window_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, ssa_names, next_tmp,
+                indent, out,
             );
-            if let Some(reg) = op.regions.first() {
-                emit_v6_region_body(reg, tables, ssa_names, next_tmp, indent + 2, out);
-            }
-            let _ = writeln!(out, "{pad}}}){attr_str} : () -> {rty}");
         }
         "stablehlo.scatter" => {
-            let fmt_v = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-            let mut sdn_opt = None;
-            for &pv in prop_vals {
-                let idx = usize::try_from(pv).unwrap_or(usize::MAX);
-                if let Some(RawV6Attr::ScatterDims(uwd, iwd, ib, sib, sd2o, ivd)) =
-                    tables.attrs.get(idx)
-                {
-                    sdn_opt = Some((
-                        uwd.clone(),
-                        iwd.clone(),
-                        ib.clone(),
-                        sib.clone(),
-                        sd2o.clone(),
-                        *ivd,
-                    ));
-                    break;
-                }
-            }
-            if sdn_opt.is_none() && prop_vals.len() >= 8 {
-                // VHLO `scatter_v1` / `scatter_v2` 8 flattened properties:
-                // [0]=index_vector_dim, [1]=indices_are_sorted, [2]=input_batching_dims,
-                // [3]=inserted_window_dims, [4]=scatter_dims_to_operand_dims,
-                // [5]=scatter_indices_batching_dims, [6]=unique_indices, [7]=update_window_dims
-                let ivd = prop_vals
-                    .first()
-                    .and_then(|&v| tables.prop_i64(v))
-                    .unwrap_or(0);
-                let ib = prop_vals
-                    .get(2)
-                    .map_or_else(Vec::new, |&v| tables.prop_i64_vec(v));
-                let iwd = prop_vals
-                    .get(3)
-                    .map_or_else(Vec::new, |&v| tables.prop_i64_vec(v));
-                let sd2o = prop_vals
-                    .get(4)
-                    .map_or_else(Vec::new, |&v| tables.prop_i64_vec(v));
-                let sib = prop_vals
-                    .get(5)
-                    .map_or_else(Vec::new, |&v| tables.prop_i64_vec(v));
-                let uwd = prop_vals
-                    .get(7)
-                    .map_or_else(Vec::new, |&v| tables.prop_i64_vec(v));
-                sdn_opt = Some((uwd, iwd, ib, sib, sd2o, ivd));
-            }
-            let attr_str = if let Some((uwd, iwd, ib, sib, sd2o, ivd)) = sdn_opt {
-                format!(
-                    " {{update_window_dims = array<i64: {}>, inserted_window_dims = array<i64: {}>, input_batching_dims = array<i64: {}>, scatter_indices_batching_dims = array<i64: {}>, scatter_dims_to_operand_dims = array<i64: {}>, index_vector_dim = {ivd} : i64}}",
-                    fmt_v(&uwd),
-                    fmt_v(&iwd),
-                    fmt_v(&ib),
-                    fmt_v(&sib),
-                    fmt_v(&sd2o),
-                )
-            } else {
-                String::new()
-            };
-            let rty = if res_tys.len() <= 1 {
-                String::from(res_tys.first().map_or("tensor<f32>", String::as_str))
-            } else {
-                format!("({})", res_tys.join(", "))
-            };
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}"stablehlo.scatter"({}) ({{"#,
-                opnd_strs.join(", ")
+            emit_scatter_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, ssa_names, next_tmp,
+                indent, out,
             );
-            if let Some(reg) = op.regions.first() {
-                emit_v6_region_body(reg, tables, ssa_names, next_tmp, indent + 2, out);
-            }
-            let _ = writeln!(out, "{pad}}}){attr_str} : () -> {rty}");
         }
-        "stablehlo.gather" => {
-            let fmt_v = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-            let mut gdn_opt = None;
-            let mut slice_sizes = Vec::new();
-            for &pv in prop_vals {
-                let idx = usize::try_from(pv).unwrap_or(usize::MAX);
-                match tables.attrs.get(idx) {
-                    Some(RawV6Attr::GatherDims(off, col, ob, sib, sim, ivd)) => {
-                        gdn_opt = Some((
-                            off.clone(),
-                            col.clone(),
-                            ob.clone(),
-                            sib.clone(),
-                            sim.clone(),
-                            *ivd,
-                        ));
-                    }
-                    Some(RawV6Attr::DenseArray(..) | RawV6Attr::DenseElements(..)) => {
-                        slice_sizes = tables.attr_as_i64_vec(idx);
-                    }
-                    _ => {}
-                }
-            }
-            if gdn_opt.is_none() && prop_vals.len() >= 8 {
-                let p_idx =
-                    |i: usize| usize::try_from(prop_vals.get(i).copied().unwrap_or(0)).unwrap_or(0);
-                let col = tables.attr_as_i64_vec(p_idx(0));
-                let ivd = tables.attr_as_i64(p_idx(1)).unwrap_or(0);
-                let off = tables.attr_as_i64_vec(p_idx(3));
-                let ob = tables.attr_as_i64_vec(p_idx(4));
-                slice_sizes = tables.attr_as_i64_vec(p_idx(5));
-                let sim = tables.attr_as_i64_vec(p_idx(6));
-                let sib = tables.attr_as_i64_vec(p_idx(7));
-                gdn_opt = Some((off, col, ob, sib, sim, ivd));
-            } else if gdn_opt.is_none() && prop_vals.len() >= 6 {
-                let p_idx =
-                    |i: usize| usize::try_from(prop_vals.get(i).copied().unwrap_or(0)).unwrap_or(0);
-                let col = tables.attr_as_i64_vec(p_idx(0));
-                let ivd = tables.attr_as_i64(p_idx(1)).unwrap_or(0);
-                let off = tables.attr_as_i64_vec(p_idx(3));
-                slice_sizes = tables.attr_as_i64_vec(p_idx(4));
-                let sim = tables.attr_as_i64_vec(p_idx(5));
-                gdn_opt = Some((off, col, Vec::new(), Vec::new(), sim, ivd));
-            }
-            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            if let Some((off, col, ob, sib, sim, ivd)) = gdn_opt {
-                let _ = writeln!(
-                    out,
-                    r#"{pad}{res_lhs}"stablehlo.gather"({}) {{offset_dims = array<i64: {}>, collapsed_slice_dims = array<i64: {}>, operand_batching_dims = array<i64: {}>, start_indices_batching_dims = array<i64: {}>, start_index_map = array<i64: {}>, index_vector_dim = {ivd} : i64, slice_sizes = array<i64: {}>}} : () -> {rty}"#,
-                    opnd_strs.join(", "),
-                    fmt_v(&off),
-                    fmt_v(&col),
-                    fmt_v(&ob),
-                    fmt_v(&sib),
-                    fmt_v(&sim),
-                    fmt_v(&slice_sizes),
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{pad}{res_lhs}stablehlo.gather {} : () -> {rty}",
-                    opnd_strs.join(", ")
-                );
-            }
+        "stablehlo.gather" | "stablehlo.dynamic_gather" => {
+            emit_gather_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, out,
+            );
         }
         "stablehlo.sort" => {
             let dim = prop_vals
@@ -871,542 +664,53 @@ pub(super) fn emit_v6_op_with_consumers(
                 "{pad}}}) {{dimensions = array<i64: {ds}>}} : () -> {rty}"
             );
         }
-        "stablehlo.while" => {
-            let rty = if res_tys.len() == 1 {
-                res_tys.first().cloned().unwrap_or_default()
-            } else {
-                format!("({})", res_tys.join(", "))
-            };
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}"stablehlo.while"({}) ({{"#,
-                opnd_strs.join(", ")
-            );
-            if let Some(cond_reg) = op.regions.first() {
-                emit_v6_region_body(cond_reg, tables, ssa_names, next_tmp, indent + 2, out);
-            }
-            let _ = writeln!(out, "{pad}}}, {{");
-            if let Some(do_reg) = op.regions.get(1) {
-                emit_v6_region_body(do_reg, tables, ssa_names, next_tmp, indent + 2, out);
-            }
-            let _ = writeln!(out, "{pad}}}) : () -> {rty}");
-        }
-        "stablehlo.case" => {
-            let rty = if res_tys.len() == 1 {
-                res_tys.first().cloned().unwrap_or_default()
-            } else {
-                format!("({})", res_tys.join(", "))
-            };
-            let idx_opnd = opnd_strs.first().map_or("%arg0", String::as_str);
-            let _ = write!(out, r#"{pad}{res_lhs}"stablehlo.case"({idx_opnd}) ("#);
-            for (r_i, reg) in op.regions.iter().enumerate() {
-                if r_i > 0 {
-                    let _ = write!(out, ", ");
-                }
-                let _ = writeln!(out, "{{");
-                let mut branch_ssa = if reg.is_isolated {
-                    Vec::new()
-                } else {
-                    ssa_names.to_vec()
-                };
-                emit_v6_ops(&reg.ops, tables, &mut branch_ssa, next_tmp, indent + 2, out);
-                let _ = write!(out, "{pad}}}");
-            }
-            let _ = writeln!(out, ") : () -> {rty}");
-        }
-        "func.call" => {
-            let callee = prop_vals
-                .iter()
-                .find_map(|&pv| {
-                    let idx = usize::try_from(pv).ok()?;
-                    let s = match tables.attrs.get(idx) {
-                        Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) => s.as_str(),
-                        _ => "",
-                    };
-                    (!s.is_empty()).then_some(s)
-                })
-                .or_else(|| {
-                    let di = op.dict_attr_idx?;
-                    if let Some(RawV6Attr::Dict(pairs)) = tables.attrs.get(di) {
-                        for &(_k, v_i) in pairs {
-                            if let Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) =
-                                tables.attrs.get(v_i)
-                                && !s.is_empty()
-                            {
-                                return Some(s.as_str());
-                            }
-                        }
-                    }
-                    None
-                })
-                .unwrap_or("helper");
-            let rty = if res_tys.len() == 1 {
-                res_tys.first().cloned().unwrap_or_default()
-            } else {
-                format!("({})", res_tys.join(", "))
-            };
-            let _ = writeln!(
-                out,
-                "{pad}{res_lhs}func.call @{callee}({}) : () -> {rty}",
-                opnd_strs.join(", ")
+        "stablehlo.while" | "stablehlo.case" => {
+            emit_control_flow_v6(
+                op, &pad, res_lhs, &opnd_strs, &res_tys, tables, ssa_names, next_tmp, indent, out,
             );
         }
-        "stablehlo.composite" => {
-            let find_decomp = |require_impl: bool| -> Option<&str> {
-                for &pv in prop_vals {
-                    for cand in [pv, pv >> 1] {
-                        let idx = usize::try_from(cand).unwrap_or(usize::MAX);
-                        if let Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) =
-                            tables.attrs.get(idx)
-                            && !s.is_empty()
-                            && (!require_impl || s.contains(".impl"))
-                        {
-                            return Some(s.as_str());
-                        }
-                    }
-                }
-                if let Some(di) = op.dict_attr_idx
-                    && let Some(vi) = tables.dict_get(di, "decomposition")
-                    && let Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) = tables.attrs.get(vi)
-                    && !s.is_empty()
-                {
-                    return Some(s.as_str());
-                }
-                None
-            };
-            let callee = find_decomp(true)
-                .or_else(|| find_decomp(false))
-                .unwrap_or("helper");
-            let rty = if res_tys.len() == 1 {
-                res_tys.first().cloned().unwrap_or_default()
-            } else {
-                format!("({})", res_tys.join(", "))
-            };
-            let _ = writeln!(
-                out,
-                "{pad}{res_lhs}func.call @{callee}({}) : () -> {rty}",
-                opnd_strs.join(", ")
+        "func.call" | "stablehlo.composite" => {
+            emit_call_or_composite_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, out,
             );
         }
         "stablehlo.custom_call" => {
-            let bc_str = prop_vals
-                .get(1)
-                .and_then(|&pv| tables.attrs.get(usize::try_from(pv).ok()?))
-                .and_then(|a| match a {
-                    RawV6Attr::Str(s) if s.contains("\"body\":") => Some(s.clone()),
-                    _ => None,
-                })
-                .or_else(|| {
-                    for &pv in prop_vals {
-                        for cand in [pv, pv >> 1] {
-                            let idx = usize::try_from(cand).unwrap_or(usize::MAX);
-                            if let Some(RawV6Attr::Str(s)) = tables.attrs.get(idx)
-                                && s.contains("\"body\":")
-                            {
-                                return Some(s.clone());
-                            }
-                        }
-                    }
-                    if let Some(di) = op.dict_attr_idx
-                        && let Some(RawV6Attr::Dict(pairs)) = tables.attrs.get(di)
-                    {
-                        for &(_k, v_i) in pairs {
-                            if let Some(RawV6Attr::Str(s)) = tables.attrs.get(v_i)
-                                && s.contains("\"body\":")
-                            {
-                                return Some(s.clone());
-                            }
-                        }
-                    }
-                    None
-                })
-                .unwrap_or_default();
-            let target = prop_vals
-                .iter()
-                .find_map(|&pv| {
-                    let raw = if (pv & 1) != 0
-                        && usize::try_from(pv).unwrap_or(usize::MAX) >= tables.attrs.len()
-                    {
-                        pv >> 1
-                    } else {
-                        pv
-                    };
-                    let idx = usize::try_from(raw).unwrap_or(usize::MAX);
-                    match tables.attrs.get(idx) {
-                        Some(RawV6Attr::Str(s))
-                            if s.starts_with("mhlo.")
-                                || s.starts_with("chlo.")
-                                || s.starts_with("tpu_")
-                                || s.starts_with("SPMD")
-                                || matches!(
-                                    s.as_str(),
-                                    "Sharding" | "Eigh" | "Qr" | "Lu" | "TopK"
-                                ) =>
-                        {
-                            Some(s.clone())
-                        }
-                        _ => None,
-                    }
-                })
-                .or_else(|| {
-                    prop_vals
-                        .get(2)
-                        .and_then(|&pv| tables.attrs.get(usize::try_from(pv).unwrap_or(usize::MAX)))
-                        .and_then(|a| match a {
-                            RawV6Attr::Str(s) if !s.is_empty() => Some(s.clone()),
-                            _ => None,
-                        })
-                })
-                .unwrap_or_else(|| {
-                    for &pv in prop_vals {
-                        let idx = usize::try_from(
-                            if (pv & 1) != 0
-                                && usize::try_from(pv).unwrap_or(usize::MAX) >= tables.attrs.len()
-                            {
-                                pv >> 1
-                            } else {
-                                pv
-                            },
-                        )
-                        .unwrap_or(0);
-                        if let Some(RawV6Attr::Str(s)) = tables.attrs.get(idx)
-                            && !s.is_empty()
-                            && !s.starts_with('{')
-                            && !s.chars().all(|c| c.is_ascii_digit())
-                        {
-                            return s.clone();
-                        }
-                    }
-                    String::from("custom_target")
-                });
-            let rty_multi = if res_tys.len() <= 1 {
-                String::from(res_tys.first().map_or("tensor<f32>", String::as_str))
-            } else {
-                format!("({})", res_tys.join(", "))
-            };
-            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            if let Some(stem) = target
-                .strip_prefix("mhlo.")
-                .or_else(|| target.strip_prefix("chlo."))
-            {
-                if matches!(stem, "topk" | "top_k") {
-                    if let [tup_ti] = op.result_types.as_slice()
-                        && let Some(RawV6Type::Tuple(elem_tys)) = tables.types.get(*tup_ti)
-                        && elem_tys.len() >= 2
-                    {
-                        let tk_tmp = format!("%tk{}", *next_tmp);
-                        *next_tmp += 1;
-                        let elem_strs: Vec<String> =
-                            elem_tys.iter().map(|&t| tables.fmt_type(t, 0)).collect();
-                        let _ = writeln!(
-                            out,
-                            r#"{pad}{tk_tmp}:{} = "stablehlo.top_k"({}) : () -> ({})"#,
-                            elem_tys.len(),
-                            opnd_strs.join(", "),
-                            elem_strs.join(", ")
-                        );
-                        let refs: Vec<String> = (0..elem_tys.len())
-                            .map(|i| format!("{tk_tmp}#{i}"))
-                            .collect();
-                        let _ = writeln!(
-                            out,
-                            "{pad}{res_lhs}stablehlo.tuple {} : () -> {rty}",
-                            refs.join(", ")
-                        );
-                        return;
-                    }
-                    let _ = writeln!(
-                        out,
-                        r#"{pad}{res_lhs}"stablehlo.top_k"({}) : () -> {rty_multi}"#,
-                        opnd_strs.join(", ")
-                    );
-                    return;
-                }
-                let _ = writeln!(
-                    out,
-                    r#"{pad}{res_lhs}"chlo.{stem}"({}) : () -> {rty_multi}"#,
-                    opnd_strs.join(", ")
-                );
-                return;
-            }
-            let mosaic_done = matches!(target.as_str(), "tpu_custom_call" | "mosaic_custom_call")
-                && try_emit_mosaic_custom_call(
-                    &bc_str, &opnd_strs, res_lhs, rty, &pad, next_tmp, out,
-                )
-                .unwrap_or(false);
-            if !mosaic_done {
-                let sharding_val = op.dict_attr_idx.and_then(|di| match tables.attrs.get(di) {
-                    Some(RawV6Attr::Dict(pairs)) => {
-                        for &(k_i, v_i) in pairs {
-                            if let Some(RawV6Attr::Str(vs)) = tables.attrs.get(v_i)
-                                && (vs.starts_with("{devices=")
-                                    || vs.starts_with("{replicated")
-                                    || vs.starts_with("{maximal")
-                                    || vs.starts_with("{manual")
-                                    || matches!(
-                                        tables.attrs.get(k_i),
-                                        Some(RawV6Attr::Str(ks)) if ks.contains("sharding")
-                                    ))
-                            {
-                                return Some(vs.clone());
-                            }
-                        }
-                        None
-                    }
-                    _ => None,
-                });
-                let extra_sh = sharding_val
-                    .map(|s| format!(", mhlo.sharding = \"{s}\""))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    r#"{pad}{res_lhs}"stablehlo.custom_call"({}) {{call_target_name = "{target}"{extra_sh}}} : () -> {rty_multi}"#,
-                    opnd_strs.join(", ")
-                );
-            }
-        }
-        "stablehlo.send" => {
-            let cid = prop_vals
-                .first()
-                .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
-                .unwrap_or(1);
-            let rty = res_tys.first().map_or("!stablehlo.token", String::as_str);
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}"stablehlo.send"({}) {{channel_id = {cid} : i64}} : () -> {rty}"#,
-                opnd_strs.join(", ")
+            emit_custom_call_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, next_tmp, out,
             );
         }
-        "stablehlo.recv" => {
-            let cid = prop_vals
-                .first()
-                .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
-                .unwrap_or(2);
-            let rty = format!("({})", res_tys.join(", "));
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}"stablehlo.recv"({}) {{channel_id = {cid} : i64}} : () -> {rty}"#,
-                opnd_strs.join(", ")
-            );
-        }
-        "stablehlo.all_reduce" | "stablehlo.reduce_scatter"
-            if let Some(reg) = op.regions.first() =>
-        {
-            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            let mut attr_parts = Vec::new();
-            if op.name == "stablehlo.reduce_scatter" {
-                let sdim = prop_vals
-                    .get(2)
-                    .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
-                    .unwrap_or(0);
-                attr_parts.push(format!("scatter_dimension = {sdim} : i64"));
-            }
-            if let Some(rg_attr) =
-                tables.extract_collective_replica_groups_attr(prop_vals, op.dict_attr_idx)
-            {
-                attr_parts.push(rg_attr);
-            }
-            let extra = if attr_parts.is_empty() {
-                String::new()
-            } else {
-                format!(" {{{}}}", attr_parts.join(", "))
-            };
-            let qname = format!("\"{}\"", op.name);
-            let _ = writeln!(out, "{pad}{res_lhs}{qname}({}) ({{", opnd_strs.join(", "));
-            emit_v6_region_body(reg, tables, ssa_names, next_tmp, indent + 2, out);
-            let _ = writeln!(out, "{pad}}}){extra} : () -> {rty}");
-        }
-        "stablehlo.all_gather" => {
-            let ag_dim = prop_vals
-                .first()
-                .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
-                .unwrap_or(0);
-            let rg_suffix = tables
-                .extract_collective_replica_groups_attr(prop_vals, op.dict_attr_idx)
-                .map(|s| format!(", {s}"))
-                .unwrap_or_default();
-            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}"stablehlo.all_gather"({}) {{all_gather_dim = {ag_dim} : i64{rg_suffix}}} : () -> {rty}"#,
-                opnd_strs.join(", ")
-            );
-        }
-        "stablehlo.all_to_all" => {
-            let concat_dim = prop_vals
-                .get(1)
-                .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
-                .unwrap_or(0);
-            let split_dim = prop_vals
-                .get(4)
-                .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
-                .unwrap_or(0);
-            let rg_suffix = tables
-                .extract_collective_replica_groups_attr(prop_vals, op.dict_attr_idx)
-                .map(|s| format!(", {s}"))
-                .unwrap_or_default();
-            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}"stablehlo.all_to_all"({}) {{split_dimension = {split_dim} : i64, concat_dimension = {concat_dim} : i64{rg_suffix}}} : () -> {rty}"#,
-                opnd_strs.join(", ")
+        "stablehlo.send"
+        | "stablehlo.recv"
+        | "stablehlo.all_reduce"
+        | "stablehlo.reduce_scatter"
+        | "stablehlo.all_gather"
+        | "stablehlo.all_to_all" => {
+            emit_collective_or_channel_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, ssa_names, next_tmp,
+                indent, out,
             );
         }
         "stablehlo.convolution" => {
-            let fmt_i64s = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            let precs = if prop_vals.len() >= 17 {
-                tables.extract_precision_config(prop_vals, &[], &[13], op.dict_attr_idx)
-            } else {
-                tables.extract_precision_config(prop_vals, &[5], &[5], op.dict_attr_idx)
-            };
-            let prec_suffix = if precs.iter().any(|&p| p != "DEFAULT") {
-                let items: Vec<String> = precs
-                    .iter()
-                    .map(|p| format!("#stablehlo<precision {p}>"))
-                    .collect();
-                format!(", precision_config = [{}]", items.join(", "))
-            } else {
-                String::new()
-            };
-            if prop_vals.len() >= 17 {
-                let get_i = |slot: usize, def: i64| {
-                    prop_vals
-                        .get(slot)
-                        .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
-                        .unwrap_or(def)
-                };
-                let get_v = |slot: usize| {
-                    prop_vals
-                        .get(slot)
-                        .and_then(|&pv| usize::try_from(pv).ok())
-                        .map(|idx| tables.attr_as_i64_vec(idx))
-                        .unwrap_or_default()
-                };
-                let bg = get_i(0, 1);
-                let fg = get_i(1, 1);
-                let cdims = [
-                    get_i(2, 0),
-                    get_i(3, 1),
-                    get_i(5, 1),
-                    get_i(6, 0),
-                    get_i(9, 0),
-                    get_i(10, 1),
-                ];
-                let in_sp = get_v(4);
-                let ker_sp = get_v(7);
-                let lhs_dil = get_v(8);
-                let out_sp = get_v(11);
-                let pad_flat = get_v(12);
-                let rhs_dil = get_v(14);
-                let strides = get_v(16);
-                let _ = writeln!(
-                    out,
-                    r#"{pad}{res_lhs}"stablehlo.convolution"({}) {{window_strides = array<i64: {}>, conv_dims = array<i64: {}>, input_spatial_dims = array<i64: {}>, kernel_spatial_dims = array<i64: {}>, output_spatial_dims = array<i64: {}>, padding_flat = array<i64: {}>, lhs_dilation = array<i64: {}>, rhs_dilation = array<i64: {}>, feature_group_count = {fg} : i64, batch_group_count = {bg} : i64{prec_suffix}}} : () -> {rty}"#,
-                    opnd_strs.join(", "),
-                    fmt_i64s(&strides),
-                    fmt_i64s(&cdims),
-                    fmt_i64s(&in_sp),
-                    fmt_i64s(&ker_sp),
-                    fmt_i64s(&out_sp),
-                    fmt_i64s(&pad_flat),
-                    fmt_i64s(&lhs_dil),
-                    fmt_i64s(&rhs_dil),
-                );
-            } else {
-                let stride_s = prop_vals.first().filter(|&&v| (v & 1) != 0).map_or_else(
-                    || vec![1, 1],
-                    |&v| tables.attr_as_i64_vec(usize::try_from(v >> 1).unwrap_or(0)),
-                );
-                let _ = writeln!(
-                    out,
-                    r#"{pad}{res_lhs}"stablehlo.convolution"({}) {{window_strides = array<i64: {}>, feature_group_count = 1 : i64, batch_group_count = 1 : i64{prec_suffix}}} : () -> {rty}"#,
-                    opnd_strs.join(", "),
-                    fmt_i64s(&stride_s),
-                );
-            }
+            emit_convolution_v6(
+                op, &pad, res_lhs, &opnd_strs, prop_vals, &res_tys, tables, out,
+            );
         }
         "sdy.manual_computation" if let Some(reg) = op.regions.first() => {
-            let in_sh_list = prop_vals
-                .first()
-                .and_then(|&pv| usize::try_from(pv).ok())
-                .map(|idx| tables.sdy_per_value_op_shardings(idx))
-                .unwrap_or_default();
-            let out_sh_list = prop_vals
-                .get(2)
-                .and_then(|&pv| usize::try_from(pv).ok())
-                .map(|idx| tables.sdy_per_value_op_shardings(idx))
-                .unwrap_or_default();
-            let mut local_ssa = if reg.is_isolated {
-                Vec::new()
-            } else {
-                ssa_names.to_vec()
-            };
-            let base = *next_tmp;
-            *next_tmp += 1;
-            for (i, &ty_i) in reg.arg_types.iter().enumerate() {
-                let outer_opnd = opnd_strs.get(i).map_or("%arg0", String::as_str);
-                let in_sh = in_sh_list.get(i).map_or("{replicated}", String::as_str);
-                let local_ty = tables.fmt_type(ty_i, 0);
-                let shard_ssa = format!("%mc_in{base}_{i}");
-                let _ = writeln!(
-                    out,
-                    r#"{pad}{shard_ssa} = stablehlo.custom_call @SPMDFullToShardShape({outer_opnd}) {{call_target_name = "SPMDFullToShardShape", mhlo.sharding = "{in_sh}"}} : () -> {local_ty}"#,
-                );
-                local_ssa.push(shard_ssa);
-            }
-            let body_end = reg
-                .ops
-                .iter()
-                .position(|sub| sub.name == "sdy.return")
-                .unwrap_or(reg.ops.len());
-            let body_slice = reg.ops.get(..body_end).unwrap_or(&[]);
-            let local_ssa_types = collect_region_ssa_types(reg, ssa_names.len(), body_slice);
-            emit_v6_ops(body_slice, tables, &mut local_ssa, next_tmp, indent, out);
-            let ret_op = reg.ops.get(body_end);
-            let num_mc_results = op.result_types.len().max(1);
-            for r_idx in 0..num_mc_results {
-                let ret_val_idx = ret_op
-                    .and_then(|ro| ro.operands.get(r_idx).copied())
-                    .unwrap_or(0);
-                let ret_ssa = local_ssa.get(ret_val_idx).map_or("%arg0", String::as_str);
-                let local_out_ty = local_ssa_types
-                    .get(ret_val_idx)
-                    .and_then(|&opt_ti| opt_ti)
-                    .or_else(|| {
-                        body_slice
-                            .iter()
-                            .rev()
-                            .find(|lo| lo.name != "builtin.unrealized_conversion_cast")
-                            .and_then(|lo| lo.result_types.first().copied())
-                    })
-                    .or_else(|| reg.arg_types.first().copied())
-                    .map(|ti| tables.fmt_type(ti, 0))
-                    .or_else(|| res_tys.get(r_idx).cloned())
-                    .unwrap_or_else(|| String::from("tensor<f32>"));
-                let out_sh = out_sh_list
-                    .get(r_idx)
-                    .map_or("{replicated}", String::as_str);
-                let (out_ssa_key, out_lhs) = if op.result_types.len() > 1 {
-                    let key = format!("{res_lhs}_{r_idx}");
-                    let lhs = format!("{key} = ");
-                    (key, lhs)
-                } else {
-                    (
-                        String::from(res_lhs.trim_end_matches(" = ")),
-                        String::from(res_lhs),
-                    )
-                };
-                let emitted_out_ty = if in_graph_consumed.contains(out_ssa_key.as_str()) {
-                    res_tys.get(r_idx).cloned().unwrap_or(local_out_ty)
-                } else {
-                    local_out_ty
-                };
-                let _ = writeln!(
-                    out,
-                    r#"{pad}{out_lhs}stablehlo.custom_call @SPMDShardToFullShape({ret_ssa}) {{call_target_name = "SPMDShardToFullShape", mhlo.sharding = "{out_sh}"}} : () -> {emitted_out_ty}"#,
-                );
-            }
+            emit_sdy_manual_computation_v6(
+                op,
+                reg,
+                &pad,
+                res_lhs,
+                &opnd_strs,
+                prop_vals,
+                &res_tys,
+                tables,
+                ssa_names,
+                in_graph_consumed,
+                next_tmp,
+                indent,
+                out,
+            );
         }
         "builtin.unrealized_conversion_cast" => {}
         _ => {

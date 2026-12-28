@@ -1,0 +1,1 @@
+{"workload": "vector_add_f32", "device_count": 4, "device_kind": "TPU v5", "serialized_bytes": 94885}

@@ -37,6 +37,8 @@ pub(super) struct PrimaryChipContext {
     pub(super) bar0_aperture: Option<MappedBarAperture>,
     /// Primary chip mapped BAR2 aperture.
     pub(super) bar2_aperture: Option<MappedBarAperture>,
+    /// Primary chip mapped BAR4 aperture (`16 MiB` HIB/PCIe management on `v5e`/`v5p`/`v6e`).
+    pub(super) bar4_aperture: Option<MappedBarAperture>,
     /// Shared multi-chip [`HybridPosixHardwareBackend`].
     pub(super) hybrid: HybridPosixHardwareBackend,
 }
@@ -54,14 +56,15 @@ pub(super) fn populate_chip_handle_map(
     let mut map = hal.chip_handles.lock();
     for (dev_ids, handle) in handle_entries {
         for (idx, dev_id) in dev_ids.into_iter().enumerate() {
-            let (bar0_ap, bar2_ap, path) = if idx == 0 {
+            let (bar0_ap, bar2_ap, bar4_ap, path) = if idx == 0 {
                 (
                     handle.bar0_aperture,
                     handle.bar2_aperture,
+                    handle.bar4_aperture,
                     handle.claimed_path.clone(),
                 )
             } else {
-                (None, None, String::new())
+                (None, None, None, String::new())
             };
             map.insert(
                 dev_id,
@@ -71,8 +74,10 @@ pub(super) fn populate_chip_handle_map(
                     mode: handle.mode,
                     bar0_aperture: bar0_ap,
                     bar2_aperture: bar2_ap,
+                    bar4_aperture: bar4_ap,
                     bar0_phys_addr: handle.bar0_phys_addr,
                     bar2_phys_addr: handle.bar2_phys_addr,
+                    bar4_phys_addr: handle.bar4_phys_addr,
                     numa_node: handle.numa_node,
                     iommu_group: handle.iommu_group,
                     claimed_path: path,
@@ -86,7 +91,7 @@ pub(super) fn populate_chip_handle_map(
 ///
 /// # Arguments
 ///
-/// * `posix` - [`PosixKernelDriverBackend`] for BAR0/BAR2 `mmap`.
+/// * `posix` - [`PosixKernelDriverBackend`] for BAR0/BAR2/BAR4 `mmap`.
 /// * `config` - TPU initialization configuration.
 /// * `dev` - Discovered `sysfs` chip metadata.
 /// * `chip_dev_ids` - Logical [`DeviceId`]s hosted on `dev`.
@@ -107,8 +112,8 @@ pub(super) fn try_open_sysfs_chip(
             dev.driver_mode,
             &chip_dev_ids,
         ) {
-            let (bar0_ap, bar2_ap) =
-                map_chip_bar_apertures(posix, crate::types::FileDescriptor(sec_fd), &dev);
+            let (bar0_ap, bar2_ap, bar4_ap) =
+                map_chip_bar_apertures_with_bar4(posix, crate::types::FileDescriptor(sec_fd), &dev);
             handle_entries.push((
                 chip_dev_ids,
                 PhysicalChipHandle {
@@ -117,8 +122,10 @@ pub(super) fn try_open_sysfs_chip(
                     mode: dev.driver_mode,
                     bar0_aperture: bar0_ap,
                     bar2_aperture: bar2_ap,
+                    bar4_aperture: bar4_ap,
                     bar0_phys_addr: dev.bar0_phys_addr,
                     bar2_phys_addr: dev.bar2_phys_addr,
+                    bar4_phys_addr: dev.bar4_phys_addr,
                     numa_node: dev.numa_node,
                     iommu_group: dev.iommu_group_id.unwrap_or(primary_dev_id.0),
                     claimed_path: dev.device_node_path,
@@ -131,8 +138,8 @@ pub(super) fn try_open_sysfs_chip(
         HybridPosixHardwareBackend::open(&dev.device_node_path, dev.driver_mode, config)
     {
         hybrid.register_primary_chip_devices(real_fd, &chip_dev_ids);
-        let (bar0_ap, bar2_ap) =
-            map_chip_bar_apertures(posix, crate::types::FileDescriptor(real_fd), &dev);
+        let (bar0_ap, bar2_ap, bar4_ap) =
+            map_chip_bar_apertures_with_bar4(posix, crate::types::FileDescriptor(real_fd), &dev);
         handle_entries.push((
             chip_dev_ids,
             PhysicalChipHandle {
@@ -141,8 +148,10 @@ pub(super) fn try_open_sysfs_chip(
                 mode: dev.driver_mode,
                 bar0_aperture: bar0_ap,
                 bar2_aperture: bar2_ap,
+                bar4_aperture: bar4_ap,
                 bar0_phys_addr: dev.bar0_phys_addr,
                 bar2_phys_addr: dev.bar2_phys_addr,
+                bar4_phys_addr: dev.bar4_phys_addr,
                 numa_node: dev.numa_node,
                 iommu_group: dev.iommu_group_id.unwrap_or(primary_dev_id.0),
                 claimed_path: dev.device_node_path.clone(),
@@ -154,6 +163,7 @@ pub(super) fn try_open_sysfs_chip(
             claimed_path: dev.device_node_path,
             bar0_aperture: bar0_ap,
             bar2_aperture: bar2_ap,
+            bar4_aperture: bar4_ap,
             hybrid,
         });
     } else {
@@ -298,6 +308,9 @@ pub(super) fn create_default_hal_with_syscalls_and_cache(
                 }
                 if let Some(ap2) = ctx.bar2_aperture {
                     *hal.bar2_aperture.lock() = Some(ap2);
+                }
+                if let Some(ap4) = ctx.bar4_aperture {
+                    *hal.bar4_aperture.lock() = Some(ap4);
                 }
                 populate_chip_handle_map(&hal, handle_entries);
                 let _ = hal.attach_emulated_hardware_resources();

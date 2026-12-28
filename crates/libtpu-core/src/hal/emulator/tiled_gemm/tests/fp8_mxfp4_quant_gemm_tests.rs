@@ -1023,7 +1023,7 @@ fn test_cast_folded_heterogeneous_gemm_and_rank3_contiguous_free_axes() {
     //    `amx_outer_driver`, `bf16_bfmmla_driver`), `skinny_n_parallel` (`m=4, k=512, n=512`),
     //    heterogeneous `ScalarPortable` `eval_dot_general_bytes_fast_with_isa` & non-contiguous free axes,
     //    and macOS `bnns_accelerate` boundary/uncached `F32` & `S8` guards:
-    let mut unaligned_raw = vec![0_u8; 32 * 32 * 4 + 1];
+    let unaligned_raw = vec![0_u8; 32 * 32 * 4 + 1];
     let mut dst_bf16_mis = vec![0_u8; 32 * 32 * 2];
     quantize_f32_raw_bytes_into_bf16_slice(
         &unaligned_raw[1..],
@@ -1223,7 +1223,7 @@ fn test_cast_folded_heterogeneous_gemm_and_rank3_contiguous_free_axes() {
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        let _ = &mut unaligned_raw;
+        let _ = &unaligned_raw;
         let mut amx_out = vec![0.0_f32; 2 * 256 * 256];
         let s256 = [256 * 256, 256, 1];
         // S8 lhs and S8 rhs rejections (`175, 179`) + unsupported `S8` in `materialize_apple_amx_bf16_operand_bytes` (`54`)

@@ -1280,10 +1280,26 @@ class ExecutionBackendReport(TypedDict):
     """Execution backend provenance report returned by `query_execution_backend`."""
 
     backend: str
+    pci_attachment: str
+    compute_provenance: str
     is_physical_silicon: bool
     is_emulated: bool
     target_mode: str
     pci_devices_detected: int
+
+
+_PCI_ATTACHMENT_NAMES: dict[int, str] = {
+    0: "OfflineUnattached",
+    1: "LinuxVfioPci",
+    2: "LinuxGasketAccel",
+}
+
+_COMPUTE_PROVENANCE_NAMES: dict[int, str] = {
+    0: "HostCpuSimdRuntime",
+    1: "WgpuComputeShader",
+    2: "ExternalPjrtPluginProxy",
+    3: "PhysicalAsicTensorCore",
+}
 
 
 _TPU_PCI_DEVICE_IDS: frozenset[str] = frozenset(
@@ -1306,8 +1322,8 @@ def _count_tpu_pci_devices(
     dev_root: Path,
     *,
     require_char_device: bool,
-) -> int:
-    """Counts unowned Google Cloud TPU (`0x1ae0`) PCIe functions under `sysfs_pci_dir`.
+) -> tuple[int, str]:
+    """Counts and classifies unowned Google Cloud TPU (`0x1ae0`) PCIe functions.
 
     Args:
         sysfs_pci_dir: Path to `/sys/bus/pci/devices` (or synthetic directory).
@@ -1315,13 +1331,15 @@ def _count_tpu_pci_devices(
         require_char_device: Whether `/dev/vfio/vfio` or `/dev/accel*` must be a char device.
 
     Returns:
-        Count of eligible `0x1ae0` TPU PCIe endpoints.
+        Tuple of `(count, pci_attachment_kind)` where `pci_attachment_kind` is
+        `"OfflineUnattached"`, `"LinuxVfioPci"`, or `"LinuxGasketAccel"`.
     """
     import stat
 
     if not sysfs_pci_dir.is_dir():
-        return 0
+        return (0, "OfflineUnattached")
     count = 0
+    saw_accel = False
     vfio_root = dev_root / "vfio" / "vfio"
     for entry in sorted(sysfs_pci_dir.iterdir()):
         vendor_file = entry / "vendor"
@@ -1336,13 +1354,18 @@ def _count_tpu_pci_devices(
             if dev_txt not in _TPU_PCI_DEVICE_IDS:
                 continue
         accel_node = dev_root / f"accel{count}"
-        node = accel_node if accel_node.exists() else vfio_root
+        has_accel = accel_node.exists()
+        node = accel_node if has_accel else vfio_root
         if not node.exists():
             continue
         if require_char_device and not stat.S_ISCHR(node.stat().st_mode):
             continue
+        if has_accel:
+            saw_accel = True
         count += 1
-    return count
+    if count == 0:
+        return (0, "OfflineUnattached")
+    return (count, "LinuxGasketAccel" if saw_accel else "LinuxVfioPci")
 
 
 def query_execution_backend(
@@ -1351,11 +1374,11 @@ def query_execution_backend(
     dev_root: str | os.PathLike[str] = "/dev",
     require_char_device: bool = True,
 ) -> ExecutionBackendReport:
-    """Queries whether the runtime is bound to `PhysicalTpuSilicon` or `VirtualEmulator`.
+    """Queries PCIe attachment and truthful tensor compute execution provenance.
 
-    Evaluates `LIBTPU_REQUIRE_REAL_HARDWARE` and `LIBTPU_INIT_ARGS` (`--tpu_driver_mode`)
-    alongside discovered Google Cloud TPU `PCIe` (`0x1ae0`) devices, raising `TpuError` when
-    `PhysicalSiliconStrict` cannot attach physical hardware.
+    Evaluates `LIBTPU_REQUIRE_REAL_HARDWARE`, `PJRT_TPU_LIBRARY_PATH`, and `LIBTPU_INIT_ARGS`
+    (`--tpu_driver_mode`) alongside discovered Google Cloud TPU `PCIe` (`0x1ae0`) devices,
+    raising `TpuError` when `PhysicalSiliconStrict` cannot attach physical hardware.
 
     Args:
         sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
@@ -1363,7 +1386,8 @@ def query_execution_backend(
         require_char_device: When `True`, requires character-special device nodes in auto mode.
 
     Returns:
-        `ExecutionBackendReport` describing provenance, target mode, and detected PCIe chip count.
+        `ExecutionBackendReport` describing `pci_attachment`, `compute_provenance`, target mode,
+        and detected PCIe chip count.
 
     Raises:
         TpuError: If `LIBTPU_REQUIRE_REAL_HARDWARE` / `--tpu_driver_mode` is malformed, conflicts,
@@ -1384,9 +1408,12 @@ def query_execution_backend(
 
     init_args = os.environ.get("LIBTPU_INIT_ARGS", "")
     driver_mode = "auto"
+    hw_dispatch_forced = False
     for token in init_args.split():
         if token.startswith("--tpu_driver_mode="):
             driver_mode = token.split("=", 1)[1].strip()
+        elif token.startswith("--xla_tpu_hw_dispatch="):
+            hw_dispatch_forced = token.split("=", 1)[1].strip() in ("1", "true")
         elif token.startswith("--tpu_require_real_hardware="):
             flag_val = token.split("=", 1)[1].strip()
             if flag_val in ("1", "true"):
@@ -1403,24 +1430,31 @@ def query_execution_backend(
         mode_enum = "PhysicalSiliconStrict"
     elif driver_mode in ("auto", "vfio", "gasket"):
         mode_enum = "PhysicalSiliconOrOfflineEmulator"
+    elif driver_mode in ("pci_attached_cpu", "pci-attached-cpu"):
+        mode_enum = "PciAttachedHostCpu"
     elif driver_mode in ("simulated", "emulator"):
         mode_enum = "VirtualEmulatorOnly"
     else:
         raise TpuError(3, f"Invalid --tpu_driver_mode='{driver_mode}'")
 
-    if req_hw and mode_enum == "VirtualEmulatorOnly":
+    if req_hw and mode_enum in ("VirtualEmulatorOnly", "PciAttachedHostCpu"):
         raise TpuError(
             3,
-            "LIBTPU_REQUIRE_REAL_HARDWARE=1 conflicts with --tpu_driver_mode=simulated",
+            f"LIBTPU_REQUIRE_REAL_HARDWARE=1 conflicts with --tpu_driver_mode={driver_mode}",
         )
     if req_hw:
         mode_enum = "PhysicalSiliconStrict"
 
+    ext_proxy = bool(os.environ.get("PJRT_TPU_LIBRARY_PATH", "").strip())
     sysfs_path = Path(sysfs_pci_dir)
     dev_path = Path(dev_root)
     if mode_enum == "VirtualEmulatorOnly":
         return {
             "backend": "VirtualEmulator",
+            "pci_attachment": "OfflineUnattached",
+            "compute_provenance": (
+                "ExternalPjrtPluginProxy" if ext_proxy else "HostCpuSimdRuntime"
+            ),
             "is_physical_silicon": False,
             "is_emulated": True,
             "target_mode": mode_enum,
@@ -1428,7 +1462,11 @@ def query_execution_backend(
         }
 
     check_chr = require_char_device and (mode_enum != "PhysicalSiliconStrict")
-    pci_count = _count_tpu_pci_devices(sysfs_path, dev_path, require_char_device=check_chr)
+    pci_count, pci_att = _count_tpu_pci_devices(
+        sysfs_path,
+        dev_path,
+        require_char_device=check_chr,
+    )
     if pci_count == 0 and mode_enum == "PhysicalSiliconStrict":
         raise TpuError(
             14,
@@ -1437,13 +1475,104 @@ def query_execution_backend(
         )
 
     is_phys = pci_count > 0
+    if ext_proxy:
+        comp_prov = "ExternalPjrtPluginProxy"
+    elif is_phys and hw_dispatch_forced and mode_enum != "PciAttachedHostCpu":
+        comp_prov = "PhysicalAsicTensorCore"
+    else:
+        comp_prov = "HostCpuSimdRuntime"
     return {
         "backend": "PhysicalTpuSilicon" if is_phys else "VirtualEmulator",
+        "pci_attachment": pci_att,
+        "compute_provenance": comp_prov,
         "is_physical_silicon": is_phys,
         "is_emulated": not is_phys,
         "target_mode": mode_enum,
         "pci_devices_detected": pci_count,
     }
+
+
+def query_pci_attachment(
+    *,
+    cdll_override: object | None = None,
+    sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
+    dev_root: str | os.PathLike[str] = "/dev",
+    require_char_device: bool = True,
+) -> str:
+    """Queries the physical Linux `PCIe` attachment kind (`PciDeviceAttachmentKind`).
+
+    Invokes `libtpu_rs_query_pci_attachment` over C ABI when `cdll_override` provides it, or
+    resolves deterministically from `sysfs_pci_dir` and `dev_root`.
+
+    Args:
+        cdll_override: Optional `ctypes.CDLL`-compatible handle for C FFI querying.
+        sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
+        dev_root: Directory containing `/dev/vfio/*` or `/dev/accel*` device nodes.
+        require_char_device: When `True`, requires character-special device nodes in auto mode.
+
+    Returns:
+        Canonical `PciDeviceAttachmentKind` string (`"OfflineUnattached"`, `"LinuxVfioPci"`,
+        or `"LinuxGasketAccel"`).
+    """
+    import ctypes
+
+    from libtpu.sdk._simd_diagnostics import _CLibTpuCStatus
+
+    fn = getattr(cdll_override, "libtpu_rs_query_pci_attachment", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+        fn.restype = _CLibTpuCStatus
+        raw = ctypes.c_uint8(0)
+        st: _CLibTpuCStatus = fn(None, ctypes.byref(raw))
+        if int(st.code) == 0:
+            return _PCI_ATTACHMENT_NAMES.get(int(raw.value), "OfflineUnattached")
+    return query_execution_backend(
+        sysfs_pci_dir=sysfs_pci_dir,
+        dev_root=dev_root,
+        require_char_device=require_char_device,
+    )["pci_attachment"]
+
+
+def query_compute_provenance(
+    *,
+    device_id: int = 0,
+    cdll_override: object | None = None,
+    sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
+    dev_root: str | os.PathLike[str] = "/dev",
+    require_char_device: bool = True,
+) -> str:
+    """Queries truthful tensor compute execution provenance (`ComputeExecutionProvenance`).
+
+    Invokes `libtpu_rs_query_compute_provenance` over C ABI when `cdll_override` provides it, or
+    resolves deterministically from environment variables and `sysfs_pci_dir`.
+
+    Args:
+        device_id: Target logical TPU device ordinal (`>= 0`).
+        cdll_override: Optional `ctypes.CDLL`-compatible handle for C FFI querying.
+        sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
+        dev_root: Directory containing `/dev/vfio/*` or `/dev/accel*` device nodes.
+        require_char_device: When `True`, requires character-special device nodes in auto mode.
+
+    Returns:
+        Canonical `ComputeExecutionProvenance` string.
+    """
+    import ctypes
+
+    from libtpu.sdk._simd_diagnostics import _CLibTpuCStatus
+
+    fn = getattr(cdll_override, "libtpu_rs_query_compute_provenance", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8)]
+        fn.restype = _CLibTpuCStatus
+        raw = ctypes.c_uint8(0)
+        st: _CLibTpuCStatus = fn(None, ctypes.c_uint32(max(0, device_id)), ctypes.byref(raw))
+        if int(st.code) == 0:
+            return _COMPUTE_PROVENANCE_NAMES.get(int(raw.value), "HostCpuSimdRuntime")
+    return query_execution_backend(
+        sysfs_pci_dir=sysfs_pci_dir,
+        dev_root=dev_root,
+        require_char_device=require_char_device,
+    )["compute_provenance"]
 
 
 from libtpu.sdk._simd_diagnostics import (  # noqa: E402
@@ -1476,7 +1605,9 @@ __all__: list[str] = [
     "get_host_simd_capabilities",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
+    "query_compute_provenance",
     "query_execution_backend",
+    "query_pci_attachment",
     "read_compiler_metadata",
     "read_core_dump",
     "read_stall_summaries",

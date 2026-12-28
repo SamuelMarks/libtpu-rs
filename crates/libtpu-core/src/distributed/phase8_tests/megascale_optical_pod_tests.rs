@@ -483,7 +483,7 @@ fn phase8_exhaustive_wire_and_router_branch_edges() -> LibTpuResult<()> {
     let addr = server.local_addr();
     std::thread::scope(|s| -> LibTpuResult<()> {
         let writer = s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(25));
             let c = CoordinationGrpcClient::new(addr);
             c.insert_key_value(&InsertKeyValueRequestProto {
                 kv: Some(KeyValueEntryProto {

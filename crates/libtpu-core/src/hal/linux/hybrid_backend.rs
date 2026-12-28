@@ -373,6 +373,37 @@ impl TpuHal for HalBackend {
         }
     }
 
+    fn pci_device_attachment(&self) -> crate::types::PciDeviceAttachmentKind {
+        match self {
+            Self::Simulated(sim) => sim.pci_device_attachment(),
+            Self::Linux(linux) => linux.pci_device_attachment(),
+        }
+    }
+
+    fn compute_execution_provenance(
+        &self,
+        device_id: DeviceId,
+    ) -> crate::types::ComputeExecutionProvenance {
+        match self {
+            Self::Simulated(sim) => sim.compute_execution_provenance(device_id),
+            Self::Linux(linux) => linux.compute_execution_provenance(device_id),
+        }
+    }
+
+    fn execution_target_mode(&self) -> crate::config::TpuExecutionTargetMode {
+        match self {
+            Self::Simulated(sim) => sim.execution_target_mode(),
+            Self::Linux(linux) => linux.execution_target_mode(),
+        }
+    }
+
+    fn output_memoization_policy(&self) -> crate::types::OutputMemoizationPolicy {
+        match self {
+            Self::Simulated(sim) => sim.output_memoization_policy(),
+            Self::Linux(linux) => linux.output_memoization_policy(),
+        }
+    }
+
     fn uses_bare_metal_physical_ici(&self, device_id: DeviceId) -> bool {
         match self {
             Self::Simulated(sim) => sim.uses_bare_metal_physical_ici(device_id),
@@ -849,29 +880,28 @@ pub(super) const fn is_character_special_device(_path: &str) -> bool {
     false
 }
 
-/// Maps BAR0 and BAR2 MMIO apertures for an opened physical TPU chip descriptor `fd`.
+/// Maps BAR0, BAR2, and BAR4 MMIO apertures for an opened physical TPU chip descriptor `fd`.
 ///
-/// Uses full `sysfs` `resource` BAR sizes on real character devices (with `64 KiB` fallback) and
-/// `64 KiB` windows on synthetic regular-file test nodes.
+/// Respects `0`-byte `BAR2` and `16 MiB` `BAR4` on `vfio-pci` (`v5e`, `v5p`, `v6e`) while keeping
+/// `64 MiB` `BAR0` + `2 GiB` `BAR2` on `Gasket` (`v4`).
 ///
 /// # Arguments
 ///
 /// * `posix` - [`PosixKernelDriverBackend`] performing `mmap` with `PROT_READ | PROT_WRITE` -> `PROT_READ` fallback.
 /// * `fd` - Open OS file descriptor for `dev`.
 /// * `dev` - Discovered `sysfs` [`super::DiscoveredPciTpuDevice`] metadata.
-pub(crate) fn map_chip_bar_apertures(
+pub(crate) fn map_chip_bar_apertures_with_bar4(
     posix: PosixKernelDriverBackend,
     fd: crate::types::FileDescriptor,
     dev: &DiscoveredPciTpuDevice,
-) -> (Option<MappedBarAperture>, Option<MappedBarAperture>) {
+) -> (
+    Option<MappedBarAperture>,
+    Option<MappedBarAperture>,
+    Option<MappedBarAperture>,
+) {
     let is_char_dev = is_character_special_device(&dev.device_node_path);
     let bar0_target = if is_char_dev {
         usize::try_from(dev.bar0_size).unwrap_or(65_536).max(65_536)
-    } else {
-        65_536
-    };
-    let bar2_target = if is_char_dev {
-        usize::try_from(dev.bar2_size).unwrap_or(65_536).max(65_536)
     } else {
         65_536
     };
@@ -883,13 +913,60 @@ pub(crate) fn map_chip_bar_apertures(
             ap.bar_index = 0;
             ap
         });
-    let bar2_ap = posix
-        .mmap_bar_aperture_at_offset(fd, ByteSize(bar2_target), dev.bar2_mmap_offset)
-        .or_else(|_| posix.mmap_bar_aperture_at_offset(fd, ByteSize(65_536), dev.bar2_mmap_offset))
-        .ok()
-        .map(|mut ap| {
-            ap.bar_index = 2;
-            ap
-        });
-    (bar0_ap, bar2_ap)
+    let bar2_ap = if dev.driver_mode == KernelDriverMode::Vfio && dev.bar2_size == 0 {
+        None
+    } else {
+        let bar2_target = if is_char_dev {
+            usize::try_from(dev.bar2_size).unwrap_or(65_536).max(65_536)
+        } else {
+            65_536
+        };
+        posix
+            .mmap_bar_aperture_at_offset(fd, ByteSize(bar2_target), dev.bar2_mmap_offset)
+            .or_else(|_| {
+                posix.mmap_bar_aperture_at_offset(fd, ByteSize(65_536), dev.bar2_mmap_offset)
+            })
+            .ok()
+            .map(|mut ap| {
+                ap.bar_index = 2;
+                ap
+            })
+    };
+    let bar4_ap = if dev.bar4_size > 0 {
+        let bar4_target = if is_char_dev {
+            usize::try_from(dev.bar4_size).unwrap_or(65_536).max(65_536)
+        } else {
+            65_536
+        };
+        posix
+            .mmap_bar_aperture_at_offset(fd, ByteSize(bar4_target), dev.bar4_mmap_offset)
+            .or_else(|_| {
+                posix.mmap_bar_aperture_at_offset(fd, ByteSize(65_536), dev.bar4_mmap_offset)
+            })
+            .ok()
+            .map(|mut ap| {
+                ap.bar_index = 4;
+                ap
+            })
+    } else {
+        None
+    };
+    (bar0_ap, bar2_ap, bar4_ap)
+}
+
+/// Maps BAR0 and BAR2 MMIO apertures for an opened physical TPU chip descriptor `fd`.
+///
+/// # Arguments
+///
+/// * `posix` - [`PosixKernelDriverBackend`] performing `mmap` with `PROT_READ | PROT_WRITE` -> `PROT_READ` fallback.
+/// * `fd` - Open OS file descriptor for `dev`.
+/// * `dev` - Discovered `sysfs` [`super::DiscoveredPciTpuDevice`] metadata.
+#[cfg(test)]
+pub(crate) fn map_chip_bar_apertures(
+    posix: PosixKernelDriverBackend,
+    fd: crate::types::FileDescriptor,
+    dev: &DiscoveredPciTpuDevice,
+) -> (Option<MappedBarAperture>, Option<MappedBarAperture>) {
+    let (ap0, ap2, _) = map_chip_bar_apertures_with_bar4(posix, fd, dev);
+    (ap0, ap2)
 }

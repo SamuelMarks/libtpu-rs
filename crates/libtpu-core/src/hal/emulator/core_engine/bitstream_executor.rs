@@ -675,13 +675,26 @@ impl ArchitecturalBitStreamEngine {
             }
         }
         let mut slice_refs: Vec<&[u8]> = Vec::with_capacity(inputs.len());
-        for (idx, &(addr, len)) in inputs.iter().enumerate() {
+        for (idx, &(addr, raw_len)) in inputs.iter().enumerate() {
+            let len = rodata_prog.parameter_shapes.get(idx).map_or(raw_len, |s| {
+                let unpadded = s.unpadded_byte_size().0;
+                if unpadded > 0 {
+                    unpadded.min(raw_len)
+                } else {
+                    raw_len
+                }
+            });
             if addr == 0 || len == 0 {
                 slice_refs.push(&[]);
             } else if let Some(sl) = hbm_guard.contiguous_slice(addr, len) {
                 slice_refs.push(sl);
             } else {
-                slice_refs.push(owned_fallbacks.get(idx).map_or(&[], Vec::as_slice));
+                slice_refs.push(
+                    owned_fallbacks
+                        .get(idx)
+                        .and_then(|v| v.get(..len.min(v.len())))
+                        .unwrap_or(&[]),
+                );
             }
         }
         let (outs, pending_in_place) = THREAD_RODATA_CORE_VM.with(|cell| {
@@ -987,6 +1000,9 @@ impl ArchitecturalBitStreamEngine {
                     )?
                     .is_some()
                 {
+                    record_host_vm_bundle_executions(
+                        u64::try_from(bundles.len().max(1)).unwrap_or(1),
+                    );
                     let cycles = decoded_entry.precomputed_bundle_cycles;
                     return Ok((
                         BitstreamExecutionSummary {
@@ -1004,6 +1020,9 @@ impl ArchitecturalBitStreamEngine {
                     && sc_imem_byte_len == 0
                     && Self::try_step_periodic_hbm_slab(hbm, rodata_prog, inputs, outputs)
                 {
+                    record_host_vm_bundle_executions(
+                        u64::try_from(bundles.len().max(1)).unwrap_or(1),
+                    );
                     let cycles = decoded_entry.precomputed_bundle_cycles;
                     return Ok((
                         BitstreamExecutionSummary {
@@ -1032,7 +1051,19 @@ impl ArchitecturalBitStreamEngine {
                 if precomputed_zero_copy_outs.is_none() {
                     ExecutionScratchPool::with_thread_local(|pool| {
                         let hbm_guard = hbm.lock();
-                        for (slot_idx, &(addr, len)) in inputs.iter().enumerate() {
+                        for (slot_idx, &(addr, raw_len)) in inputs.iter().enumerate() {
+                            let len =
+                                rodata_prog
+                                    .parameter_shapes
+                                    .get(slot_idx)
+                                    .map_or(raw_len, |s| {
+                                        let unpadded = s.unpadded_byte_size().0;
+                                        if unpadded > 0 {
+                                            unpadded.min(raw_len)
+                                        } else {
+                                            raw_len
+                                        }
+                                    });
                             if addr != 0 && len > 0 {
                                 let is_f32_param = (len % 4) == 0
                                     && rodata_prog
@@ -1677,6 +1708,64 @@ mod bitstream_executor_cov_tests {
             oob_exec,
             Err(LibTpuError::EmbeddingScatterBoundsError(_))
         ));
+        Ok(())
+    }
+
+    /// Covers `0`-byte unpadded parameter shapes (`unpadded == 0 -> raw_len`) in both
+    /// [`ArchitecturalBitStreamEngine::try_execute_rodata_borrowed_slices`] and
+    /// [`ArchitecturalBitStreamEngine::execute_from_hbm`].
+    #[test]
+    fn test_zero_byte_parameter_shape_rodata_and_hbm_exec() -> LibTpuResult<()> {
+        let hbm = Arc::new(Mutex::new(SparseHbmStore::new()));
+        let zero_param_prog = CompiledProgram::compile(
+            "mlir",
+            br"module @zero_p { func.func @main(%x: tensor<0xf32>) -> tensor<0xf32> { %t = stablehlo.negate %x : tensor<0xf32> %y = stablehlo.abs %t : tensor<0xf32> return %y : tensor<0xf32> } }",
+            b"",
+        )?;
+        let in_addr = 0x5000_0000_u64;
+        let out_addr = 0x6000_0000_u64;
+        {
+            let mut g = hbm.lock();
+            g.write_owned_bytes(in_addr, vec![0_u8; HBM_SLAB_MIN_BYTES]);
+            g.write_owned_bytes(out_addr, vec![0_u8; HBM_SLAB_MIN_BYTES]);
+        }
+        let borrowed = ArchitecturalBitStreamEngine::try_execute_rodata_borrowed_slices(
+            &hbm,
+            &zero_param_prog,
+            &[(in_addr, 16)],
+            &[(out_addr, 16)],
+        )?;
+        assert!(borrowed.is_some());
+
+        let cmem = zero_param_prog.serialize();
+        let imem = zero_param_prog.relocate_generation_bitstream(TpuGeneration::V5e, &[], &[]);
+        {
+            let mut g = hbm.lock();
+            g.write_bytes(HBM_IMEM_TENSORCORE_BASE, &imem);
+            g.write_bytes(HBM_CMEM_RODATA_BASE, &cmem);
+        }
+        ArchitecturalBitStreamEngine::clear_program_cache();
+        let mut tc = 0_u32;
+        // `< 64 KiB` input slice makes `prefers_borrowed_slice_execution` return `false`,
+        // exercising the typed scratch-pool fallback at line 1061 with `unpadded == 0`.
+        let summary = {
+            let _prof_guard = PROFILER_TEST_SERIAL_LOCK.lock();
+            ArchitecturalBitStreamEngine::execute_from_hbm(
+                TpuGeneration::V5e,
+                DeviceId(0),
+                &hbm,
+                None,
+                HBM_IMEM_TENSORCORE_BASE,
+                imem.len(),
+                cmem.len(),
+                0,
+                &[(in_addr, 16)],
+                &[(out_addr, 16)],
+                0,
+                &mut tc,
+            )?
+        };
+        assert!(summary.tc_bundles_retired >= 1);
         Ok(())
     }
 }

@@ -893,9 +893,25 @@ impl SimulatedTpuHal {
     ) -> Vec<u8> {
         if let (Some(lhs_sh), Some(rhs_sh)) =
             (attrs.input_shapes.first(), attrs.input_shapes.get(1))
-            && !attrs.dot_lhs_contracting_dims.is_empty()
         {
-            return Self::eval_dot_general_nd(elem_type, v0, v1, lhs_sh, rhs_sh, attrs);
+            if !attrs.dot_lhs_contracting_dims.is_empty() {
+                return Self::eval_dot_general_nd(elem_type, v0, v1, lhs_sh, rhs_sh, attrs);
+            }
+            let empty_rhs_and_batch_eq = (
+                attrs.dot_rhs_contracting_dims.is_empty(),
+                attrs.dot_lhs_batch_dims.len(),
+            ) == (true, attrs.dot_rhs_batch_dims.len());
+            let is_valid_outer_product = empty_rhs_and_batch_eq
+                && attrs.output_shape.as_ref().is_some_and(|out_sh| {
+                    out_sh.rank()
+                        == lhs_sh
+                            .rank()
+                            .saturating_add(rhs_sh.rank())
+                            .saturating_sub(attrs.dot_lhs_batch_dims.len())
+                });
+            if is_valid_outer_product {
+                return Self::eval_dot_general_nd(elem_type, v0, v1, lhs_sh, rhs_sh, attrs);
+            }
         }
 
         if matches!(elem_type, ElementType::C64 | ElementType::C128) {
@@ -926,12 +942,35 @@ impl SimulatedTpuHal {
         if lhs_dims.len() >= 2 && rhs_dims.len() >= 2 {
             let l_rank = lhs_dims.len();
             let r_rank = rhs_dims.len();
-            for &bd in lhs_dims.iter().take(l_rank - 2) {
-                batch = batch.saturating_mul(usize::try_from(bd).unwrap_or(1));
+            let lhs_k_i64 = lhs_dims.get(l_rank - 1).copied().unwrap_or(0);
+            let rhs_k_i64 = rhs_dims.get(r_rank - 2).copied().unwrap_or(-1);
+            let m_i64 = lhs_dims.get(l_rank - 2).copied().unwrap_or(0);
+            let n_i64 = rhs_dims.get(r_rank - 1).copied().unwrap_or(0);
+            let out_matches = attrs
+                .output_shape
+                .as_ref()
+                .filter(|out_sh| !out_sh.dims.is_empty())
+                .is_none_or(|out_sh| {
+                    let mut exp_dims = lhs_dims.get(..l_rank - 2).unwrap_or(&[]).to_vec();
+                    exp_dims.push(m_i64);
+                    exp_dims.push(n_i64);
+                    out_sh.dims == exp_dims
+                });
+            if lhs_k_i64 == rhs_k_i64 && out_matches {
+                batch = 1;
+                for &bd in lhs_dims.iter().take(l_rank - 2) {
+                    batch = batch.saturating_mul(usize::try_from(bd).unwrap_or(1));
+                }
+                m = usize::try_from(m_i64).unwrap_or(0);
+                k = usize::try_from(lhs_k_i64).unwrap_or(0);
+                n = usize::try_from(n_i64).unwrap_or(0);
+            } else {
+                let zero_bytes = attrs.output_shape.as_ref().map_or_else(
+                    || elem_type.pack_from_f64_slice(&[]),
+                    |s| vec![0_u8; s.unpadded_byte_size().0],
+                );
+                return zero_bytes;
             }
-            m = usize::try_from(lhs_dims.get(l_rank - 2).copied().unwrap_or(0)).unwrap_or(0);
-            k = usize::try_from(lhs_dims.get(l_rank - 1).copied().unwrap_or(0)).unwrap_or(0);
-            n = usize::try_from(rhs_dims.get(r_rank - 1).copied().unwrap_or(0)).unwrap_or(0);
         }
         if elem_type == ElementType::F64
             || attrs.precision_mode == crate::types::PrecisionMode::ExactF64

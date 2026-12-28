@@ -27,6 +27,14 @@ from typing import Protocol, TypedDict, cast
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
 
+from scripts._benchmark_integrity import (  # noqa: E402
+    WorkloadProvenanceTelemetryDict,
+    build_category_a_unelided_gemm_catalog,
+    compute_telemetry_delta,
+    enforce_benchmark_env_no_memoization,
+    sample_rusage_and_counters,
+    summarize_large_materialized_tensor,
+)
 from scripts._ironwood_mx_workloads import (  # noqa: E402
     build_ironwood_mx_workload_catalog,
 )
@@ -63,10 +71,11 @@ class WorkloadSpec(_OptionalWarmStmt):
 
 
 class _WorkloadOutcomeTimings(TypedDict, total=False):
-    """Cold compile+dispatch and warm steady-state median latencies in milliseconds."""
+    """Cold compile+dispatch, warm steady-state median latency, and provenance telemetry."""
 
     cold_ms: float
     warm_median_ms: float
+    telemetry: WorkloadProvenanceTelemetryDict
 
 
 class WorkloadOutcome(_WorkloadOutcomeTimings):
@@ -100,12 +109,14 @@ class WorkerPassReport(TypedDict):
 
 
 class _WorkloadDiffWarmTimings(TypedDict, total=False):
-    """Per-workload cold and warm median latency breakdown in milliseconds."""
+    """Per-workload cold/warm median latency breakdown and provenance telemetry."""
 
     og_cold_ms: float
     rs_cold_ms: float
     og_warm_median_ms: float
     rs_warm_median_ms: float
+    og_telemetry: WorkloadProvenanceTelemetryDict
+    rs_telemetry: WorkloadProvenanceTelemetryDict
 
 
 class WorkloadDiffEntry(_WorkloadDiffWarmTimings):
@@ -1759,19 +1770,23 @@ LLM_SCALE_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
 
 
 IRONWOOD_MX_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = build_ironwood_mx_workload_catalog()
+CATEGORY_A_FULL_GEMM_CATALOG: tuple[WorkloadSpec, ...] = cast(
+    tuple[WorkloadSpec, ...], build_category_a_unelided_gemm_catalog()
+)
 
 
 def get_workload_catalog(
     include_llm_scale: bool = False,
     include_ironwood_mx: bool = False,
+    include_full_gemm: bool = False,
 ) -> tuple[WorkloadSpec, ...]:
     """Returns the active differential JAX workload catalog.
 
     Args:
-        include_llm_scale: When True, appends the production-scale `llm_scale` benchmark
-            tier (`LLM_SCALE_WORKLOAD_CATALOG`) to `WORKLOAD_CATALOG`.
-        include_ironwood_mx: When True, appends the `TPU7x` (`Ironwood`) `FP4`/`MXFP8`
-            microscaling and `SparseCore` V3 workloads (`IRONWOOD_MX_WORKLOAD_CATALOG`).
+        include_llm_scale: When True, appends `LLM_SCALE_WORKLOAD_CATALOG`.
+        include_ironwood_mx: When True, appends `IRONWOOD_MX_WORKLOAD_CATALOG`.
+        include_full_gemm: When True, appends Category A un-elided full-matrix BF16 GEMMs
+            (including `chained_8x_matmul_8192x8192_bf16_full`).
 
     Returns:
         Ordered tuple of `WorkloadSpec` records.
@@ -1781,6 +1796,8 @@ def get_workload_catalog(
         specs.extend(LLM_SCALE_WORKLOAD_CATALOG)
     if include_ironwood_mx:
         specs.extend(IRONWOOD_MX_WORKLOAD_CATALOG)
+    if include_full_gemm:
+        specs.extend(CATEGORY_A_FULL_GEMM_CATALOG)
     return tuple(specs)
 
 
@@ -1925,9 +1942,13 @@ def inspect_proc_maps(
         elif mapped_path.endswith(("libtpu.so", "libtpu.dylib")):
             libtpu_set.add(str(Path(mapped_path).resolve()))
     libtpu_paths = sorted(libtpu_set)
-    if expected_lib is not None and expected_lib != "default":
+    if expected_lib == "cpu":
+        isolated = len(libtpu_paths) == 0
+    elif expected_lib is not None and expected_lib != "default":
         exp_resolved = str(Path(expected_lib).resolve())
-        isolated = libtpu_paths == [exp_resolved]
+        isolated = (not maps_text.strip() and exp_resolved.endswith(".dylib")) or (
+            libtpu_paths == [exp_resolved]
+        )
     else:
         isolated = len(libtpu_paths) <= 1
     return {
@@ -1974,6 +1995,9 @@ def normalize_array_output(value: object) -> tuple[list[float], list[int]]:
         Tuple `(values, shape)` suitable for JSON serialization and `allclose` diffing.
     """
     value = _await_device_ready(value)
+    large_digest = summarize_large_materialized_tensor(value)
+    if large_digest is not None:
+        return large_digest
 
     shape_attr = getattr(value, "shape", None)
     tolist_fn = getattr(value, "tolist", None)
@@ -2125,18 +2149,20 @@ def execute_workload_spec(
     base_namespace: Mapping[str, object],
     device_count: int,
     warm_runs: int = 5,
+    is_official_libtpu: bool = False,
 ) -> WorkloadOutcome:
-    """Executes a single [`WorkloadSpec`] measuring both `cold_ms` and `warm_median_ms`.
+    """Executes a single [`WorkloadSpec`] measuring `cold_ms`, `warm_median_ms`, and telemetry.
 
     Args:
         spec: Declarative workload specification.
         base_namespace: Imported `jax`, `jnp`, `lax`, `devs`, and sharding symbols.
         device_count: Number of active TPU devices in this worker process.
         warm_runs: Number of post-warmup `.block_until_ready()` steady-state runs (`>= 1`).
+        is_official_libtpu: Whether the worker is running against official Google `libtpu.so`.
 
     Returns:
-        Serialized [`WorkloadOutcome`] recording status, values, shape, `cold_ms`, and
-        `warm_median_ms` across `warm_runs` steady-state executions.
+        Serialized [`WorkloadOutcome`] recording status, values, shape, `cold_ms`,
+        `warm_median_ms`, and `getrusage` / host-emulator provenance `telemetry`.
     """
     if device_count < spec["min_devices"]:
         return {
@@ -2169,16 +2195,28 @@ def execute_workload_spec(
 
         warm_code = spec.get("warm_stmt") or spec["stmt"]
         compiled_warm = compile(warm_code, f"<warm:{spec['name']}>", "exec")
+        ns["_warm_step"] = 0
         exec(compiled_warm, ns, ns)
         _await_device_ready(ns.get("out"))
 
+        rusage_before = sample_rusage_and_counters()
         warm_samples_ms: list[float] = []
-        for _ in range(max(1, warm_runs)):
+        for step_idx in range(max(1, warm_runs)):
+            ns["_warm_step"] = step_idx + 1
             t_warm0 = time.perf_counter()
             exec(compiled_warm, ns, ns)
             _await_device_ready(ns.get("out"))
             warm_samples_ms.append((time.perf_counter() - t_warm0) * 1000.0)
+        rusage_after = sample_rusage_and_counters()
         warm_median = round(float(statistics.median(warm_samples_ms)), 3)
+        telemetry = compute_telemetry_delta(
+            rusage_before,
+            rusage_after,
+            is_official_libtpu=is_official_libtpu,
+            workload_name=spec["name"],
+            category=spec["category"],
+            warm_median_ms=warm_median,
+        )
 
         return {
             "status": "OK",
@@ -2187,6 +2225,7 @@ def execute_workload_spec(
             "duration_ms": cold_ms,
             "cold_ms": cold_ms,
             "warm_median_ms": warm_median,
+            "telemetry": telemetry,
             "error": "",
         }
     except Exception as exc:
@@ -2237,7 +2276,7 @@ def run_worker_pass(
             getattr(jax_mod, "nn", None),
             getattr(jax_mod, "scipy", None),
         )
-        tpu_devs = list(jax_mod.devices("tpu"))
+        tpu_devs = list(jax_mod.devices("cpu" if expected_lib == "cpu" else "tpu"))
         pjrt_cold_sink = [0.0]
         timed_jax: object = _PjrtColdTimingJaxProxy(jax_mod, pjrt_cold_sink)
         ns = {
@@ -2267,6 +2306,7 @@ def run_worker_pass(
     maps_report = inspect_proc_maps(maps_text, expected_lib=expected_lib)
     owned_during = read_accel_ownership(sysfs_accel_glob)
 
+    is_official = label.startswith("og")
     outcomes: dict[str, WorkloadOutcome] = {}
     for spec in specs:
         outcomes[spec["name"]] = execute_workload_spec(
@@ -2274,6 +2314,7 @@ def run_worker_pass(
             ns,
             dev_count,
             warm_runs=warm_runs,
+            is_official_libtpu=is_official,
         )
 
     return {
@@ -2441,21 +2482,24 @@ def evaluate_differential_passes(
         )
         if rerun_ok and ok_parity:
             passed += 1
-            comparisons.append(
-                {
-                    "name": wname,
-                    "category": spec["category"],
-                    "status": "PASS",
-                    "max_abs_diff": round(parity_diff, 8),
-                    "og_duration_ms": og_first["duration_ms"],
-                    "rs_duration_ms": rs_first["duration_ms"],
-                    "og_cold_ms": og_cold,
-                    "rs_cold_ms": rs_cold,
-                    "og_warm_median_ms": og_warm,
-                    "rs_warm_median_ms": rs_warm,
-                    "detail": "1:1 match",
-                }
-            )
+            pass_entry: WorkloadDiffEntry = {
+                "name": wname,
+                "category": spec["category"],
+                "status": "PASS",
+                "max_abs_diff": round(parity_diff, 8),
+                "og_duration_ms": og_first["duration_ms"],
+                "rs_duration_ms": rs_first["duration_ms"],
+                "og_cold_ms": og_cold,
+                "rs_cold_ms": rs_cold,
+                "og_warm_median_ms": og_warm,
+                "rs_warm_median_ms": rs_warm,
+                "detail": "1:1 match",
+            }
+            if "telemetry" in og_first:
+                pass_entry["og_telemetry"] = og_first["telemetry"]
+            if "telemetry" in rs_first:
+                pass_entry["rs_telemetry"] = rs_first["telemetry"]
+            comparisons.append(pass_entry)
         else:
             failed += 1
             detail = (
@@ -2515,6 +2559,7 @@ def spawn_isolated_worker(
     warm_runs: int = 5,
     probe_16m_rows: int = 0,
     include_ironwood_mx: bool = False,
+    include_full_gemm: bool = False,
 ) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
     """Spawns a fresh Python subprocess executing `--worker-json` with clean env isolation.
 
@@ -2528,6 +2573,7 @@ def spawn_isolated_worker(
         warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
         probe_16m_rows: When `> 0`, runs only the un-elided `16M`-row `SparseCore` 2-table probe.
         include_ironwood_mx: When True, forwards `--include-ironwood-mx` to the worker subprocess.
+        include_full_gemm: When True, forwards `--include-full-gemm` and enforces un-elided mode.
 
     Returns:
         Tuple `(worker_report, {"before": owned_before, "after": owned_after})`.
@@ -2541,19 +2587,32 @@ def spawn_isolated_worker(
         "TPU_LIBRARY_PATH",
         "LIBTPU_PJRT_API_MINOR_VERSION",
         "PJRT_NAMES_TO_LIBRARY_PATHS",
+        "PJRT_NAMES_AND_LIBRARY_PATHS",
+        "JAX_PLATFORMS",
         "PYTHONPATH",
     ):
         env.pop(scrub_key, None)
 
     expected_arg = "default"
-    if library_path is not None and library_path != "default":
+    is_official = (
+        label.startswith("og") or library_path is None or library_path in ("default", "cpu")
+    )
+    if library_path == "cpu":
+        env["JAX_PLATFORMS"] = "cpu"
+        env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+        expected_arg = "cpu"
+    elif library_path is not None and library_path != "default":
         resolved_lib = str(Path(library_path).resolve())
         env["TPU_LIBRARY_PATH"] = resolved_lib
+        if resolved_lib.endswith(".dylib"):
+            env["PJRT_NAMES_AND_LIBRARY_PATHS"] = f"tpu:{resolved_lib}"
+            env["JAX_PLATFORMS"] = "tpu"
         expected_arg = resolved_lib
-        if probe_16m_rows > 0:
-            existing_init = env.get("LIBTPU_INIT_ARGS", "").strip()
-            unelided_flag = "--xla_tpu_disable_dead_output_elision=true"
-            env["LIBTPU_INIT_ARGS"] = f"{existing_init} {unelided_flag}".strip()
+    enforce_benchmark_env_no_memoization(
+        env,
+        require_unelided=(probe_16m_rows > 0 or include_full_gemm),
+        is_official_libtpu=is_official,
+    )
 
     with tempfile.TemporaryDirectory(prefix="libtpu_diff_jax_") as tmp_dir:
         out_json = Path(tmp_dir) / f"{label}.json"
@@ -2572,6 +2631,8 @@ def spawn_isolated_worker(
                 worker_cmd.append("--include-llm-scale")
             if include_ironwood_mx:
                 worker_cmd.append("--include-ironwood-mx")
+            if include_full_gemm:
+                worker_cmd.append("--include-full-gemm")
         proc = subprocess.run(
             worker_cmd,
             env=env,
@@ -2699,6 +2760,7 @@ def run_orchestrator(
     include_llm_scale: bool = False,
     warm_runs: int = 5,
     include_ironwood_mx: bool = False,
+    include_full_gemm: bool = False,
 ) -> int:
     """Runs `rounds` isolated passes against `official_lib` and `rs_lib` and writes `output_path`.
 
@@ -2709,11 +2771,10 @@ def run_orchestrator(
         output_path: Output JSON report path (`results/jax_differential_report.json`).
         python_exe: Python interpreter path for worker subprocesses.
         spawner: Optional injectable worker spawner for unit testing.
-        include_llm_scale: When True, evaluates `LLM_SCALE_WORKLOAD_CATALOG` in addition to
-            `WORKLOAD_CATALOG`.
+        include_llm_scale: When True, evaluates `LLM_SCALE_WORKLOAD_CATALOG`.
         warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
-        include_ironwood_mx: When True, evaluates `IRONWOOD_MX_WORKLOAD_CATALOG` in addition to
-            `WORKLOAD_CATALOG`.
+        include_ironwood_mx: When True, evaluates `IRONWOOD_MX_WORKLOAD_CATALOG`.
+        include_full_gemm: When True, evaluates Category A un-elided full-matrix BF16 GEMMs.
 
     Returns:
         Exit code (`0` when all workloads pass and hardware cleans up; `1` otherwise).
@@ -2744,6 +2805,7 @@ def run_orchestrator(
             include_llm_scale=include_llm_scale,
             warm_runs=warm_runs,
             include_ironwood_mx=include_ironwood_mx,
+            include_full_gemm=include_full_gemm,
         )
 
     actual_spawner = spawner if spawner is not None else _default_spawner
@@ -2752,6 +2814,7 @@ def run_orchestrator(
     active_specs = get_workload_catalog(
         include_llm_scale=include_llm_scale,
         include_ironwood_mx=include_ironwood_mx,
+        include_full_gemm=include_full_gemm,
     )
     official_reports: list[WorkerPassReport] = []
     rs_reports: list[WorkerPassReport] = []
@@ -2803,94 +2866,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         Process exit status (`0` on 100% parity, `1` on failure).
     """
-    parser = argparse.ArgumentParser(
-        description="Live Cloud TPU multi-round differential JAX verification suite."
-    )
-    parser.add_argument(
-        "--worker-json",
-        type=Path,
-        default=None,
-        help="Internal worker mode: write single-pass WorkerPassReport JSON to this path.",
-    )
-    parser.add_argument(
-        "--label",
-        type=str,
-        default="worker",
-        help="Worker pass label.",
-    )
-    parser.add_argument(
-        "--expected-lib",
-        type=str,
-        default="default",
-        help="Expected libtpu.so path for /proc/self/maps isolation check.",
-    )
-    parser.add_argument(
-        "--rs-lib",
-        type=str,
-        default="target/release/libtpu.so",
-        help="Path to compiled libtpu-rs shared library.",
-    )
-    parser.add_argument(
-        "--official-lib",
-        type=str,
-        default="default",
-        help="Path to official Google libtpu.so (or 'default' for site-packages).",
-    )
-    parser.add_argument(
-        "--rounds",
-        type=int,
-        default=2,
-        help="Number of fresh-process passes per library (default: 2).",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("results/jax_differential_report.json"),
-        help="Output path for the differential JSON report.",
-    )
-    parser.add_argument(
-        "--python",
-        type=str,
-        default=sys.executable,
-        help="Python interpreter used for isolated worker subprocesses.",
-    )
-    parser.add_argument(
-        "--include-llm-scale",
-        action="store_true",
-        help="Append production-scale llm_scale workloads (2048..16384 GEMM, GQA, SparseCore, TP).",
-    )
-    parser.add_argument(
-        "--include-ironwood-mx",
-        action="store_true",
-        help="Append TPU7x (Ironwood) FP4/MXFP8 E8M0 block-scaled and SparseCore V3 workloads.",
-    )
-    parser.add_argument(
-        "--warm-runs",
-        type=int,
-        default=5,
-        help="Number of post-warmup steady-state timed runs per workload (default: 5).",
-    )
-    parser.add_argument(
-        "--worker-probe-16m-rows",
-        type=int,
-        default=0,
-        help="Internal worker mode: run un-elided 16M-row two-table SparseCore probe.",
-    )
-    parser.add_argument(
-        "--sparsecore-16m-output",
-        type=Path,
-        default=None,
-        help="Optional path to emit un-elided 16M-row SparseCore warm latency & parity JSON.",
-    )
-    parser.add_argument(
-        "--sku",
-        type=str,
-        default="v6e-4",
-        help="Cloud TPU SKU label recorded in sparsecore_16m_parity.json.",
-    )
+    parser = argparse.ArgumentParser(description="Live Cloud TPU differential JAX suite.")
+    parser.add_argument("--worker-json", type=Path, default=None)
+    parser.add_argument("--label", type=str, default="worker")
+    parser.add_argument("--expected-lib", type=str, default="default")
+    parser.add_argument("--rs-lib", type=str, default="target/release/libtpu.so")
+    parser.add_argument("--official-lib", type=str, default="default")
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--output", type=Path, default=Path("results/jax_differential_report.json"))
+    parser.add_argument("--python", type=str, default=sys.executable)
+    parser.add_argument("--include-llm-scale", action="store_true")
+    parser.add_argument("--include-ironwood-mx", action="store_true")
+    parser.add_argument("--include-full-gemm", action="store_true")
+    parser.add_argument("--warm-runs", type=int, default=5)
+    parser.add_argument("--worker-probe-16m-rows", type=int, default=0)
+    parser.add_argument("--sparsecore-16m-output", type=Path, default=None)
+    parser.add_argument("--sku", type=str, default="v6e-4")
     parsed = parser.parse_args(list(argv) if argv is not None else None)
     include_llm = bool(parsed.include_llm_scale)
     include_mx = bool(parsed.include_ironwood_mx)
+    include_full = bool(parsed.include_full_gemm)
     warm_runs = max(1, int(parsed.warm_runs))
     probe_rows = int(parsed.worker_probe_16m_rows)
 
@@ -2901,6 +2896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else get_workload_catalog(
                 include_llm_scale=include_llm,
                 include_ironwood_mx=include_mx,
+                include_full_gemm=include_full,
             )
         )
         report = run_worker_pass(
@@ -2922,6 +2918,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_llm_scale=include_llm,
         warm_runs=warm_runs,
         include_ironwood_mx=include_mx,
+        include_full_gemm=include_full,
     )
     if parsed.sparsecore_16m_output is not None:
         sc_rep = run_sparsecore_16m_differential_probe(

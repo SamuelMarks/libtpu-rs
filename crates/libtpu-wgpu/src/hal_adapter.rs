@@ -121,6 +121,10 @@ pub struct WgpuTpuHal {
     topology: TopologySpec,
     /// Active `WGSL` dispatch policy (`Auto`, `FusedStructuredKernels`, `RawVliwBitstreamVm`, `WasmSimd128CpuFallback`).
     dispatch_mode: WgslDispatchMode,
+    /// Configured execution target mode (`PhysicalSiliconStrict`, `PhysicalSiliconOrOfflineEmulator`, `PciAttachedHostCpu`, or `VirtualEmulatorOnly`).
+    execution_target_mode: libtpu_core::config::TpuExecutionTargetMode,
+    /// Configured pure-lineage output memoization policy (`Disabled` by default).
+    output_memoization_policy: libtpu_types::OutputMemoizationPolicy,
     /// `Blake3`-keyed `WGSL` compute pipeline cache.
     pipeline_cache: WgslPipelineCache,
     /// Next synthetic 64-bit [`DeviceAddress`] (`0x2000_0000`, `0x2001_0000`, ...).
@@ -233,6 +237,8 @@ impl WgpuTpuHal {
             port,
             topology,
             dispatch_mode: config.wgsl_dispatch_mode(),
+            execution_target_mode: config.execution_target_mode(),
+            output_memoization_policy: config.output_memoization_policy(),
             pipeline_cache: WgslPipelineCache::new(),
             next_iova: AtomicU64::new(0x2000_0000),
             devices: Mutex::new(dev_map),
@@ -858,7 +864,7 @@ impl WgpuTpuHal {
                 .iter()
                 .map(|rec| {
                     let off = hbm_cursor;
-                    let slab_len = usize::try_from(rec.aligned_bytes).unwrap_or(rec.logical_bytes);
+                    let slab_len = rec.logical_bytes;
                     hbm_cursor =
                         hbm_cursor.saturating_add(rec.aligned_bytes.max(256).next_multiple_of(64));
                     (off, slab_len)
@@ -1343,5 +1349,28 @@ impl TpuHal for WgpuTpuHal {
 
     fn execution_backend_provenance(&self) -> ExecutionBackendProvenance {
         ExecutionBackendProvenance::WebGpuWgsl
+    }
+
+    fn pci_device_attachment(&self) -> libtpu_types::PciDeviceAttachmentKind {
+        libtpu_types::PciDeviceAttachmentKind::OfflineUnattached
+    }
+
+    fn compute_execution_provenance(
+        &self,
+        _device_id: DeviceId,
+    ) -> libtpu_types::ComputeExecutionProvenance {
+        if self.dispatch_mode == WgslDispatchMode::WasmSimd128CpuFallback {
+            libtpu_types::ComputeExecutionProvenance::HostCpuSimdRuntime
+        } else {
+            libtpu_types::ComputeExecutionProvenance::WgpuComputeShader
+        }
+    }
+
+    fn execution_target_mode(&self) -> libtpu_core::config::TpuExecutionTargetMode {
+        self.execution_target_mode
+    }
+
+    fn output_memoization_policy(&self) -> libtpu_types::OutputMemoizationPolicy {
+        self.output_memoization_policy
     }
 }

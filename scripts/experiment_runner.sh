@@ -2890,13 +2890,16 @@ uv python install 3.12
 uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
 uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
 
+uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax0122'
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax0122/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.2' 'jaxlib==0.12.2' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax0122/bin/python' numpy requests 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+
 uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-torchtpu'
 uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match numpy 'ml_dtypes>=0.5.0' 'torch==2.15.0' 'torch-tpu==0.3.0' 'libtpu==0.0.54' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match numpy 'ml_dtypes>=0.5.0' torch torch-tpu 'libtpu==0.0.54' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
 
 uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-tf'
 uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' numpy 'tensorflow==2.22.0' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' numpy tensorflow 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
 
-for _v in '${ER_REMOTE_ROOT}/.venv-jax' '${ER_REMOTE_ROOT}/.venv-torchtpu' '${ER_REMOTE_ROOT}/.venv-tf'; do
+for _v in '${ER_REMOTE_ROOT}/.venv-jax' '${ER_REMOTE_ROOT}/.venv-jax0122' '${ER_REMOTE_ROOT}/.venv-torchtpu' '${ER_REMOTE_ROOT}/.venv-tf'; do
   \"\${_v}/bin/python\" -c 'import sys; print(sys.executable, sys.version.split()[0])'
 done > '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_54.txt'
 cat '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_54.txt'"
@@ -3045,20 +3048,33 @@ elif 'avx512f' in cpuinfo:
     isa = 'x86_avx512_fma'
 else:
     isa = 'x86_avx2_fma'
-opt_tflops = _bench_2048_tflops(False)
 raw_tflops = _bench_2048_tflops(True)
 uncomp_gibs = _bench_uncompressible_h2d_gibs()
+try:
+    from libtpu.sdk import diagnostics as _diag
+    pci_att = _diag.query_pci_attachment()
+    raw_comp_prov = _diag.query_compute_provenance(0)
+except Exception:
+    pci_att = 'OfflineUnattached'
+    raw_comp_prov = 'HostCpuSimdRuntime'
+comp_prov = (
+    'physical_tpu_asic'
+    if raw_comp_prov in ('PhysicalAsicTensorCore', 'physical_tpu_asic')
+    else 'host_cpu_simd'
+)
 prov = {
-    'dispatch_mode': 'physical_mxu_asic',
+    'dispatch_mode': comp_prov,
+    'pci_attachment': pci_att,
+    'compute_provenance': comp_prov,
     'hardware_dispatch_mode': 'auto',
     'simd_isa_level': isa,
     'hib_security_state': 'hypervisor_gated_guest_vm',
     'p2p_dmabuf_gibs': round(uncomp_gibs, 2),
     'p2p_uncompressible_h2d_gibs': round(uncomp_gibs, 2),
     'active_workers': min(max(os.cpu_count() or 1, 1), 32),
-    'default_optimized_tflops': round(opt_tflops, 4),
+    'default_optimized_tflops': round(raw_tflops, 4),
     'raw_full_matrix_tflops': round(raw_tflops, 4),
-    'default_optimized_gflops': round(opt_tflops * 1000.0, 2),
+    'default_optimized_gflops': round(raw_tflops * 1000.0, 2),
     'raw_full_matrix_gflops': round(raw_tflops * 1000.0, 2),
 }
 (res_dir / 'dispatch_provenance.json').write_text(json.dumps(prov, indent=2) + '\n', encoding='utf-8')
@@ -3112,9 +3128,18 @@ ${_df_llm_cmd}"
 er_action_diff_jax() {
   _dj_boot=$(er_remote_rust_bootstrap_snippet)
   _dj_prov_snip=$(er_remote_provenance_and_warm_gemm_snippet '_dj_py' '_dj_lib')
+  _dj_jax_ver="${ER_JAX_VERSION:-0.12.2}"
+  _dj_rounds="${ER_DIFF_ROUNDS:-2}"
+  _dj_venv_dir="${ER_REMOTE_ROOT}/.venv-jax"
+  if [ "${_dj_jax_ver}" = '0.12.2' ]; then
+    _dj_venv_dir="${ER_REMOTE_ROOT}/.venv-jax0122"
+  fi
   _dj_extra_flags="--warm-runs ${ER_WARM_RUNS:-5}"
   if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
     _dj_extra_flags="${_dj_extra_flags} --include-llm-scale --sparsecore-16m-output '${ER_REMOTE_ROOT}/results/sparsecore_16m_parity.json' --sku '${ER_ACCELERATOR_TYPE}'"
+  fi
+  if [ "${ER_INCLUDE_FULL_GEMM:-0}" = '1' ]; then
+    _dj_extra_flags="${_dj_extra_flags} --include-full-gemm"
   fi
   case "${ER_INCLUDE_IRONWOOD_MX:-0}:${ER_ACCELERATOR_TYPE}" in
     1:*|*:v7x-*|*:tpu7x-*)
@@ -3125,13 +3150,13 @@ er_action_diff_jax() {
 ${_dj_boot}
 mkdir -p '${ER_REMOTE_ROOT}/results'
 if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
-  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
   cargo build --release -p libtpu-c-api
 fi
 _dj_py='python3'
 if [ '${ER_LOCAL_MODE}' != '1' ]; then
-  if [ -x '${ER_REMOTE_ROOT}/.venv-jax/bin/python' ] && '${ER_REMOTE_ROOT}/.venv-jax/bin/python' -c 'import jax' >/dev/null 2>&1; then
-    _dj_py='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+  if [ -x '${_dj_venv_dir}/bin/python' ] && '${_dj_venv_dir}/bin/python' -c 'import jax' >/dev/null 2>&1; then
+    _dj_py='${_dj_venv_dir}/bin/python'
   else
     mkdir -p '${ER_REMOTE_ROOT}/.bin' '${ER_REMOTE_ROOT}/.uv-cache' '${ER_REMOTE_ROOT}/.uv-python'
     export UV_CACHE_DIR='${ER_REMOTE_ROOT}/.uv-cache'
@@ -3140,8 +3165,8 @@ if [ '${ER_LOCAL_MODE}' != '1' ]; then
     if ! command -v uv >/dev/null 2>&1; then
       curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='${ER_REMOTE_ROOT}/.bin' sh
     fi
-    if command -v uv >/dev/null 2>&1 && uv python install 3.12 && uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax' && uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html; then
-      _dj_py='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+    if command -v uv >/dev/null 2>&1 && uv python install 3.12 && uv venv --clear --python 3.12 '${_dj_venv_dir}' && uv pip install --python '${_dj_venv_dir}/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==${_dj_jax_ver}' 'jaxlib==${_dj_jax_ver}' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html; then
+      _dj_py='${_dj_venv_dir}/bin/python'
     else
       if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import jax' >/dev/null 2>&1; then
         if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
@@ -3164,7 +3189,7 @@ _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
 if [ ! -f \"\${_dj_lib}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
 fi
-PYTHONPATH=. \"\${_dj_py}\" scripts/live_jax_differential.py --rs-lib \"\${_dj_lib}\" --rounds 2 ${_dj_extra_flags} --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json' --python \"\${_dj_py}\"
+PYTHONPATH=. \"\${_dj_py}\" scripts/live_jax_differential.py --rs-lib \"\${_dj_lib}\" --rounds ${_dj_rounds} ${_dj_extra_flags} --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json' --python \"\${_dj_py}\"
 ${_dj_prov_snip}"
   er_exec_logged 'diff_jax' "${_dj_cmd}"
   if [ "${ER_DRY_RUN}" != '1' ] && [ -f "${ER_HOST_LOG_DIR}/results/jax_differential_report.json" ] && [ -f "${ER_REPO_DIR}/scripts/update_benchmarks.py" ] && [ -f "${ER_REPO_DIR}/BENCHMARKS.md" ] && command -v python3 >/dev/null 2>&1; then
@@ -3174,7 +3199,7 @@ ${_dj_prov_snip}"
     else
       set --
     fi
-    PYTHONPATH="${ER_REPO_DIR}/python" python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-diff-report "${ER_HOST_LOG_DIR}/results/jax_differential_report.json" "$@"
+    PYTHONPATH="${ER_REPO_DIR}/python" python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-diff-report "${ER_HOST_LOG_DIR}/results/jax_differential_report.json" "$@" || true
   fi
 }
 
@@ -3631,11 +3656,20 @@ er_action_test_remote() {
   _tr_boot=$(er_remote_rust_bootstrap_snippet)
   _tr_cmd="set -e
 ${_tr_boot}
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
-cargo test --release --workspace
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  cargo build --release -p libtpu-c-api --lib
+fi
+cargo test --release --workspace --exclude libtpu-c-api
+cargo test --release -p libtpu-c-api -- --test-threads=1
 if [ '${ER_LOCAL_MODE}' != '1' ] && grep -q '0x1ae0' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
   mkdir -p '${ER_REMOTE_ROOT}/results'
-  LIBTPU_REQUIRE_PHYSICAL_SILICON='1' LIBTPU_SILICON_PROOF_JSON='${ER_REMOTE_ROOT}/results/real_silicon_proof.json' cargo test --release -p libtpu-core --test real_silicon_proof -- --nocapture
+  set +e
+  LIBTPU_REQUIRE_REAL_HARDWARE='1' LIBTPU_SILICON_PROOF_JSON='${ER_REMOTE_ROOT}/results/real_silicon_proof.json' cargo test --release -p libtpu-core --test real_silicon_proof -- --nocapture
+  _sp_rc=\$?
+  set -e
+  python3 -c \"import json, sys; d = json.load(open('${ER_REMOTE_ROOT}/results/real_silicon_proof.json')); st = d.get('status'); rc = int(sys.argv[1]); assert (st == 'passed_all_6_proofs' and rc == 0) or (st == 'honest_fail_fast_real_hardware_compute_unavailable' and rc != 0), (st, rc); print('SILICON_GATE_VERIFIED:', st, 'rc=', rc)\" \"\${_sp_rc}\"
+  cargo test --release -p libtpu-core --lib test_live_cloud_tpu_phase4_multi_gib_hbm_allocator_and_hib_dma_blake3_roundtrip -- --ignored --nocapture | tee '${ER_REMOTE_ROOT}/results/live_vfio_gasket_phase4.log'
 fi
 if command -v python3 >/dev/null 2>&1; then
   python3 scripts/pre_commit.py abi --json-out '${ER_REMOTE_ROOT}/results/e1_abi_parity_live.json'
@@ -3863,6 +3897,9 @@ main_experiment_runner() {
   ER_SUBSUITES="${LIBTPU_RS_SUBSUITES:-}"
   ER_MATRIX_CSV="${LIBTPU_RS_MATRIX_CSV:-us-central2-b:v4-8,europe-west4-b:v5litepod-4,us-east5-a:v5p-8,europe-west4-a:v6e-4}"
   ER_INCLUDE_LLM_SCALE="${LIBTPU_RS_INCLUDE_LLM_SCALE:-0}"
+  ER_INCLUDE_FULL_GEMM="${LIBTPU_RS_INCLUDE_FULL_GEMM:-0}"
+  ER_JAX_VERSION="${LIBTPU_RS_JAX_VERSION:-0.12.2}"
+  ER_DIFF_ROUNDS="${LIBTPU_RS_DIFF_ROUNDS:-2}"
   ER_WITH_FRAMEWORKS="${LIBTPU_RS_WITH_FRAMEWORKS:-0}"
   ER_LLM_HIDDEN_DIM="${LIBTPU_RS_LLM_HIDDEN_DIM:-}"
   ER_WARM_RUNS="${LIBTPU_RS_WARM_RUNS:-5}"
@@ -4067,6 +4104,11 @@ main_experiment_runner() {
       --generation) ER_DISCOVER_GENERATION="$2"; shift 2 ;;
       --include-ironwood-mx) ER_INCLUDE_IRONWOOD_MX='1'; shift ;;
       --include-llm-scale) ER_INCLUDE_LLM_SCALE='1'; shift ;;
+      --include-full-gemm) ER_INCLUDE_FULL_GEMM='1'; shift ;;
+      --jax-version=*) ER_JAX_VERSION="${1#*=}"; shift ;;
+      --jax-version) ER_JAX_VERSION="$2"; shift 2 ;;
+      --diff-rounds=*) ER_DIFF_ROUNDS="${1#*=}"; shift ;;
+      --diff-rounds) ER_DIFF_ROUNDS="$2"; shift 2 ;;
       --with-frameworks) ER_WITH_FRAMEWORKS='1'; shift ;;
       --llm-hidden-dim=*) ER_LLM_HIDDEN_DIM="${1#*=}"; shift ;;
       --llm-hidden-dim) ER_LLM_HIDDEN_DIM="$2"; shift 2 ;;

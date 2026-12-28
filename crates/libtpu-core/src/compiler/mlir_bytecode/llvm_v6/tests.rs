@@ -105,6 +105,9 @@ pub(super) fn build_section(id: u8, data: &[u8], align: Option<u64>) -> Vec<u8> 
 /// Unit tests for MLIR v6 containers, Mosaic v0 kernels, and dense header branches.
 ///
 mod container_dense_mosaic_tests;
+/// Regression tests for JAX `0.12.2` 5-property `stablehlo.dot_general`, `vhlo.dot_general_v3`, and structured v6 layouts.
+///
+mod jax_0122_dot_v3_layout_tests;
 /// Unit tests for precision configs, Mosaic/Pallas/Shardy ops, and `TorchTPU` shapes.
 ///
 mod precision_replica_torchtpu_tests;

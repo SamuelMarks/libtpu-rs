@@ -4,6 +4,9 @@
 //! backed [`LinuxDeviceHal`] supporting the reverse-engineered Gasket (`0xdc`) and VFIO (`0x3b`)
 //! device protocols.
 
+/// `filewrapper_toc` continuation bootloader & Brotli GCSR-defaults staging (§7.3).
+///
+pub mod bootloader_staging;
 /// Authentic `TpuChipConfigProto` and 8-generation `GenerationGcsrLayout` loader.
 ///
 pub mod chip_config;
@@ -61,6 +64,12 @@ pub mod wgsl;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod phase7_tests;
 
+pub use self::bootloader_staging::{
+    ContinuationBootloaderEntry, ContinuationBootloaderKind, StagedContinuationBootloaderPlan,
+    load_embedded_filetoc_bootloader_catalog, parse_filetoc_bootloader_catalog_json,
+    plan_continuation_bootloader_from_entries, plan_continuation_bootloader_staging,
+    stage_continuation_bootloader_over_mmio,
+};
 pub use self::chip_config::{
     ChipArchiveEntry, DecodedHbmReservationEntry, GenerationGcsrLayout, HbmChannelInterleaveSpec,
     OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION, PhysicalHbmAddressingMode, PhysicalHbmCorePartition,
@@ -80,8 +89,9 @@ pub use self::emulator::{
     HardwareTraceRingRecord, LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES, PackedPanelCache,
     PackedPanelCacheKey, SimdIsaLevel, SparseHbmStore, SpmdWorkerSubteamScope,
     VirtualIciTorusFabric, VirtualVfioGasketDevice, active_gemm_worker_pool,
-    global_gemm_worker_pool, global_packed_panel_cache, lookup_immutable_hbm_slab_token,
-    pack_panel_a, pack_panel_a_bytes, pack_panel_b, pack_panel_b_bytes, recycle_large_hbm_slab,
+    global_gemm_worker_pool, global_host_gemm_invocations, global_packed_panel_cache,
+    lookup_immutable_hbm_slab_token, pack_panel_a, pack_panel_a_bytes, pack_panel_b,
+    pack_panel_b_bytes, record_host_gemm_invocation, recycle_large_hbm_slab,
     spmd_subteam_gemm_worker_pool, take_large_hbm_slab_for_overwrite,
 };
 pub use self::eval::{
@@ -210,9 +220,12 @@ pub use self::registers::{
     VfioRegionInfoIoctl, embedded_csr_register_map_json, global_csr_register_catalog,
 };
 pub use self::silicon_proof::{
-    RealSiliconProofReport, RealSiliconProofSuite, SiliconProof1Observation,
-    SiliconProof2Observation, SiliconProof3Observation, SiliconProof4GcsrSnapshot,
-    SiliconProof5Observation,
+    RealSiliconProofReport, RealSiliconProofSuite, SiliconGate6Proof1ZeroHostCpu,
+    SiliconGate6Proof2Chained8x8192Mxu, SiliconGate6Proof3LowHostCpuRusage,
+    SiliconGate6Proof4WrittenMultiGibHbm, SiliconGate6Proof5VolatileBarCsr,
+    SiliconGate6Proof6FreshInputParity, SiliconProof1Observation, SiliconProof2Observation,
+    SiliconProof3Observation, SiliconProof4GcsrSnapshot, SiliconProof5Observation,
+    Uncheatable6ProofVerdict,
 };
 pub use self::simulated::SimulatedTpuHal;
 pub use self::syscall::{
@@ -229,7 +242,8 @@ pub use self::syscall::{
 pub use self::vm::{
     DeepSeaVm, ExecutionScratchPool, ImemAttributeEntry, MultiCoreChipVmState, SparseCoreOptimizer,
     SparseCoreSubcoreState, SparseCoreVmState, TpuCoreVmState, TypedRegisterSlot,
-    VmExecutionReport, VregTile2D,
+    VmExecutionReport, VregTile2D, global_host_vm_bundle_executions,
+    record_host_vm_bundle_executions,
 };
 pub use self::vpu_eup_rom::{
     PallasVpuSubnormalProfile, ScopedVpuDenormalFlushMode, ScopedVpuTranscendentalProfile,
@@ -490,6 +504,35 @@ pub trait TpuHal: Send + Sync + std::fmt::Debug {
     /// software emulator ([`crate::config::ExecutionBackendProvenance::VirtualEmulator`]).
     fn execution_backend_provenance(&self) -> crate::config::ExecutionBackendProvenance {
         crate::config::ExecutionBackendProvenance::VirtualEmulator
+    }
+
+    /// Reports the physical Linux `PCIe` character-device attachment state of this HAL
+    /// ([`crate::types::PciDeviceAttachmentKind`]), orthogonal to where tensor compute runs.
+    fn pci_device_attachment(&self) -> crate::types::PciDeviceAttachmentKind {
+        crate::types::PciDeviceAttachmentKind::OfflineUnattached
+    }
+
+    /// Reports where tensor operations (`dot_general`, elementwise, reductions, collectives)
+    /// actually execute for `device_id` ([`crate::types::ComputeExecutionProvenance`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `_device_id` - Target logical TPU [`DeviceId`].
+    fn compute_execution_provenance(
+        &self,
+        _device_id: DeviceId,
+    ) -> crate::types::ComputeExecutionProvenance {
+        crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
+    }
+
+    /// Reports the configured [`crate::config::TpuExecutionTargetMode`] for this HAL instance.
+    fn execution_target_mode(&self) -> crate::config::TpuExecutionTargetMode {
+        crate::config::TpuExecutionTargetMode::VirtualEmulatorOnly
+    }
+
+    /// Reports the configured [`crate::types::OutputMemoizationPolicy`] for this HAL instance.
+    fn output_memoization_policy(&self) -> crate::types::OutputMemoizationPolicy {
+        crate::types::OutputMemoizationPolicy::Disabled
     }
 
     /// Returns `true` when bare-metal `BAR2` `TensorCore` hardware dispatch drives `device_id`.

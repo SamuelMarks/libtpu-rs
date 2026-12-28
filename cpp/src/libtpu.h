@@ -5576,6 +5576,53 @@ libtpu_rs_merge_multihost_xspace(LibTpuMultiHostXSpaceMergeArgs *args);
 LibTpuCStatus libtpu_rs_query_execution_backend(const PJRT_Client *client,
                                                 uint8_t *provenance_out);
 
+/** @brief No physical Cloud TPU `PCIe` (`0x1ae0`) device attached (`0`). */
+#define LIBTPU_PCI_ATTACHMENT_OFFLINE_UNATTACHED ((uint8_t)0U)
+/** @brief Attached to Linux `vfio-pci` (`/dev/vfio/vfio` + `/dev/vfio/<grp>`)
+ * (`1`). */
+#define LIBTPU_PCI_ATTACHMENT_LINUX_VFIO_PCI ((uint8_t)1U)
+/** @brief Attached to Linux `gasket` (`/dev/accel0..N`) (`2`). */
+#define LIBTPU_PCI_ATTACHMENT_LINUX_GASKET_ACCEL ((uint8_t)2U)
+
+/** @brief Tensor compute runs on the host CPU SIMD runtime (`0`). */
+#define LIBTPU_COMPUTE_PROVENANCE_HOST_CPU_SIMD_RUNTIME ((uint8_t)0U)
+/** @brief Tensor compute runs on `wgpu` / `WebGPU` (`WGSL`) compute shaders
+ * (`1`). */
+#define LIBTPU_COMPUTE_PROVENANCE_WGPU_COMPUTE_SHADER ((uint8_t)1U)
+/** @brief Tensor compute is delegated via `PJRT_TPU_LIBRARY_PATH` (`2`). */
+#define LIBTPU_COMPUTE_PROVENANCE_EXTERNAL_PJRT_PLUGIN_PROXY ((uint8_t)2U)
+/** @brief Tensor compute executes directly on physical TPU `TensorCore`/`MXU`
+ * silicon (`3`). */
+#define LIBTPU_COMPUTE_PROVENANCE_PHYSICAL_ASIC_TENSOR_CORE ((uint8_t)3U)
+
+/**
+ * @brief Queries the physical Linux `PCIe` character-device attachment state of
+ * `client` (or the active global runtime configuration when `client == NULL`),
+ * orthogonal to where tensor compute runs (`libtpu_rs_query_pci_attachment`).
+ * @param client Optional initialized `const PJRT_Client*` (`NULL` probes global
+ * config).
+ * @param attachment_out Non-null output pointer receiving
+ * `LIBTPU_PCI_ATTACHMENT_*`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_query_pci_attachment(const PJRT_Client *client,
+                                             uint8_t *attachment_out);
+
+/**
+ * @brief Queries where tensor operations (`dot_general`, elementwise,
+ * reductions, collectives) actually execute on `device_id`
+ * (`libtpu_rs_query_compute_provenance`).
+ * @param client Optional initialized `const PJRT_Client*` (`NULL` probes global
+ * config).
+ * @param device_id Target logical TPU device ordinal (`0..63`).
+ * @param provenance_out Non-null output pointer receiving
+ * `LIBTPU_COMPUTE_PROVENANCE_*`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_query_compute_provenance(const PJRT_Client *client,
+                                                 uint32_t device_id,
+                                                 uint8_t *provenance_out);
+
 /**
  * @brief Fixed-layout 64-byte C11/C++20 snapshot of physical BAR0/GCSR thermal,
  * power, duty-cycle, HBM utilization, and `Stepwatch` core-state registers
@@ -5668,6 +5715,19 @@ typedef struct LibTpuHostSimdCapabilities {
  */
 LibTpuCStatus libtpu_rs_query_host_simd_capabilities(
     LibTpuHostSimdCapabilities *out_capabilities);
+
+/**
+ * @brief Queries cumulative process-wide host-CPU GEMM worker and VLIW VM
+ * bundle execution counters (`libtpu_rs_query_host_emulator_counters`).
+ * @param gemm_invocations_out Non-null writable pointer receiving cumulative
+ * host-CPU GEMM invocations.
+ * @param vm_bundle_executions_out Non-null writable pointer receiving
+ * cumulative host-CPU VLIW VM bundle evaluations.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_query_host_emulator_counters(uint64_t *gemm_invocations_out,
+                                       uint64_t *vm_bundle_executions_out);
 
 /**
  * @brief 80-byte C ABI argument envelope for

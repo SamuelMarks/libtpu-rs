@@ -335,7 +335,25 @@ def test_cli_env_validation_exports_formatting_and_main(
     )
     info_json = json.loads(capsys.readouterr().out)
     assert info_json["pjrt_api_version"] == "0.119"
+    assert info_json["pci_attachment"] in (
+        "OfflineUnattached",
+        "LinuxVfioPci",
+        "LinuxGasketAccel",
+    )
+    assert info_json["compute_provenance"] in (
+        "HostCpuSimdRuntime",
+        "WgpuComputeShader",
+        "ExternalPjrtPluginProxy",
+        "PhysicalAsicTensorCore",
+    )
     assert "LIBTPU_INIT_ARGS" not in os.environ
+
+    # Verify `collect_runtime_info` fallback branch when `LIBTPU_REQUIRE_REAL_HARDWARE` is invalid:
+    monkeypatch.setenv("LIBTPU_REQUIRE_REAL_HARDWARE", "bad_bool_for_info")
+    fallback_info = _cli_env.collect_runtime_info(lambda: "/opt/libtpu.so", "0.0.54")
+    assert fallback_info["pci_attachment"] == "OfflineUnattached"
+    assert fallback_info["compute_provenance"] == "HostCpuSimdRuntime"
+    monkeypatch.delenv("LIBTPU_REQUIRE_REAL_HARDWARE", raising=False)
 
     # Also test `--info` when `"LIBTPU_INIT_ARGS"` is NOT in `exports` (`prev_init is None`)
     assert _cli_env.main(["--info"], resolve_library_path=lambda: "/opt/libtpu.so") == 0

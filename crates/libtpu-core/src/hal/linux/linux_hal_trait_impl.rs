@@ -634,6 +634,14 @@ impl TpuHal for LinuxDeviceHal {
             )?;
             return Ok(None);
         }
+        if self.execution_target_mode
+            == crate::config::TpuExecutionTargetMode::PhysicalSiliconStrict
+        {
+            return Err(self.real_hardware_compute_unavailable_error(
+                device_id,
+                "PhysicalSiliconStrict forbids host-CPU bitstream fallback (`execute_sriov_vf_iommu_staged_bitstream` / `VirtualVfioGasketDevice`); physical TensorCore/MXU sequencer is not ungated and active",
+            ));
+        }
         let poison_entry = self.device_poisons.lock().get(&device_id).cloned();
         if let Some(Some(poison_msg)) = poison_entry {
             return Err(LibTpuError::ExecutionFailed {
@@ -1137,10 +1145,43 @@ impl TpuHal for LinuxDeviceHal {
         }
     }
 
-    fn uses_bare_metal_physical_ici(&self, device_id: DeviceId) -> bool {
-        self.execution_backend_provenance()
-            == crate::config::ExecutionBackendProvenance::PhysicalTpuSilicon
+    fn pci_device_attachment(&self) -> crate::types::PciDeviceAttachmentKind {
+        if self.syscalls.is_real_posix_kernel_driver() {
+            match self.mode {
+                KernelDriverMode::Vfio => crate::types::PciDeviceAttachmentKind::LinuxVfioPci,
+                KernelDriverMode::Gasket => crate::types::PciDeviceAttachmentKind::LinuxGasketAccel,
+            }
+        } else {
+            crate::types::PciDeviceAttachmentKind::OfflineUnattached
+        }
+    }
+
+    fn compute_execution_provenance(
+        &self,
+        device_id: DeviceId,
+    ) -> crate::types::ComputeExecutionProvenance {
+        if !self.syscalls.is_hardware_emulated_device()
+            && self.execution_target_mode
+                != crate::config::TpuExecutionTargetMode::PciAttachedHostCpu
             && self.should_use_physical_hw_dispatch(device_id)
+        {
+            crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+        } else {
+            crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
+        }
+    }
+
+    fn execution_target_mode(&self) -> crate::config::TpuExecutionTargetMode {
+        self.execution_target_mode
+    }
+
+    fn output_memoization_policy(&self) -> crate::types::OutputMemoizationPolicy {
+        self.output_memoization_policy
+    }
+
+    fn uses_bare_metal_physical_ici(&self, device_id: DeviceId) -> bool {
+        self.compute_execution_provenance(device_id)
+            == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
     }
 
     fn load_file_slice_to_device_p2p(
@@ -1182,6 +1223,39 @@ impl TpuHal for LinuxDeviceHal {
 }
 
 impl LinuxDeviceHal {
+    /// Builds a [`LibTpuError::RealHardwareComputeUnavailable`] diagnostic for `device_id` when
+    /// `PhysicalSiliconStrict` forbids host-CPU fallback.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `reason` - Human-readable diagnostic explanation.
+    pub(super) fn real_hardware_compute_unavailable_error(
+        &self,
+        device_id: DeviceId,
+        reason: &str,
+    ) -> LibTpuError {
+        let hib_state = self
+            .hib_security_states
+            .lock()
+            .get(&device_id)
+            .copied()
+            .unwrap_or_default();
+        let hib_str = if hib_state.is_silicon_ungated() {
+            "BareMetalUngated"
+        } else {
+            "HypervisorGatedGuest"
+        };
+        LibTpuError::real_hardware_compute_unavailable(
+            device_id.0,
+            self.topology.generation.short_name(),
+            self.pci_device_attachment().as_str(),
+            hib_str,
+            self.execution_target_mode.as_str(),
+            String::from(reason),
+        )
+    }
+
     /// Validates Linux `>= 6.2` `ACS`-cleared `PCIe` switch P2PDMA, `NVMe` CMB BAR reachability,
     /// and `RDMA` `ibv_reg_dmabuf_mr` peer capability for `device_id` under `sysfs_root`.
     ///

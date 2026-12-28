@@ -15,6 +15,9 @@ mod constructors_general;
 /// Outlined `#[cold]` boxed diagnostic constructors for post-`v0.0.54` silicon, pod, and CPU variants.
 ///
 mod constructors_post_v054;
+/// Outlined `#[cold]` boxed diagnostic constructors for strict hardware provenance, `dot_general`, and anti-emulation gates.
+///
+mod constructors_provenance_audit;
 /// Outlined `#[cold]` boxed diagnostic constructors for real-silicon, P2P, and Ironwood variants.
 ///
 mod constructors_silicon;
@@ -1543,6 +1546,20 @@ pub enum LibTpuError {
     /// Unsupported `WebAssembly` runtime or sandbox capability (`WasmRuntimeUnsupported`).
     #[display("{_0}")]
     WasmRuntimeUnsupported(#[error(not(source))] Box<WasmRuntimeUnsupportedDetail>),
+    /// Physical Cloud TPU `TensorCore`/`MXU` compute unavailable under strict hardware mode (`RealHardwareComputeUnavailable`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    RealHardwareComputeUnavailable(#[error(not(source))] Box<RealHardwareComputeUnavailableDetail>),
+    /// Malformed or mismatched `dot_general` batching/contracting dimension contract (`DotGeneralDimensionContractMismatch`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    DotGeneralDimensionContractMismatch(
+        #[error(not(source))] Box<DotGeneralDimensionContractDetail>,
+    ),
+    /// Live Cloud TPU 6-proof anti-emulation verification gate failure (`SiliconAntiEmulationGateFailed`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    SiliconAntiEmulationGateFailed(#[error(not(source))] Box<SiliconAntiEmulationGateDetail>),
 }
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
 /// `variant_size_differences = "deny"` for zero-allocation `Ok` paths.

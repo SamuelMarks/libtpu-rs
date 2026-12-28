@@ -761,6 +761,9 @@ pub fn run_pjrt_v0119_showcase_with_program(mlir_code: &str) -> Result<String, L
     let sdk_client = LibtpuSdkCoreClient::from_config(&cfg);
     let (_hbm_desc, hbm_values) = sdk_client.get_metric("tpu.runtime.hbm.usage_bytes")?;
     let hbm_chip0 = hbm_values.first().copied().unwrap_or(0.0);
+    let dev_len = client.devices.len();
+    client.hal.release_hardware_resources();
+    drop(client);
     Ok(format!(
         "libtpu={} pjrt=v{}.{} ({}B) abi_ext=({},{}B) sdk=0x{:016x} devices={} out={:?} hbm0={}",
         libtpu_core::LIBTPU_PYPI_VERSION,
@@ -770,7 +773,7 @@ pub fn run_pjrt_v0119_showcase_with_program(mlir_code: &str) -> Result<String, L
         abi_ext_type,
         abi_ext_size,
         sdk_header,
-        client.devices.len(),
+        dev_len,
         out_floats,
         hbm_chip0,
     ))
@@ -851,8 +854,187 @@ pub(super) fn query_execution_backend_with_config(
     match libtpu_core::hal::try_create_default_hal(&cfg) {
         Ok(hal) => {
             let code = hal.execution_backend_provenance().as_raw();
+            hal.release_hardware_resources();
             drop(hal);
             // SAFETY: `provenance_out` was verified non-null by `libtpu_rs_query_execution_backend`.
+            unsafe {
+                *provenance_out = code;
+            }
+            c_status_ok()
+        }
+        Err(err) => c_status_err(&err),
+    }
+}
+
+/// Queries the physical Linux `PCIe` attachment kind of `client` (`libtpu_rs_query_pci_attachment`).
+///
+/// Writes a [`libtpu_core::types::PciDeviceAttachmentKind`] discriminant (`0` = `OfflineUnattached`,
+/// `1` = `LinuxVfioPci`, `2` = `LinuxGasketAccel`) into `*attachment_out`.
+///
+/// # Arguments
+///
+/// * `client` - Optional pointer to an initialized [`PJRT_Client`] (`NULL` probes the active global config).
+/// * `attachment_out` - Non-null output pointer receiving the `u8` [`libtpu_core::types::PciDeviceAttachmentKind`] code.
+///
+/// # Safety
+///
+/// `client` must be null or a valid [`PJRT_Client`] pointer, and `attachment_out` must be null or
+/// a valid mutable `u8` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_pci_attachment(
+    client: *const PJRT_Client,
+    attachment_out: *mut u8,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: ptr::null_mut(),
+        },
+        || {
+            if attachment_out.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "attachment_out",
+                });
+            }
+            // SAFETY: `client` is null or a valid `PJRT_Client` pointer.
+            if let Some(client_ref) = unsafe { client.as_ref() } {
+                let code = u8::from(client_ref.inner.pci_device_attachment());
+                // SAFETY: `attachment_out` was verified non-null above.
+                unsafe {
+                    *attachment_out = code;
+                }
+                return c_status_ok();
+            }
+            query_pci_attachment_with_config(
+                libtpu_core::config::effective_global_init_config(),
+                attachment_out,
+            )
+        },
+    )
+}
+
+/// Resolves [`libtpu_core::types::PciDeviceAttachmentKind`] from an explicit [`TpuInitConfig`] result.
+///
+/// # Arguments
+///
+/// * `cfg_res` - Result of resolving [`TpuInitConfig`].
+/// * `attachment_out` - Verified non-null output pointer receiving the `u8` attachment tag.
+pub(super) fn query_pci_attachment_with_config(
+    cfg_res: libtpu_core::error::LibTpuResult<libtpu_core::config::TpuInitConfig>,
+    attachment_out: *mut u8,
+) -> LibTpuCStatus {
+    let cfg = match cfg_res {
+        Ok(c) => c,
+        Err(err) => return c_status_err(&err),
+    };
+    match libtpu_core::hal::try_create_default_hal(&cfg) {
+        Ok(hal) => {
+            let code = u8::from(hal.pci_device_attachment());
+            hal.release_hardware_resources();
+            drop(hal);
+            // SAFETY: `attachment_out` was verified non-null by `libtpu_rs_query_pci_attachment`.
+            unsafe {
+                *attachment_out = code;
+            }
+            c_status_ok()
+        }
+        Err(err) => c_status_err(&err),
+    }
+}
+
+/// Queries where tensor computation actually executes on `device_id` (`libtpu_rs_query_compute_provenance`).
+///
+/// Writes a [`libtpu_core::types::ComputeExecutionProvenance`] discriminant (`0` = `HostCpuSimdRuntime`,
+/// `1` = `WgpuComputeShader`, `2` = `ExternalPjrtPluginProxy`, `3` = `PhysicalAsicTensorCore`)
+/// into `*provenance_out`.
+///
+/// # Arguments
+///
+/// * `client` - Optional pointer to an initialized [`PJRT_Client`] (`NULL` probes the active global config).
+/// * `device_id` - Target logical TPU device ordinal (`0..63`).
+/// * `provenance_out` - Non-null output pointer receiving the `u8` [`libtpu_core::types::ComputeExecutionProvenance`] code.
+///
+/// # Safety
+///
+/// `client` must be null or a valid [`PJRT_Client`] pointer, and `provenance_out` must be null or
+/// a valid mutable `u8` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_compute_provenance(
+    client: *const PJRT_Client,
+    device_id: u32,
+    provenance_out: *mut u8,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: ptr::null_mut(),
+        },
+        || {
+            if provenance_out.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "provenance_out",
+                });
+            }
+            // SAFETY: `client` is null or a valid `PJRT_Client` pointer.
+            if let Some(client_ref) = unsafe { client.as_ref() } {
+                let code = u8::from(
+                    client_ref
+                        .inner
+                        .compute_execution_provenance(DeviceId(device_id)),
+                );
+                // SAFETY: `provenance_out` was verified non-null above.
+                unsafe {
+                    *provenance_out = code;
+                }
+                return c_status_ok();
+            }
+            let proxy_env = std::env::var("PJRT_TPU_LIBRARY_PATH").ok();
+            query_compute_provenance_with_config(
+                libtpu_core::config::effective_global_init_config(),
+                proxy_env.as_deref(),
+                device_id,
+                provenance_out,
+            )
+        },
+    )
+}
+
+/// Resolves [`libtpu_core::types::ComputeExecutionProvenance`] from an explicit [`TpuInitConfig`] result
+/// and optional `PJRT_TPU_LIBRARY_PATH` environment string.
+///
+/// # Arguments
+///
+/// * `cfg_res` - Result of resolving [`TpuInitConfig`].
+/// * `external_proxy_env` - Optional value of `PJRT_TPU_LIBRARY_PATH`.
+/// * `device_id` - Target logical TPU device ordinal.
+/// * `provenance_out` - Verified non-null output pointer receiving the `u8` provenance tag.
+pub(super) fn query_compute_provenance_with_config(
+    cfg_res: libtpu_core::error::LibTpuResult<libtpu_core::config::TpuInitConfig>,
+    external_proxy_env: Option<&str>,
+    device_id: u32,
+    provenance_out: *mut u8,
+) -> LibTpuCStatus {
+    if external_proxy_env
+        .and_then(libtpu_core::types::ExternalPjrtLibraryPath::from_env_value)
+        .is_some()
+    {
+        // SAFETY: `provenance_out` was verified non-null by `libtpu_rs_query_compute_provenance`.
+        unsafe {
+            *provenance_out =
+                u8::from(libtpu_core::types::ComputeExecutionProvenance::ExternalPjrtPluginProxy);
+        }
+        return c_status_ok();
+    }
+    let cfg = match cfg_res {
+        Ok(c) => c,
+        Err(err) => return c_status_err(&err),
+    };
+    match libtpu_core::hal::try_create_default_hal(&cfg) {
+        Ok(hal) => {
+            let code = u8::from(hal.compute_execution_provenance(DeviceId(device_id)));
+            hal.release_hardware_resources();
+            drop(hal);
+            // SAFETY: `provenance_out` was verified non-null by `libtpu_rs_query_compute_provenance`.
             unsafe {
                 *provenance_out = code;
             }
@@ -933,6 +1115,48 @@ pub unsafe extern "C" fn libtpu_rs_query_host_simd_capabilities(
             // SAFETY: `out_capabilities` was verified non-null above.
             unsafe {
                 *out_capabilities = snap;
+            }
+            c_status_ok()
+        },
+    )
+}
+
+/// Queries cumulative process-wide host-CPU GEMM and host-CPU VLIW VM invocation counters
+/// (`libtpu_rs_query_host_emulator_counters`, Phase 3 §6.2 & Phase 4 §7.4).
+///
+/// # Arguments
+///
+/// * `gemm_invocations_out` - Non-null writable pointer receiving [`libtpu_core::hal::global_host_gemm_invocations`].
+/// * `vm_bundle_executions_out` - Non-null writable pointer receiving [`libtpu_core::hal::global_host_vm_bundle_executions`].
+///
+/// # Safety
+///
+/// `gemm_invocations_out` and `vm_bundle_executions_out` must be null or valid writable `u64` pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_host_emulator_counters(
+    gemm_invocations_out: *mut u64,
+    vm_bundle_executions_out: *mut u64,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: ptr::null_mut(),
+        },
+        || {
+            if any_null(&[
+                gemm_invocations_out as usize,
+                vm_bundle_executions_out as usize,
+            ]) {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "gemm_or_vm_counter_out",
+                });
+            }
+            let gemm_cnt = libtpu_core::hal::global_host_gemm_invocations();
+            let vm_cnt = libtpu_core::hal::global_host_vm_bundle_executions().0;
+            // SAFETY: Both output pointers were verified non-null above.
+            unsafe {
+                *gemm_invocations_out = gemm_cnt;
+                *vm_bundle_executions_out = vm_cnt;
             }
             c_status_ok()
         },

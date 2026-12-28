@@ -1412,6 +1412,51 @@ int main() {
   }
   libtpu_rs_status_free(prov_global_st);
 
+  /* Phase 2 §5.2 C++20 `Client::pci_attachment()` &
+   * `Client::compute_provenance()` */
+  if (empty_exec_client.pci_attachment() !=
+          libtpu::PciAttachment::OfflineUnattached ||
+      empty_exec_client.compute_provenance() !=
+          libtpu::ComputeProvenance::HostCpuSimdRuntime) {
+    return fail_at(__LINE__, 188);
+  }
+  const libtpu::PciAttachment active_pci = client.pci_attachment();
+  const libtpu::ComputeProvenance active_cp = client.compute_provenance(0U);
+  if (static_cast<uint8_t>(active_pci) > 2U ||
+      static_cast<uint8_t>(active_cp) > 3U) {
+    return fail_at(__LINE__, 189);
+  }
+  LibTpuCStatus pci_null_st =
+      libtpu_rs_query_pci_attachment(client.raw(), nullptr);
+  if (pci_null_st.code == 0) {
+    return fail_at(__LINE__, 190);
+  }
+  libtpu_rs_status_free(pci_null_st);
+  uint8_t c_pci_att = 255U;
+  LibTpuCStatus pci_glob_st =
+      libtpu_rs_query_pci_attachment(nullptr, &c_pci_att);
+  if (pci_glob_st.code != 0 ||
+      c_pci_att > LIBTPU_PCI_ATTACHMENT_LINUX_GASKET_ACCEL) {
+    libtpu_rs_status_free(pci_glob_st);
+    return fail_at(__LINE__, 191);
+  }
+  libtpu_rs_status_free(pci_glob_st);
+  LibTpuCStatus cp_null_st =
+      libtpu_rs_query_compute_provenance(client.raw(), 0U, nullptr);
+  if (cp_null_st.code == 0) {
+    return fail_at(__LINE__, 192);
+  }
+  libtpu_rs_status_free(cp_null_st);
+  uint8_t c_comp_prov = 255U;
+  LibTpuCStatus cp_glob_st =
+      libtpu_rs_query_compute_provenance(nullptr, 0U, &c_comp_prov);
+  if (cp_glob_st.code != 0 ||
+      c_comp_prov > LIBTPU_COMPUTE_PROVENANCE_PHYSICAL_ASIC_TENSOR_CORE) {
+    libtpu_rs_status_free(cp_glob_st);
+    return fail_at(__LINE__, 193);
+  }
+  libtpu_rs_status_free(cp_glob_st);
+
   /* Phase 9 §12.1 C++20 `query_hardware_sensor_telemetry` */
   auto sens_oob = libtpu::query_hardware_sensor_telemetry(99U);
   if (sens_oob.is_ok()) {

@@ -104,7 +104,8 @@ pub use self::chlo::{
 pub use self::hlo_bridge::{
     are_dimensions_compatible, are_tensor_shapes_compatible, hlo_module_proto_to_stablehlo,
     mlir_type_to_xla_shape_proto, stablehlo_to_hlo_module_proto,
-    verify_operation_static_and_dynamic_types, xla_shape_proto_to_mlir_type,
+    validate_dot_general_shape_contract, verify_operation_static_and_dynamic_types,
+    xla_shape_proto_to_mlir_type,
 };
 pub use self::hlo_parser::{
     HloTextParser, hlo_ast_to_proto, hlo_proto_to_ast, lower_ast_module_to_parsed_hlo,

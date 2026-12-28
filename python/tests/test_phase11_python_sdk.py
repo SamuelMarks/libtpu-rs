@@ -912,8 +912,141 @@ def test_query_execution_backend_provenance_all_branches(
         sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
     )
     assert rep_phys["backend"] == "PhysicalTpuSilicon"
+    assert rep_phys["pci_attachment"] == "LinuxVfioPci"
+    assert rep_phys["compute_provenance"] == "HostCpuSimdRuntime"
     assert rep_phys["is_physical_silicon"] is True
     assert rep_phys["pci_devices_detected"] == 2
+
+    # Gasket `/dev/accel0`, `--xla_tpu_hw_dispatch=true`, `pci_attached_cpu`, & external proxy
+    (dev_dir / "accel0").write_bytes(b"")
+    rep_gasket = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+    )
+    assert rep_gasket["pci_attachment"] == "LinuxGasketAccel"
+    assert rep_gasket["compute_provenance"] == "HostCpuSimdRuntime"
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_driver_mode=pci_attached_cpu")
+    rep_pci_cpu = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+    )
+    assert rep_pci_cpu["target_mode"] == "PciAttachedHostCpu"
+    assert rep_pci_cpu["pci_attachment"] == "LinuxGasketAccel"
+    assert rep_pci_cpu["compute_provenance"] == "HostCpuSimdRuntime"
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_tpu_hw_dispatch=true")
+    rep_hw_disp = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+    )
+    assert rep_hw_disp["compute_provenance"] == "PhysicalAsicTensorCore"
+
+    monkeypatch.setenv("PJRT_TPU_LIBRARY_PATH", "/opt/official/libtpu.so")
+    rep_proxy = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+    )
+    assert rep_proxy["compute_provenance"] == "ExternalPjrtPluginProxy"
+    assert (
+        sdk_diag.query_pci_attachment(
+            sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+        )
+        == "LinuxGasketAccel"
+    )
+    assert (
+        sdk_diag.query_compute_provenance(
+            sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+        )
+        == "ExternalPjrtPluginProxy"
+    )
+    monkeypatch.delenv("PJRT_TPU_LIBRARY_PATH", raising=False)
+
+    # Exercise C FFI `cdll_override` success and non-zero fallback branches
+    import ctypes as _ct
+
+    class _FakeCdllOk:
+        """Fake CDLL double returning zero status for provenance queries."""
+
+        @staticmethod
+        def libtpu_rs_query_pci_attachment(_cli: object, out_ptr: _ct._CArgObject) -> object:
+            """Populates `out_ptr` with `LinuxVfioPci` (`1`) and returns `code=0`.
+
+            Args:
+                _cli: Unused client handle.
+                out_ptr: Output pointer to `c_uint8`.
+            """
+            from libtpu.sdk._simd_diagnostics import _CLibTpuCStatus
+
+            _ct.cast(out_ptr, _ct.POINTER(_ct.c_uint8)).contents.value = 1
+            return _CLibTpuCStatus(0, 0, None)
+
+        @staticmethod
+        def libtpu_rs_query_compute_provenance(
+            _cli: object, _dev: object, out_ptr: _ct._CArgObject
+        ) -> object:
+            """Populates `out_ptr` with `PhysicalAsicTensorCore` (`3`) and returns `code=0`.
+
+            Args:
+                _cli: Unused client handle.
+                _dev: Unused device ordinal.
+                out_ptr: Output pointer to `c_uint8`.
+            """
+            from libtpu.sdk._simd_diagnostics import _CLibTpuCStatus
+
+            _ct.cast(out_ptr, _ct.POINTER(_ct.c_uint8)).contents.value = 3
+            return _CLibTpuCStatus(0, 0, None)
+
+    class _FakeCdllErr:
+        """Fake CDLL double returning non-zero status (`code=14`) for provenance queries."""
+
+        @staticmethod
+        def libtpu_rs_query_pci_attachment(_cli: object, _out_ptr: object) -> object:
+            """Simulates a failing `libtpu_rs_query_pci_attachment` C ABI call.
+
+            Args:
+                _cli: Unused client handle.
+                _out_ptr: Unused output pointer.
+            """
+            from libtpu.sdk._simd_diagnostics import _CLibTpuCStatus
+
+            return _CLibTpuCStatus(14, 0, None)
+
+        @staticmethod
+        def libtpu_rs_query_compute_provenance(
+            _cli: object, _dev: object, _out_ptr: object
+        ) -> object:
+            """Simulates a failing `libtpu_rs_query_compute_provenance` C ABI call.
+
+            Args:
+                _cli: Unused client handle.
+                _dev: Unused device ordinal.
+                _out_ptr: Unused output pointer.
+            """
+            from libtpu.sdk._simd_diagnostics import _CLibTpuCStatus
+
+            return _CLibTpuCStatus(14, 0, None)
+
+    assert sdk_diag.query_pci_attachment(cdll_override=_FakeCdllOk()) == "LinuxVfioPci"
+    assert (
+        sdk_diag.query_compute_provenance(device_id=0, cdll_override=_FakeCdllOk())
+        == "PhysicalAsicTensorCore"
+    )
+    assert (
+        sdk_diag.query_pci_attachment(
+            cdll_override=_FakeCdllErr(),
+            sysfs_pci_dir=pci_dir,
+            dev_root=dev_dir,
+            require_char_device=False,
+        )
+        == "LinuxGasketAccel"
+    )
+    assert (
+        sdk_diag.query_compute_provenance(
+            cdll_override=_FakeCdllErr(),
+            sysfs_pci_dir=pci_dir,
+            dev_root=dev_dir,
+            require_char_device=False,
+        )
+        == "PhysicalAsicTensorCore"
+    )
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
 
     # 3. VirtualEmulatorOnly mode (`--tpu_driver_mode=simulated`)
     monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_driver_mode=simulated --xla_tpu_other=1")

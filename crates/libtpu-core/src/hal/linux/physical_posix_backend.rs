@@ -183,8 +183,10 @@ impl PhysicalPosixHardwareBackend {
                             mode: KernelDriverMode::Vfio,
                             bar0_aperture: Some(c.bar0_aperture),
                             bar2_aperture: c.bar2_aperture,
+                            bar4_aperture: c.bar4_aperture,
                             bar0_phys_addr: 0,
                             bar2_phys_addr: 0,
+                            bar4_phys_addr: 0,
                             numa_node: 0,
                             iommu_group: c.iommu_group_id,
                             claimed_path: format!("/dev/vfio/{}", c.iommu_group_id),
@@ -205,8 +207,10 @@ impl PhysicalPosixHardwareBackend {
                             mode: KernelDriverMode::Gasket,
                             bar0_aperture: Some(c.bar0_aperture),
                             bar2_aperture: Some(c.bar2_aperture),
+                            bar4_aperture: None,
                             bar0_phys_addr: 0,
                             bar2_phys_addr: 0,
+                            bar4_phys_addr: 0,
                             numa_node: 0,
                             iommu_group: c.chip_ordinal,
                             claimed_path: c.accel_path.clone(),
@@ -621,7 +625,10 @@ pub(crate) fn try_create_default_hal_with_syscalls_and_cache(
             .filter(|d| d.is_addressable)
             .count()
             == req_addressable;
-        if same_count || target_mode == TpuExecutionTargetMode::PhysicalSiliconStrict {
+        let mode_compatible = existing.execution_target_mode == target_mode;
+        if mode_compatible
+            && (same_count || target_mode == TpuExecutionTargetMode::PhysicalSiliconStrict)
+        {
             existing.active_client_leases.fetch_add(1, Ordering::AcqRel);
             let arc_existing: Arc<dyn TpuHal> = existing;
             return Ok(arc_existing);
@@ -722,6 +729,7 @@ pub(crate) fn try_create_default_hal_with_syscalls_and_cache(
     let handle_entries = phys_backend.build_physical_chip_handles();
     let primary_bar0 = handle_entries.first().and_then(|(_, h)| h.bar0_aperture);
     let primary_bar2 = handle_entries.first().and_then(|(_, h)| h.bar2_aperture);
+    let primary_bar4 = handle_entries.first().and_then(|(_, h)| h.bar4_aperture);
     let primary_fd = phys_backend.primary_fd;
     let driver_mode = phys_backend.mode;
     let arc_concrete: Arc<LinuxDeviceHal> = Arc::new_cyclic(|weak_self| {
@@ -729,6 +737,7 @@ pub(crate) fn try_create_default_hal_with_syscalls_and_cache(
         hal.shared_weak_self = Some(std::sync::Weak::clone(weak_self));
         *hal.bar0_aperture.lock() = primary_bar0;
         *hal.bar2_aperture.lock() = primary_bar2;
+        *hal.bar4_aperture.lock() = primary_bar4;
         populate_chip_handle_map(&hal, handle_entries);
         hal
     });

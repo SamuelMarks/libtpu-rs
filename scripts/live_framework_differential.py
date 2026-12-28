@@ -24,6 +24,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
+
+from scripts._benchmark_integrity import (  # noqa: E402
+    WorkloadProvenanceTelemetryDict,
+    compute_telemetry_delta,
+    enforce_benchmark_env_no_memoization,
+    sample_rusage_and_counters,
+)
+
 DEFAULT_FRAMEWORKS: tuple[str, ...] = ("jax", "tensorflow", "torchtpu", "interop")
 
 LLM_HIDDEN_DIM_CHOICES: tuple[int, ...] = (4096, 8192, 16384)
@@ -67,6 +76,7 @@ class SubprocessRunRecord:
         tokens_per_sec: Steady-state LLM token/sample throughput (`tokens/s`) during warm steps.
         mfu_percent: Estimated Model FLOPs Utilization (`MFU %`) against SKU peak BF16 TFLOP/s.
         hbm_usage_chip0: Chip-0 HBM memory usage reading from `telemetry_snapshot`.
+        telemetry: Optional `getrusage` host-CPU core utilization and provenance summary.
     """
 
     label: str
@@ -91,6 +101,7 @@ class SubprocessRunRecord:
     tokens_per_sec: float = 0.0
     mfu_percent: float = 0.0
     hbm_usage_chip0: str = "0"
+    telemetry: WorkloadProvenanceTelemetryDict | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Serializes this subprocess run record into a JSON-compatible dictionary.
@@ -98,7 +109,7 @@ class SubprocessRunRecord:
         Returns:
             Dictionary representation of all subprocess telemetry fields.
         """
-        return {
+        out: dict[str, object] = {
             "label": self.label,
             "library_path": self.library_path,
             "loaded_maps_library": self.loaded_maps_library,
@@ -122,6 +133,9 @@ class SubprocessRunRecord:
             "mfu_percent": self.mfu_percent,
             "hbm_usage_chip0": self.hbm_usage_chip0,
         }
+        if self.telemetry is not None:
+            out["telemetry"] = dict(self.telemetry)
+        return out
 
 
 @dataclass(frozen=True)
@@ -350,6 +364,15 @@ def run_single_framework_pass(
     env["TPU_LIBRARY_PATH"] = library_path
     env["TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH"] = library_path
     env.pop("PJRT_TPU_LIBRARY_PATH", None)
+    is_official = label.startswith("official")
+    try:
+        enforce_benchmark_env_no_memoization(
+            env,
+            require_unelided=(hidden_dim >= 4096),
+            is_official_libtpu=is_official,
+        )
+    except ValueError as exc:
+        raise FrameworkDifferentialError(str(exc)) from exc
 
     cmd = [
         python_bin,
@@ -362,7 +385,9 @@ def run_single_framework_pass(
         str(hidden_dim),
         "--json",
     ]
+    rusage_before = sample_rusage_and_counters(include_children=True)
     proc = runner(cmd, env, repo_root)
+    rusage_after = sample_rusage_and_counters(include_children=True)
     owned_after = read_accel_ownership_snapshot(sysfs_accel_root)
     if proc.returncode != 0:
         combined_diag = "\n".join(
@@ -404,6 +429,14 @@ def run_single_framework_pass(
         _lookup_sku_bf16_peak_tflops_per_chip(device_kind) * 1000.0 * float(max(device_count, 1))
     )
     mfu_pct = min(100.0, (gflops_per_s / peak_gflops) * 100.0)
+    run_telemetry = compute_telemetry_delta(
+        rusage_before,
+        rusage_after,
+        is_official_libtpu=is_official,
+        workload_name=f"{framework}_h{hidden_dim}",
+        warm_median_ms=warm_ms,
+        explicit_flops=int(step_flops) if hidden_dim >= 4096 else None,
+    )
 
     return SubprocessRunRecord(
         label=label,
@@ -428,6 +461,7 @@ def run_single_framework_pass(
         tokens_per_sec=tokens_per_s,
         mfu_percent=mfu_pct,
         hbm_usage_chip0=hbm_chip0,
+        telemetry=run_telemetry,
     )
 
 

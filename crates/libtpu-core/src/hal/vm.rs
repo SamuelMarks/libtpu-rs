@@ -14,6 +14,32 @@ use std::collections::BTreeMap;
 /// Maximum number of recycled typed vectors retained per lane type in [`ExecutionScratchPool`].
 pub(super) const MAX_SCRATCH_POOL_VECS: usize = 32;
 
+/// Process-wide monotonic counter tracking host-CPU [`TpuCoreVmState`] and
+/// [`ArchitecturalBitStreamEngine`] bundle evaluations (`GLOBAL_HOST_VM_BUNDLE_EXECUTIONS`).
+static GLOBAL_HOST_VM_BUNDLE_EXECUTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Increments `GLOBAL_HOST_VM_BUNDLE_EXECUTIONS` by `bundles` (`>= 1`).
+///
+/// # Arguments
+///
+/// * `bundles` - Number of host-CPU VM instruction bundles evaluated in this step.
+#[inline]
+pub fn record_host_vm_bundle_executions(bundles: u64) {
+    GLOBAL_HOST_VM_BUNDLE_EXECUTIONS
+        .fetch_add(bundles.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the cumulative process-wide [`crate::types::HostVmExecutionCount`] of host-CPU
+/// [`TpuCoreVmState`] / [`ArchitecturalBitStreamEngine`] bundle evaluations.
+#[must_use]
+#[inline]
+pub fn global_host_vm_bundle_executions() -> crate::types::HostVmExecutionCount {
+    crate::types::HostVmExecutionCount(
+        GLOBAL_HOST_VM_BUNDLE_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Maximum capacity in bytes (`16 MiB`) for a vector retained in [`ExecutionScratchPool`].
 pub(super) const MAX_SCRATCH_RETAIN_BYTES: usize = 16 * 1024 * 1024;
 

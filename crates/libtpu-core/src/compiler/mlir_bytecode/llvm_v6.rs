@@ -72,8 +72,31 @@ pub(super) enum RawV6Attr {
     CmpDir(&'static str),
     /// `stablehlo` / `vhlo` contraction operand precision (`"DEFAULT"`, `"HIGH"`, `"HIGHEST"`).
     Precision(&'static str),
+    /// `stablehlo` / `vhlo` FFT kind (`"FFT"`, `"IFFT"`, `"RFFT"`, `"IRFFT"`).
+    FftType(&'static str),
     /// `stablehlo` dot dimension numbers (`(lhs_batch, rhs_batch, lhs_contract, rhs_contract)`).
     DotDims(Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>),
+    /// `stablehlo` convolution dimension numbers (`#stablehlo.conv<...>`).
+    ConvDims {
+        /// Input batch dimension index.
+        in_batch: i64,
+        /// Input feature dimension index.
+        in_feature: i64,
+        /// Input spatial dimension indices.
+        in_spatial: Vec<i64>,
+        /// Kernel input-feature dimension index.
+        ker_in_feature: i64,
+        /// Kernel output-feature dimension index.
+        ker_out_feature: i64,
+        /// Kernel spatial dimension indices.
+        ker_spatial: Vec<i64>,
+        /// Output batch dimension index.
+        out_batch: i64,
+        /// Output feature dimension index.
+        out_feature: i64,
+        /// Output spatial dimension indices.
+        out_spatial: Vec<i64>,
+    },
     /// `stablehlo` gather dimension numbers (`(offset_dims, collapsed_slice_dims, operand_batching_dims, start_indices_batching_dims, start_index_map, index_vector_dim)`).
     GatherDims(Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>, i64),
     /// `stablehlo` scatter dimension numbers
@@ -402,6 +425,15 @@ pub(super) fn decode_vhlo_attr(
             RawV6Attr::CmpDir(d)
         }
         6 => RawV6Attr::Dict(read_dict_pairs(&mut cur).unwrap_or_default()),
+        7 => {
+            let fft = match decode_mlir_prefix_varint(&mut cur).unwrap_or(0) {
+                1 => "IFFT",
+                2 => "RFFT",
+                3 => "IRFFT",
+                _ => "FFT",
+            };
+            RawV6Attr::FftType(fft)
+        }
         9 => {
             let _tidx = decode_mlir_prefix_varint(&mut cur).unwrap_or(0);
             RawV6Attr::Int(read_svarint(&mut cur).unwrap_or(0))
@@ -518,12 +550,43 @@ pub(super) fn decode_stablehlo_attr(tag: u64, mut cur: &[u8]) -> RawV6Attr {
             };
             RawV6Attr::CmpDir(d)
         }
+        3 => {
+            let in_batch = read_svarint(&mut cur).unwrap_or(0);
+            let in_feature = read_svarint(&mut cur).unwrap_or(1);
+            let in_spatial = read_svarint_list(&mut cur).unwrap_or_default();
+            let ker_in_feature = read_svarint(&mut cur).unwrap_or(0);
+            let ker_out_feature = read_svarint(&mut cur).unwrap_or(1);
+            let ker_spatial = read_svarint_list(&mut cur).unwrap_or_default();
+            let out_batch = read_svarint(&mut cur).unwrap_or(0);
+            let out_feature = read_svarint(&mut cur).unwrap_or(1);
+            let out_spatial = read_svarint_list(&mut cur).unwrap_or_default();
+            RawV6Attr::ConvDims {
+                in_batch,
+                in_feature,
+                in_spatial,
+                ker_in_feature,
+                ker_out_feature,
+                ker_spatial,
+                out_batch,
+                out_feature,
+                out_spatial,
+            }
+        }
         5 => {
             let lb = read_svarint_list(&mut cur).unwrap_or_default();
             let rb = read_svarint_list(&mut cur).unwrap_or_default();
             let lc = read_svarint_list(&mut cur).unwrap_or_default();
             let rc = read_svarint_list(&mut cur).unwrap_or_default();
             RawV6Attr::DotDims(lb, rb, lc, rc)
+        }
+        6 => {
+            let fft = match decode_mlir_prefix_varint(&mut cur).unwrap_or(0) {
+                1 => "IFFT",
+                2 => "RFFT",
+                3 => "IRFFT",
+                _ => "FFT",
+            };
+            RawV6Attr::FftType(fft)
         }
         7 => {
             let off = read_svarint_list(&mut cur).unwrap_or_default();

@@ -83,9 +83,10 @@ pub use tiled_gemm::{
     batched_tiled_gemm_f32, batched_tiled_gemm_f32_with_isa, batched_tiled_gemm_f32_with_precision,
     batched_tiled_gemm_f64, compute_row_major_strides, decode_raw_elem_to_f32, dense_tile_gemm_f32,
     eval_convolution_nd_tiled, eval_dot_general_bytes_fast, eval_dot_general_nd_tiled,
-    global_gemm_worker_pool, global_packed_panel_cache, pack_f32_to_bytes, pack_panel_a,
-    pack_panel_a_bytes, pack_panel_b, pack_panel_b_bytes, pack_permuted_nd,
-    prewarm_stationary_weight_panel_cache, prewarm_stationary_weight_panel_cache_with_isa,
+    global_gemm_worker_pool, global_host_gemm_invocations, global_packed_panel_cache,
+    pack_f32_to_bytes, pack_panel_a, pack_panel_a_bytes, pack_panel_b, pack_panel_b_bytes,
+    pack_permuted_nd, prewarm_stationary_weight_panel_cache,
+    prewarm_stationary_weight_panel_cache_with_isa, record_host_gemm_invocation,
     round_f32_to_bf16_rne, split_f32_to_bf16_hi_lo, spmd_subteam_gemm_worker_pool,
     transpose_2d_f32_into, transpose_2d_fixed_elem_bytes, unpack_bytes_to_f32,
 };

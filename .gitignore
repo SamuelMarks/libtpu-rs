@@ -20,6 +20,7 @@ CMakeCache.txt
 cmake_install.cmake
 CTestTestfile.cmake
 Makefile
+!/Makefile
 compile_commands.json
 install_manifest.txt
 /Testing/
@@ -50,8 +51,13 @@ _deps/
 test_libtpu
 
 # =============================================================================
-# Documentation (Doxygen / Rustdoc)
+# Documentation (Doxygen / Rustdoc) & Web Playground Outputs
 # =============================================================================
+docs/html
+examples/web_playground/pkg/
+examples/web_playground/app.js
+simd_info.json
+simd_smoke.json
 doxygen_xml/
 **/doxygen_xml/
 /html/

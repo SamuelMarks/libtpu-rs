@@ -723,6 +723,9 @@ impl PjrtCoreLoadedExecutable {
                 executable_id: self.executable.id.0,
             });
         }
+        for &dev_id in &self.addressable_devices {
+            self.ensure_strict_hardware_compute_available(dev_id)?;
+        }
         let vpu_profile = self.hal.hardware_vpu_transcendental_profile();
         let _vpu_profile_guard = crate::hal::ScopedVpuTranscendentalProfile::enter(vpu_profile);
         let prog = &self.executable.program;

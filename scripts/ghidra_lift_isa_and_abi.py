@@ -1006,7 +1006,7 @@ def _scan_encoder_clear_mask_bitfields(
 
 
 def _classify_deepsea_encoder_symbol(sym_name: str) -> tuple[str, str, str] | None:
-    """Maps a mangled `asic_sw::deepsea::*Encoder::Encode` symbol to `(family, sequencer, slot)`.
+    """Maps a mangled `asic_sw::deepsea::*Encoder::Encode` / `PackInstruction` symbol to ISA tuple.
 
     Args:
         sym_name: Mangled Itanium C++ symbol name from `.symtab`.
@@ -1014,11 +1014,13 @@ def _classify_deepsea_encoder_symbol(sym_name: str) -> tuple[str, str, str] | No
     Returns:
         Tuple `(isa_family, sequencer_kind, slot_name)` or `None` if not a sub-bundle encoder.
     """
-    if "Encoder6Encode" not in sym_name or "asic_sw7deepsea" not in sym_name:
+    if "asic_sw7deepsea" not in sym_name or not any(
+        tok in sym_name for tok in ("Encoder6Encode", "EncodeBundle", "PackInstruction")
+    ):
         return None
-    if "3pxc" in sym_name:
+    if "3pxc" in sym_name or "3pfc" in sym_name:
         fam = "pfc"
-    elif "3vxc" in sym_name:
+    elif "3vxc" in sym_name or "3vlc" in sym_name or "3vfc" in sym_name:
         fam = "vfc"
     elif "3glc" in sym_name:
         fam = "glc"
@@ -1027,7 +1029,10 @@ def _classify_deepsea_encoder_symbol(sym_name: str) -> tuple[str, str, str] | No
     else:
         return None
     tail = sym_name.split("3isa")[-1] if "3isa" in sym_name else sym_name
-    slot_m = re.search(r"\d+([A-Za-z_]+[0-9]?)Encoder6Encode", tail)
+    slot_m = re.search(
+        r"\d+([A-Za-z_]+[0-9]?)(?:Encoder6Encode|12EncodeBundle|15PackInstruction)",
+        tail,
+    )
     slot_raw = slot_m.group(1) if slot_m is not None else "BundleSlot"
     if "SparseCoreTec" in slot_raw:
         seq = "sparsecore_tec"
@@ -1363,6 +1368,138 @@ def run_ghidra_headless_lift(
     return report
 
 
+def _roundtrip_single_bundle_bitfields(
+    raw_bundle: bytes,
+    specs: Sequence[Mapping[str, object]],
+) -> bytes:
+    """Reads and re-packs every `(bit_offset, bit_width)` field in `specs` across `raw_bundle`.
+
+    Args:
+        raw_bundle: Immutable hardware VLIW bundle byte slice.
+        specs: Lifted `HardwareIsaBitfieldSpecProto` dictionary records for this ISA family.
+
+    Returns:
+        Re-encoded bundle bytes after unpacking and re-writing all lifted bitfields.
+    """
+    buf = bytearray(raw_bundle)
+    total_bits = len(buf) * 8
+    for spec in specs:
+        bit_off = int(cast(int, spec["bit_offset"]))
+        bit_w = int(cast(int, spec["bit_width"]))
+        if bit_w <= 0 or bit_off + bit_w > total_bits:
+            continue
+        val = 0
+        for delta in range(bit_w):
+            abs_b = bit_off + delta
+            if (buf[abs_b // 8] >> (abs_b % 8)) & 1:
+                val |= 1 << delta
+        for delta in range(bit_w):
+            abs_b = bit_off + delta
+            mask = 1 << (abs_b % 8)
+            if (val >> delta) & 1:
+                buf[abs_b // 8] |= mask
+            else:
+                buf[abs_b // 8] &= ~mask
+    return bytes(buf)
+
+
+def verify_captured_imem_against_lifted_specs(
+    traces_root: Path,
+    specs_json_path: Path,
+    workloads: Sequence[str] = ("scalar_add", "vector_add_f32", "matmul_256x256_bf16"),
+    reencode_fn: Callable[[bytes, Sequence[Mapping[str, object]]], bytes] = (
+        _roundtrip_single_bundle_bitfields
+    ),
+) -> dict[str, object]:
+    """Validates bit-for-bit (`0` bit diffs) parity on live `IMEM` captures across `v4`–`v6e`.
+
+    Args:
+        traces_root: Directory containing `v4/`, `v5e/`, `v5p/`, `v6e/` live `*.imem.bin` captures.
+        specs_json_path: Path to `docs/reverse_engineering/hardware_isa_bitfield_specs.json`.
+        workloads: Target workload stems to verify per generation.
+        reencode_fn: Bundle re-encoder callable returning re-packed bundle bytes.
+
+    Returns:
+        Verification summary report containing `total_bit_diffs == 0` and per-file bundle counts.
+
+    Raises:
+        BinaryLiftError: If `specs_json_path` is missing or any `IMEM` capture has `> 0` bit diffs.
+    """
+    if not specs_json_path.is_file():
+        raise BinaryLiftError(f"Hardware ISA bitfield specs JSON not found: {specs_json_path}")
+    parsed = json.loads(specs_json_path.read_text(encoding="utf-8"))
+    raw_specs = parsed.get("bitfield_specs", [])
+    gen_to_isa = {"v4": "pfc", "v5e": "vfc", "v5p": "vfc", "v6e": "glc"}
+    checked: list[dict[str, object]] = []
+    total_bit_diffs = 0
+
+    for gen_dir_name, isa_fam in gen_to_isa.items():
+        fam_specs = [
+            s
+            for s in raw_specs
+            if isinstance(s, dict)
+            and s.get("isa_family") == isa_fam
+            and s.get("sequencer_kind") == "tensorcore"
+        ]
+        for w_stem in workloads:
+            imem_path = traces_root / gen_dir_name / f"{w_stem}.imem.bin"
+            if not imem_path.is_file():
+                continue
+            imem_raw = imem_path.read_bytes()
+            rebuilt = bytearray()
+            bundles = 0
+            if isa_fam == "pfc":
+                if len(imem_raw) % 512 != 0:
+                    raise BinaryLiftError(f"Misaligned pfc IMEM {imem_path}: {len(imem_raw)} B")
+                starts = (0, 51, 102, 153, 205, 256, 307, 358, 409, 461)
+                for chunk_off in range(0, len(imem_raw), 512):
+                    chunk = imem_raw[chunk_off : chunk_off + 512]
+                    if chunk[204] != 0x55 or chunk[460] != 0x55:
+                        raise BinaryLiftError(f"Invalid pfc 0x55 check byte in {imem_path}")
+                    out_chunk = bytearray(512)
+                    out_chunk[204] = 0x55
+                    out_chunk[460] = 0x55
+                    for st in starts:
+                        out_chunk[st : st + 51] = reencode_fn(chunk[st : st + 51], fam_specs)
+                        bundles += 1
+                    rebuilt.extend(out_chunk)
+            else:
+                if len(imem_raw) % 64 != 0:
+                    raise BinaryLiftError(
+                        f"Misaligned {isa_fam} IMEM {imem_path}: {len(imem_raw)} B"
+                    )
+                for b_off in range(0, len(imem_raw), 64):
+                    b_slice = imem_raw[b_off : b_off + 64]
+                    if (b_slice[63] & 0xF0) != 0x50:
+                        raise BinaryLiftError(
+                            f"Invalid {isa_fam} byte63 framing 0x{b_slice[63]:02x} in {imem_path}"
+                        )
+                    rebuilt.extend(reencode_fn(b_slice, fam_specs))
+                    bundles += 1
+
+            bit_diffs = sum(bin(a ^ b).count("1") for a, b in zip(imem_raw, rebuilt))
+            total_bit_diffs += bit_diffs
+            if bit_diffs != 0:
+                raise BinaryLiftError(
+                    f"IMEM bitfield parity failed on {imem_path}: {bit_diffs} bit diffs"
+                )
+            checked.append(
+                {
+                    "generation": gen_dir_name,
+                    "isa_family": isa_fam,
+                    "workload": w_stem,
+                    "imem_bytes": len(imem_raw),
+                    "bundles_verified": bundles,
+                    "bit_diffs": bit_diffs,
+                }
+            )
+    return {
+        "verified_files": len(checked),
+        "total_bit_diffs": total_bit_diffs,
+        "results": checked,
+    }
+
+
 def verify_lift_against_golden(
     lift_report: dict[str, object],
     repo_root: Path,
@@ -1437,9 +1574,25 @@ def main(
         default=None,
         help="Optional JSON destination path for lifted hardware ISA bitfield encoder tables",
     )
+    parser.add_argument(
+        "--verify-imem-captures",
+        type=Path,
+        default=None,
+        help="Optional golden_mmio_traces directory to verify 0-bit-diff IMEM round-trips",
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.verify_imem_captures is not None:
+            traces_dir = Path(args.verify_imem_captures)
+            specs_p = (
+                Path(args.export_isa_bitfields)
+                if args.export_isa_bitfields is not None
+                else traces_dir.parent / "hardware_isa_bitfield_specs.json"
+            )
+            parity_rep = verify_captured_imem_against_lifted_specs(traces_dir, specs_p)
+            print(json.dumps(parity_rep, indent=2))
+            return 0
         if args.export_isa_bitfields is not None:
             bin_p = Path(args.binary)
             if not bin_p.is_file():

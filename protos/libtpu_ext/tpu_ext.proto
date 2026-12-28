@@ -190,3 +190,25 @@ message WebGpuAdapterTelemetryProto {
   string active_wgsl_mode = 8;
   uint64 cached_pipelines = 9;
 }
+
+// Truthful PCIe attachment versus actual tensor compute execution provenance report.
+message ComputeProvenanceReportProto {
+  string pci_attachment = 1;
+  string compute_provenance = 2;
+  string hib_security_state = 3;
+  string host_simd_isa = 4;
+  uint64 host_gemm_worker_invocations = 5;
+  uint64 host_vm_bundle_executions = 6;
+  double busy_host_cpu_cores = 7;
+}
+
+// Un-elided chained dense GEMM throughput and anti-emulation verification record.
+message ChainedGemmVerificationProto {
+  uint32 chain_depth = 1;
+  uint32 matrix_dim = 2;
+  bool dead_output_elision_disabled = 3;
+  bool fresh_inputs_per_call = 4;
+  double sustained_tflops = 5;
+  double busy_host_cpu_cores = 6;
+  bool bit_identical_to_cpu_emulator = 7;
+}

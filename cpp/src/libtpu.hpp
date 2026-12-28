@@ -113,6 +113,40 @@ enum class ExecutionBackend : uint8_t {
 };
 
 /**
+ * @brief Physical Linux `PCIe` character-device attachment state reported by
+ * `Client::pci_attachment()`, orthogonal to `ComputeProvenance`.
+ */
+enum class PciAttachment : uint8_t {
+  /** @brief No physical Cloud TPU `PCIe` (`0x1ae0`) character device is
+   * attached (`0`). */
+  OfflineUnattached = 0,
+  /** @brief Attached to Linux `vfio-pci` (`/dev/vfio/vfio` +
+   * `/dev/vfio/<group>`) (`1`). */
+  LinuxVfioPci = 1,
+  /** @brief Attached to Linux `gasket` (`/dev/accel0..N`) (`2`). */
+  LinuxGasketAccel = 2,
+};
+
+/**
+ * @brief Truthful tensor compute execution provenance reported by
+ * `Client::compute_provenance()`.
+ */
+enum class ComputeProvenance : uint8_t {
+  /** @brief Tensor compute executes on the multi-core host CPU SIMD runtime
+   * (`0`). */
+  HostCpuSimdRuntime = 0,
+  /** @brief Tensor compute executes on `wgpu` / Browser `WebGPU` (`WGSL`)
+   * compute shaders (`1`). */
+  WgpuComputeShader = 1,
+  /** @brief Tensor compute is delegated to an external binary PJRT plugin via
+   * `PJRT_TPU_LIBRARY_PATH` (`2`). */
+  ExternalPjrtPluginProxy = 2,
+  /** @brief Tensor compute executes directly on physical Cloud TPU
+   * `TensorCore`/`MXU` silicon (`3`). */
+  PhysicalAsicTensorCore = 3,
+};
+
+/**
  * @brief Strongly-typed tensor element type enumeration matching all 29
  * `PJRT_Buffer_Type` variants.
  */
@@ -1048,6 +1082,22 @@ public:
    * @return Strongly-typed `ExecutionBackend` provenance (`Unknown` if null).
    */
   [[nodiscard]] ExecutionBackend execution_backend() const noexcept;
+
+  /**
+   * @brief Queries the physical Linux `PCIe` character-device attachment kind
+   * of this client (`OfflineUnattached` when null or offline).
+   * @return Strongly-typed `PciAttachment` discriminant.
+   */
+  [[nodiscard]] PciAttachment pci_attachment() const noexcept;
+
+  /**
+   * @brief Queries where tensor operations actually execute for `device_id` on
+   * this client (`HostCpuSimdRuntime` when null or running on host CPU).
+   * @param device_id Target logical TPU device ordinal (defaults to `0`).
+   * @return Strongly-typed `ComputeProvenance` discriminant.
+   */
+  [[nodiscard]] ComputeProvenance
+  compute_provenance(uint32_t device_id = 0U) const noexcept;
 
   /**
    * @brief Queries the 64-byte host SIMD & emulated-TPU capability snapshot

@@ -614,3 +614,95 @@ module @jit_erf_erfc {
 
     Ok(())
 }
+
+/// Verifies 4-device SR-IOV POSIX (`is_real_posix_kernel_driver() && !is_hardware_emulated_device()`)
+/// execution of a multi-output `stablehlo.send` + `stablehlo.recv` program across 1, 2, and 4 devices.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if buffer creation, compilation, or execution fails.
+#[test]
+fn test_sriov_posix_four_device_host_io_and_multi_device_exec() -> LibTpuResult<()> {
+    use crate::pjrt::{PjrtCoreBuffer, PjrtCoreClient};
+    use crate::types::{ElementType, MemorySpaceId, Shape};
+    use std::sync::Arc;
+
+    let mut cfg = TpuInitConfig::default();
+    cfg.apply_init_args("--tpu_generation=v6e --tpu_chips_per_host_bounds=2,2,1")?;
+    let hal = Arc::new(LinuxDeviceHal::with_raw_fd(
+        KernelDriverMode::Vfio,
+        MockSriovPosixSyscalls,
+        77,
+        &cfg,
+    ));
+    let client = PjrtCoreClient::new(hal, crate::types::ProcessIndex(0))?;
+    assert_eq!(client.devices.len(), 4);
+
+    let host_ir = br"module @host_io {
+  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+    %tok0 = stablehlo.send %arg0 {channel_id = 7} : (tensor<4xf32>) -> tensor<4xf32>
+    %rec = stablehlo.recv %tok0 {channel_id = 8} : (tensor<4xf32>) -> tensor<4xf32>
+    func.return %arg0, %rec : tensor<4xf32>, tensor<4xf32>
+  }
+}";
+    let loaded = client.compile_and_load("mlir", host_ir, &[])?;
+    let sh = Shape::new(ElementType::F32, vec![4], None, None)?;
+    let raw: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut bufs = Vec::with_capacity(4);
+    for d in 0..4_u32 {
+        bufs.push(client.buffer_from_host(DeviceId(d), sh.clone(), &raw)?);
+    }
+    let Some(b0) = bufs.first() else {
+        return Ok(());
+    };
+    let Some(b1) = bufs.get(1) else {
+        return Ok(());
+    };
+    let Some(b2) = bufs.get(2) else {
+        return Ok(());
+    };
+    let Some(b3) = bufs.get(3) else {
+        return Ok(());
+    };
+
+    // 1. Single-device fast slots (`DeviceId(0)`)
+    let o0 = loaded.execute_on_device_fast_slots(DeviceId(0), MemorySpaceId(0), &[b0], &[])?;
+    assert_eq!(o0.len(), 2);
+    drop(o0);
+
+    // 2. Host-I/O callback path (`DeviceId(0)`)
+    let hio = loaded.execute_on_device_with_host_io(
+        DeviceId(0),
+        MemorySpaceId(0),
+        &[b0],
+        |_ch, _bytes| Ok(()),
+        |_ch| Ok(raw.clone()),
+    )?;
+    assert_eq!(hio.len(), 2);
+    drop(hio);
+
+    // 3. Two-device sequential single-slot execution (`DeviceId(0)` & `DeviceId(1)`)
+    for (d, b) in [(DeviceId(0), b0), (DeviceId(1), b1)] {
+        let outs = loaded.execute_on_device_fast_slots(
+            d,
+            MemorySpaceId(i32::try_from(d.0).unwrap_or(0) * 3),
+            &[b],
+            &[],
+        )?;
+        assert_eq!(
+            outs.first()
+                .map(PjrtCoreBuffer::to_host_bytes)
+                .transpose()?,
+            Some(raw.clone())
+        );
+    }
+
+    // 4. Four-device SPMD execution (`DeviceId(0..4)`)
+    let all_outs = loaded.execute_all_devices(MemorySpaceId(0), &[&[b0], &[b1], &[b2], &[b3]])?;
+    assert_eq!(all_outs.len(), 4);
+    client.hal.release_hardware_resources();
+    Ok(())
+}

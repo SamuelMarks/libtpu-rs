@@ -224,7 +224,7 @@ pub enum HardwareDispatchMode {
 }
 
 /// Target execution hardware selection policy configured via
-/// `--tpu_driver_mode={hardware,auto,simulated}` and `LIBTPU_REQUIRE_REAL_HARDWARE=1`.
+/// `--tpu_driver_mode={hardware,auto,pci_attached_cpu,simulated}` and `LIBTPU_REQUIRE_REAL_HARDWARE=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TpuExecutionTargetMode {
     /// Strictly require physical Google Cloud TPU `PCIe` (`0x1ae0`) silicon with zero `VirtualVfioGasketDevice` or host-CPU emulation fallback (`--tpu_driver_mode=hardware` or
@@ -236,6 +236,10 @@ pub enum TpuExecutionTargetMode {
     /// or fall back to the offline architectural emulator on non-TPU hosts (`--tpu_driver_mode=auto`).
     #[default]
     PhysicalSiliconOrOfflineEmulator,
+    /// Attach to physical `PCIe` (`0x1ae0`) `VFIO` / `Gasket` character devices for BAR MMIO
+    /// probing and IOMMU DMA pinning while explicitly executing tensor compute on the host CPU
+    /// SIMD runtime (`--tpu_driver_mode=pci_attached_cpu`).
+    PciAttachedHostCpu,
     /// Strictly run on the deterministic offline virtual emulator without probing host
     /// `PCIe` / `VFIO` / `Gasket` character devices (`--tpu_driver_mode=simulated`).
     VirtualEmulatorOnly,
@@ -246,7 +250,7 @@ impl TpuExecutionTargetMode {
     ///
     /// # Arguments
     ///
-    /// * `raw` - Driver mode string (`"hardware"`, `"auto"`, `"simulated"`, `"vfio"`, `"gasket"`).
+    /// * `raw` - Driver mode string (`"hardware"`, `"auto"`, `"pci_attached_cpu"`, `"simulated"`, `"vfio"`, `"gasket"`).
     ///
     /// # Errors
     ///
@@ -255,11 +259,12 @@ impl TpuExecutionTargetMode {
         match raw.trim() {
             "hardware" | "physical" | "strict" => Ok(Self::PhysicalSiliconStrict),
             "auto" | "vfio" | "gasket" => Ok(Self::PhysicalSiliconOrOfflineEmulator),
+            "pci_attached_cpu" | "pci-attached-cpu" => Ok(Self::PciAttachedHostCpu),
             "simulated" | "emulator" => Ok(Self::VirtualEmulatorOnly),
             other => Err(LibTpuError::InvalidArgument {
                 parameter: "tpu_driver_mode",
                 reason: format!(
-                    "Expected 'hardware', 'auto', 'simulated', 'vfio', or 'gasket', got '{other}'"
+                    "Expected 'hardware', 'auto', 'pci_attached_cpu', 'simulated', 'vfio', or 'gasket', got '{other}'"
                 ),
             }),
         }
@@ -271,6 +276,7 @@ impl TpuExecutionTargetMode {
         match self {
             Self::PhysicalSiliconStrict => "PhysicalSiliconStrict",
             Self::PhysicalSiliconOrOfflineEmulator => "PhysicalSiliconOrOfflineEmulator",
+            Self::PciAttachedHostCpu => "PciAttachedHostCpu",
             Self::VirtualEmulatorOnly => "VirtualEmulatorOnly",
         }
     }
@@ -767,6 +773,16 @@ impl TpuInitConfig {
                 reason: format!("Expected boolean for 'tpu_require_real_hardware', got '{value}'"),
             });
         }
+        if key == "xla_tpu_enable_pure_output_memoization"
+            && !matches!(value, "true" | "false" | "1" | "0")
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "xla_tpu_enable_pure_output_memoization",
+                reason: format!(
+                    "Expected boolean for 'xla_tpu_enable_pure_output_memoization', got '{value}'"
+                ),
+            });
+        }
         if key == "xla_tpu_emulated_hbm_limit_mib" {
             let mib = value.parse::<u64>().map_err(|_| LibTpuError::InvalidArgument {
                 parameter: "xla_tpu_emulated_hbm_limit_mib",
@@ -846,6 +862,21 @@ impl TpuInitConfig {
         self.extra_flags
             .get("xla_tpu_disable_dead_output_elision")
             .is_some_and(|v| matches!(v.trim(), "true" | "1"))
+    }
+
+    /// Resolves the [`crate::types::OutputMemoizationPolicy`] configured via
+    /// `--xla_tpu_enable_pure_output_memoization` (defaulting to [`crate::types::OutputMemoizationPolicy::Disabled`]).
+    #[must_use]
+    pub fn output_memoization_policy(&self) -> crate::types::OutputMemoizationPolicy {
+        if self
+            .extra_flags
+            .get("xla_tpu_enable_pure_output_memoization")
+            .is_some_and(|v| matches!(v.trim(), "true" | "1"))
+        {
+            crate::types::OutputMemoizationPolicy::OptInPureLineage
+        } else {
+            crate::types::OutputMemoizationPolicy::Disabled
+        }
     }
 
     /// Returns an optional explicit `--xla_tpu_host_gemm_threads` string override for `GemmWorkerPool`.
@@ -981,16 +1012,21 @@ impl TpuInitConfig {
                 ),
             });
         }
-        let explicit_sim = self
+        let explicit_non_hw = self
             .extra_flags
             .get("tpu_driver_mode")
             .or_else(|| self.extra_flags.get("--tpu_driver_mode"))
-            .is_some_and(|v| matches!(v.trim(), "simulated" | "emulator"));
-        if self.require_real_hardware() && explicit_sim {
+            .is_some_and(|v| {
+                matches!(
+                    v.trim(),
+                    "simulated" | "emulator" | "pci_attached_cpu" | "pci-attached-cpu"
+                )
+            });
+        if self.require_real_hardware() && explicit_non_hw {
             return Err(LibTpuError::InvalidArgument {
                 parameter: "LIBTPU_REQUIRE_REAL_HARDWARE",
                 reason: String::from(
-                    "LIBTPU_REQUIRE_REAL_HARDWARE=1 conflicts with --tpu_driver_mode=simulated",
+                    "LIBTPU_REQUIRE_REAL_HARDWARE=1 conflicts with --tpu_driver_mode=simulated or --tpu_driver_mode=pci_attached_cpu",
                 ),
             });
         }

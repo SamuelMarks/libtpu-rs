@@ -67,6 +67,10 @@ pub struct SimulatedTpuHal {
     pub mmio: EmulatedKernelDriverBackend,
     /// Optional explicit emulated HBM capacity quota (`--xla_tpu_emulated_hbm_limit_mib=<MiB>`).
     emulated_hbm_quota_override: Option<crate::types::EmulatedHbmQuotaBytes>,
+    /// Configured execution target mode (`PhysicalSiliconStrict`, `PhysicalSiliconOrOfflineEmulator`, `PciAttachedHostCpu`, or `VirtualEmulatorOnly`).
+    execution_target_mode: crate::config::TpuExecutionTargetMode,
+    /// Configured pure-lineage output memoization policy (`Disabled` by default).
+    output_memoization_policy: crate::types::OutputMemoizationPolicy,
     /// Synchronized runtime telemetry, live buffer registry, and `XSpace` trace state.
     runtime_state: Arc<SharedTpuRuntimeState>,
 }
@@ -224,6 +228,8 @@ impl SimulatedTpuHal {
             devices_poisoned: std::sync::atomic::AtomicBool::new(false),
             mmio: EmulatedKernelDriverBackend::default(),
             emulated_hbm_quota_override: config.emulated_hbm_quota_override(),
+            execution_target_mode: config.execution_target_mode(),
+            output_memoization_policy: config.output_memoization_policy(),
             runtime_state,
         }
     }
@@ -647,6 +653,20 @@ impl TpuHal for SimulatedTpuHal {
         outputs: &[DeviceAddress],
         max_cached_bytes: usize,
     ) -> LibTpuResult<Option<super::CachedProgramOutputs>> {
+        if self.execution_target_mode
+            == crate::config::TpuExecutionTargetMode::PhysicalSiliconStrict
+        {
+            return Err(LibTpuError::real_hardware_compute_unavailable(
+                device_id.0,
+                self.topology.generation.short_name(),
+                self.pci_device_attachment().as_str(),
+                "OfflineEmulator",
+                "PhysicalSiliconStrict",
+                String::from(
+                    "PhysicalSiliconStrict forbids SimulatedTpuHal host-CPU execution; no physical TPU TensorCore/MXU silicon is attached",
+                ),
+            ));
+        }
         let mut guard = self.lock_devices()?;
         let dev = guard
             .get_mut(&device_id)
@@ -724,6 +744,9 @@ impl TpuHal for SimulatedTpuHal {
             dev.allocations.insert(tbl_a, tbl_vec);
             dev.allocations.insert(acc_a, acc_vec);
             res?;
+            super::vm::record_host_vm_bundle_executions(
+                u64::try_from(program.instruction_bundles.len().max(1)).unwrap_or(1),
+            );
             drop(guard);
             return Ok(None);
         }
@@ -768,7 +791,11 @@ impl TpuHal for SimulatedTpuHal {
                             device_id: device_id.0,
                             reason: format!("Input {idx} address {in_addr} not found"),
                         })?;
-                borrowed_refs.push(buf.as_slice());
+                let slice_len = program
+                    .parameter_shapes
+                    .get(idx)
+                    .map_or(buf.len(), |s| s.unpadded_byte_size().0.min(buf.len()));
+                borrowed_refs.push(buf.get(..slice_len).unwrap_or(buf.as_slice()));
             }
             TpuCoreVmState::validate_program_embedding_bounds(program, &borrowed_refs)?;
             vm.execute_compiled_program_borrowed_slices_with_donations(
@@ -787,8 +814,13 @@ impl TpuHal for SimulatedTpuHal {
                             device_id: device_id.0,
                             reason: format!("Input {idx} address {in_addr} not found"),
                         })?;
-                let mut cloned = vec![0_u8; buf.len()];
-                super::vm::copy_bytes_parallel_fast(buf, &mut cloned);
+                let slice_len = program
+                    .parameter_shapes
+                    .get(idx)
+                    .map_or(buf.len(), |s| s.unpadded_byte_size().0.min(buf.len()));
+                let src_slice = buf.get(..slice_len).unwrap_or(buf.as_slice());
+                let mut cloned = vec![0_u8; src_slice.len()];
+                super::vm::copy_bytes_parallel_fast(src_slice, &mut cloned);
                 input_buffers.push(cloned);
             }
             let input_refs: Vec<&[u8]> = input_buffers.iter().map(Vec::as_slice).collect();
@@ -985,6 +1017,14 @@ impl TpuHal for SimulatedTpuHal {
             .poison_reason = Some(reason);
         let _ = crate::runtime_state::bump_hal_hbm_write_epoch();
         Ok(())
+    }
+
+    fn execution_target_mode(&self) -> crate::config::TpuExecutionTargetMode {
+        self.execution_target_mode
+    }
+
+    fn output_memoization_policy(&self) -> crate::types::OutputMemoizationPolicy {
+        self.output_memoization_policy
     }
 }
 

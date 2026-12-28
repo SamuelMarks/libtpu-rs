@@ -235,4 +235,117 @@ module @wgpu_add {
         let multi_res = std::thread::spawn(move || multi.try_get(1024).copied()).join();
         assert_eq!(multi_res.ok().and_then(Result::ok), Some(99_u64));
     }
+
+    #[test]
+    fn verifies_batch_matmul_transpose_lhs_rhs_across_fused_and_raw_vliw_wgsl() {
+        let mlir = br"
+module @batch_matmul_transpose_lhs_rhs {
+  func.func @main(%a: tensor<2x4x6xf32>, %b: tensor<2x5x4xf32>) -> tensor<2x6x5xf32> {
+    %0 = stablehlo.dot_general %a, %b, #stablehlo.dot<lhs_batching_dimensions = [0], rhs_batching_dimensions = [0], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [2]> : (tensor<2x4x6xf32>, tensor<2x5x4xf32>) -> tensor<2x6x5xf32>
+    return %0 : tensor<2x6x5xf32>
+  }
+}
+";
+        let prog_res = CompiledProgram::compile("mlir", mlir, &[]);
+        assert!(prog_res.is_ok());
+        let Ok(prog) = prog_res else {
+            return;
+        };
+
+        // Verify lowered WGSL shader carries exact transposed LHS/RHS row/col strides:
+        let bundle_res = libtpu_core::hal::wgsl::lower_compiled_program_to_wgsl_bundle(
+            &prog,
+            TpuGeneration::V6e,
+            WgslDispatchMode::FusedStructuredKernels,
+            libtpu_types::WgpuAdapterFeatureMask::empty(),
+            1,
+            false,
+        );
+        assert!(bundle_res.is_ok());
+        if let Ok(wgsl_bundle) = bundle_res
+            && let Some(st0) = wgsl_bundle.stages.first()
+        {
+            assert!(st0.wgsl_source.contains("const LHS_ROW_STRIDE: u32 = 1u;"));
+            assert!(st0.wgsl_source.contains("const LHS_COL_STRIDE: u32 = 6u;"));
+            assert!(st0.wgsl_source.contains("const RHS_ROW_STRIDE: u32 = 1u;"));
+            assert!(st0.wgsl_source.contains("const RHS_COL_STRIDE: u32 = 4u;"));
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let a_vals: Vec<f32> = (0..48).map(|i| (i as f32) * 0.1_f32).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let b_vals: Vec<f32> = (0..40).map(|i| (i as f32) * 0.1_f32).collect();
+
+        for mode in [
+            WgslDispatchMode::FusedStructuredKernels,
+            WgslDispatchMode::RawVliwBitstreamVm,
+        ] {
+            let backend = Arc::new(DeterministicWgslSoftwareBackend::new());
+            let mut cfg = TpuInitConfig {
+                generation: TpuGeneration::V6e,
+                ..TpuInitConfig::default()
+            };
+            cfg.set_wgsl_dispatch_mode(mode);
+            let hal = WgpuTpuHal::new(&cfg, backend as Arc<dyn WgpuRuntimePort>);
+            let dev0 = DeviceId(0);
+            let a_res = hal.allocate_device_memory(dev0, MemoryKind::DeviceHbm, ByteSize(48 * 4));
+            let b_res = hal.allocate_device_memory(dev0, MemoryKind::DeviceHbm, ByteSize(40 * 4));
+            let c_res = hal.allocate_device_memory(dev0, MemoryKind::DeviceHbm, ByteSize(60 * 4));
+            assert!(a_res.is_ok() && b_res.is_ok() && c_res.is_ok());
+            let (Ok(a_dev), Ok(b_dev), Ok(c_dev)) = (a_res, b_res, c_res) else {
+                return;
+            };
+            assert!(
+                hal.write_device_memory(dev0, a_dev, bytemuck::cast_slice(&a_vals))
+                    .is_ok()
+            );
+            assert!(
+                hal.write_device_memory(dev0, b_dev, bytemuck::cast_slice(&b_vals))
+                    .is_ok()
+            );
+            assert!(
+                hal.execute_program(dev0, &prog, &[a_dev, b_dev], &[c_dev])
+                    .is_ok()
+            );
+            let mut out_raw = vec![0_u8; 60 * 4];
+            assert!(hal.read_device_memory(dev0, c_dev, &mut out_raw).is_ok());
+            let out_f32: Vec<f32> = out_raw
+                .chunks_exact(4)
+                .map(|c| {
+                    let mut arr = [0_u8; 4];
+                    arr.copy_from_slice(c);
+                    f32::from_le_bytes(arr)
+                })
+                .collect();
+            let sum_val: f64 = out_f32.iter().map(|&v| f64::from(v)).sum();
+            assert!(
+                (sum_val - 1405.8002).abs() < 0.3,
+                "mode={mode:?} sum={sum_val} != 1405.8002"
+            );
+            assert_eq!(
+                hal.pci_device_attachment(),
+                libtpu_types::PciDeviceAttachmentKind::OfflineUnattached
+            );
+            assert_eq!(
+                hal.compute_execution_provenance(dev0),
+                libtpu_types::ComputeExecutionProvenance::WgpuComputeShader
+            );
+            assert_eq!(hal.execution_target_mode(), cfg.execution_target_mode());
+            assert_eq!(
+                hal.output_memoization_policy(),
+                libtpu_types::OutputMemoizationPolicy::Disabled
+            );
+        }
+
+        let mut cpu_fallback_cfg = TpuInitConfig::default();
+        cpu_fallback_cfg.set_wgsl_dispatch_mode(WgslDispatchMode::WasmSimd128CpuFallback);
+        let cpu_hal = WgpuTpuHal::new(
+            &cpu_fallback_cfg,
+            Arc::new(DeterministicWgslSoftwareBackend::new()) as Arc<dyn WgpuRuntimePort>,
+        );
+        assert_eq!(
+            cpu_hal.compute_execution_provenance(DeviceId(0)),
+            libtpu_types::ComputeExecutionProvenance::HostCpuSimdRuntime
+        );
+    }
 }

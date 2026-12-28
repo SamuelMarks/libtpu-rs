@@ -203,8 +203,10 @@ fn test_phase3_physical_chip_bringup_wiring_and_unified_bar0_readiness() -> LibT
                     mode: KernelDriverMode::Gasket,
                     bar0_aperture: Some(ap0),
                     bar2_aperture: None, // Exercises unified BAR0 fallback in `probe_physical_hardware_readiness`!
+                    bar4_aperture: None,
                     bar0_phys_addr: 0,
                     bar2_phys_addr: 0,
+                    bar4_phys_addr: 0,
                     numa_node: 0,
                     iommu_group: 0,
                     claimed_path: String::new(),
@@ -218,8 +220,10 @@ fn test_phase3_physical_chip_bringup_wiring_and_unified_bar0_readiness() -> LibT
                     mode: KernelDriverMode::Gasket,
                     bar0_aperture: None,
                     bar2_aperture: None,
+                    bar4_aperture: None,
                     bar0_phys_addr: 0,
                     bar2_phys_addr: 0,
+                    bar4_phys_addr: 0,
                     numa_node: 0,
                     iommu_group: 1,
                     claimed_path: String::new(),
@@ -468,6 +472,32 @@ fn test_live_cloud_tpu_phase4_multi_gib_hbm_allocator_and_hib_dma_blake3_roundtr
             })
             .collect();
         let vfio_drv = VfioMultiChipDriver::attach_chips(&posix, &specs)?;
+        for chip in &vfio_drv.chips {
+            assert!(
+                chip.pci_command_reg.contains(
+                    crate::types::PcieCommandRegFlags::MEMORY_SPACE
+                        | crate::types::PcieCommandRegFlags::BUS_MASTER
+                ),
+                "VFIO chip {} missing MEMORY_SPACE | BUS_MASTER in PCI_COMMAND",
+                chip.pci_bdf
+            );
+            assert_eq!(chip.bar0_aperture.size, ByteSize(4 * 1024 * 1024 * 1024));
+            assert!(chip.bar2_aperture.is_none());
+            assert_eq!(
+                chip.bar4_aperture.map(|a| a.size),
+                Some(ByteSize(16 * 1024 * 1024))
+            );
+            assert_ne!(chip.msix_eventfds.len(), 0);
+            println!(
+                "LIVE_VFIO_CHIP_{}_VERIFIED: bdf={} pci_cmd=0x{:04x} bar0={} bar4={} msix_vectors={}",
+                chip.chip_ordinal,
+                chip.pci_bdf,
+                chip.pci_command_reg.bits(),
+                chip.bar0_aperture.size.0,
+                chip.bar4_aperture.map_or(0, |a| a.size.0),
+                chip.msix_eventfds.len()
+            );
+        }
         PhysicalPosixHardwareBackend::from_vfio_driver(Arc::clone(&posix), vfio_drv)
     } else {
         let specs: Vec<GasketChipAttachSpec> = functions
@@ -634,4 +664,120 @@ fn test_live_cloud_tpu_phase4_multi_gib_hbm_allocator_and_hib_dma_blake3_roundtr
     let _ = phys_backend.close_device(phys_backend.primary_fd);
     drop(phys_backend);
     Ok(())
+}
+
+/// Verifies `resolve_deepsea_gcsr_aperture` (`BAR0` `4 GiB` on `v6e` VFIO vs `BAR2` on `v4` Gasket)
+/// and `resolve_hib_mgmt_aperture` (`BAR4` `16 MiB` on `v6e` VFIO vs `BAR0` on `v4` Gasket) (§7.1).
+#[test]
+fn test_resolve_deepsea_gcsr_and_hib_mgmt_bar0_bar2_bar4_apertures() {
+    let mut cfg_v6e = TpuInitConfig {
+        generation: TpuGeneration::V6e,
+        ..TpuInitConfig::default()
+    };
+    let _ = cfg_v6e.apply_init_args("--tpu_driver_mode=pci_attached_cpu");
+    let hal_vfio = LinuxDeviceHal::with_raw_fd(
+        KernelDriverMode::Vfio,
+        MockKernelSyscalls::new(65_536),
+        7,
+        &cfg_v6e,
+    );
+    assert!(
+        hal_vfio
+            .resolve_deepsea_gcsr_aperture(DeviceId(0))
+            .is_none()
+    );
+    assert!(hal_vfio.resolve_hib_mgmt_aperture(DeviceId(0)).is_none());
+
+    let fake_bar0_4gib = MappedBarAperture {
+        base_vaddr: 0x1000_0000_0000,
+        size: ByteSize(0x1_0000_0000),
+        bar_index: 0,
+        writable: true,
+    };
+    let fake_bar4_16mib = MappedBarAperture {
+        base_vaddr: 0x2000_0000_0000,
+        size: ByteSize(0x0100_0000),
+        bar_index: 4,
+        writable: true,
+    };
+    *hal_vfio.bar0_aperture.lock() = Some(fake_bar0_4gib);
+    *hal_vfio.bar4_aperture.lock() = Some(fake_bar4_16mib);
+    assert_eq!(
+        hal_vfio.resolve_deepsea_gcsr_aperture(DeviceId(0)),
+        Some(fake_bar0_4gib)
+    );
+    assert_eq!(
+        hal_vfio.resolve_hib_mgmt_aperture(DeviceId(0)),
+        Some(fake_bar4_16mib)
+    );
+
+    // With explicit per-chip handle entry (`BAR2 == None`, `BAR0 == 4 GiB`, `BAR4 == 16 MiB`)
+    hal_vfio.chip_handles.lock().insert(
+        DeviceId(0),
+        PhysicalChipHandle {
+            device_id: DeviceId(0),
+            fd: crate::types::FileDescriptor(7),
+            mode: KernelDriverMode::Vfio,
+            bar0_aperture: Some(fake_bar0_4gib),
+            bar2_aperture: None,
+            bar4_aperture: Some(fake_bar4_16mib),
+            bar0_phys_addr: 0x210_0000_0000,
+            bar2_phys_addr: 0,
+            bar4_phys_addr: 0x211_0000_0000,
+            numa_node: 0,
+            iommu_group: 0,
+            claimed_path: String::new(),
+        },
+    );
+    assert_eq!(
+        hal_vfio.resolve_deepsea_gcsr_aperture(DeviceId(0)),
+        Some(fake_bar0_4gib)
+    );
+    assert_eq!(
+        hal_vfio.resolve_hib_mgmt_aperture(DeviceId(0)),
+        Some(fake_bar4_16mib)
+    );
+
+    // Gasket `v4` (`BAR0 == 64 MiB`, `BAR2 == 2 GiB`, `BAR4 == None`)
+    let fake_bar0_64mib = MappedBarAperture {
+        base_vaddr: 0x3000_0000_0000,
+        size: ByteSize(0x0400_0000),
+        bar_index: 0,
+        writable: true,
+    };
+    let fake_bar2_2gib = MappedBarAperture {
+        base_vaddr: 0x4000_0000_0000,
+        size: ByteSize(0x8000_0000),
+        bar_index: 2,
+        writable: true,
+    };
+    hal_vfio.chip_handles.lock().insert(
+        DeviceId(0),
+        PhysicalChipHandle {
+            device_id: DeviceId(0),
+            fd: crate::types::FileDescriptor(7),
+            mode: KernelDriverMode::Gasket,
+            bar0_aperture: Some(fake_bar0_64mib),
+            bar2_aperture: Some(fake_bar2_2gib),
+            bar4_aperture: None,
+            bar0_phys_addr: 0,
+            bar2_phys_addr: 0,
+            bar4_phys_addr: 0,
+            numa_node: 0,
+            iommu_group: 0,
+            claimed_path: String::new(),
+        },
+    );
+    assert_eq!(
+        hal_vfio.resolve_deepsea_gcsr_aperture(DeviceId(0)),
+        Some(fake_bar2_2gib)
+    );
+    assert_eq!(
+        hal_vfio.resolve_hib_mgmt_aperture(DeviceId(0)),
+        Some(fake_bar0_64mib)
+    );
+    // prevent munmap on synthetic addresses during drop
+    hal_vfio.chip_handles.lock().clear();
+    *hal_vfio.bar0_aperture.lock() = None;
+    *hal_vfio.bar4_aperture.lock() = None;
 }

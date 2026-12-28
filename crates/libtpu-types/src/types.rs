@@ -17,6 +17,7 @@ pub mod element;
 pub mod enums;
 pub mod hardware;
 pub mod ids;
+pub mod provenance;
 pub mod shape;
 pub mod silicon;
 pub mod web_wgsl;
@@ -100,6 +101,12 @@ pub use self::ids::{
     SyncFlagValue, TaskId, TcScOverlapSemaphorePair, TpuRuntimeAbiFeatureId,
     TpuRuntimeAbiFeatureVersion, TraceMeContextId, TransferManagerId, TransformId, VirtualRegId,
     VirtualSlotId, VmaskBits, VmaskIndex, VmregIndex, VregId, VregIndex, WindowId,
+};
+pub use self::provenance::{
+    ComputeExecutionProvenance, DotGeneralBytecodeLayout, HostBusyCoreCount, HostVmExecutionCount,
+    OutputMemoizationPolicy, PciDeviceAttachmentKind, ProcessCpuTimeNs,
+    VFIO_BAR0_APERTURE_SIZE_BYTES, VFIO_BAR4_APERTURE_SIZE_BYTES, VfioBar0Offset64,
+    VfioBar4Offset64,
 };
 pub use self::shape::{
     Allocated, AttentionSequenceLength, DenseResourceAlignment, DenseResourceBlobOffset, DimVec,

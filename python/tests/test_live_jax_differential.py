@@ -120,6 +120,12 @@ def test_catalog_invariants_and_helpers(tmp_path: Path) -> None:
 
     rep_wrong = ljd.inspect_proc_maps(maps_sample, expected_lib=str(tmp_path / "other_libtpu.so"))
     assert rep_wrong["maps_isolated"] is False
+    rep_cpu_clean = ljd.inspect_proc_maps("", expected_lib="cpu")
+    assert rep_cpu_clean["maps_isolated"] is True
+    rep_cpu_dirty = ljd.inspect_proc_maps(maps_sample, expected_lib="cpu")
+    assert rep_cpu_dirty["maps_isolated"] is False
+    rep_macos_dylib = ljd.inspect_proc_maps("", expected_lib=str(tmp_path / "libtpu.dylib"))
+    assert rep_macos_dylib["maps_isolated"] is True
 
     assert ljd.normalize_array_output(_ReadyArrayWrapper(np.array(2.5, dtype=np.float64))) == (
         [2.5],
@@ -530,6 +536,20 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
         sys.executable, fake_worker, "og_1", "default", sysfs_accel_glob=str(tmp_path / "none*")
     )
     assert rep_def["label"] == "og_1"
+    rep_cpu, _ = ljd.spawn_isolated_worker(
+        sys.executable, fake_worker, "og_cpu", "cpu", sysfs_accel_glob=str(tmp_path / "none*")
+    )
+    assert rep_cpu["label"] == "og_cpu"
+    fake_dylib = tmp_path / "libtpu.dylib"
+    fake_dylib.write_text("dylib", encoding="utf-8")
+    rep_dylib, _ = ljd.spawn_isolated_worker(
+        sys.executable,
+        fake_worker,
+        "rs_dylib",
+        str(fake_dylib),
+        sysfs_accel_glob=str(tmp_path / "none*"),
+    )
+    assert rep_dylib["label"] == "rs_dylib"
     rep_lib, _ = ljd.spawn_isolated_worker(
         sys.executable,
         fake_worker,

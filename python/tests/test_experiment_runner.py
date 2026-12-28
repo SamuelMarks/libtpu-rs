@@ -1125,6 +1125,7 @@ def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_pat
     setup_txt = setup_streams[0].read_text(encoding="utf-8")
     assert "libtpu==0.0.54" in setup_txt
     assert "jax==0.12.1" in setup_txt
+    assert "jax==0.12.2" in setup_txt
     assert "torch==2.15.0" in setup_txt
     assert "torch-tpu==0.3.0" in setup_txt
     assert "tensorflow==2.22.0" in setup_txt

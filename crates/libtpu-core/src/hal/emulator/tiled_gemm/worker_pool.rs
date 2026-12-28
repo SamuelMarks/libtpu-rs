@@ -589,6 +589,9 @@ impl GemmWorkerPool {
     ///
     /// * `desc` - Populated [`GemmWorkDescriptor`] for the parallel batch.
     pub(super) fn dispatch_descriptor(&self, desc: GemmWorkDescriptor) {
+        if desc.kind != GemmWorkKind::ParallelCallback {
+            record_host_gemm_invocation();
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ensure_calling_thread_apple_pcore_qos();
         if desc.shard_count <= 1 {
@@ -856,6 +859,23 @@ pub fn current_spmd_subteam_threads() -> Option<crate::types::SubteamThreadsPerV
     CURRENT_SPMD_SUBTEAM
         .with(std::cell::Cell::get)
         .map(|(_, dev_cnt)| resolve_spmd_subteam_threads(dev_cnt))
+}
+
+/// Process-wide monotonic counter tracking all host-CPU GEMM evaluations across
+/// [`global_gemm_worker_pool`], [`spmd_subteam_gemm_worker_pool`], and direct tiled contractions.
+static GLOBAL_HOST_GEMM_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Increments `GLOBAL_HOST_GEMM_INVOCATIONS` by `1`.
+#[inline]
+pub fn record_host_gemm_invocation() {
+    GLOBAL_HOST_GEMM_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns the cumulative process-wide count of host-CPU GEMM contraction invocations.
+#[must_use]
+#[inline]
+pub fn global_host_gemm_invocations() -> u64 {
+    GLOBAL_HOST_GEMM_INVOCATIONS.load(Ordering::Relaxed)
 }
 
 /// Returns the disjoint SPMD sub-team [`GemmWorkerPool`] for `shard_idx`, sized to

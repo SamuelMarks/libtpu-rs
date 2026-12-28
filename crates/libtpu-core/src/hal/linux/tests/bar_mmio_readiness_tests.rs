@@ -885,45 +885,100 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
         ExecutionBackendProvenance::PhysicalTpuSilicon
     );
     drop(shared_reopened);
-    // Verify 4 KiB page-aligned sub-page allocations + `>= 4 GiB` VFIO IOVA + SR-IOV VF bitstream execution
-    let va1 =
+    // Under `PhysicalSiliconStrict`, host-CPU `execute_sriov_vf_iommu_staged_bitstream` fallback is hard-forbidden (§5.1):
+    assert_eq!(
+        phys_vfio_hal.pci_device_attachment(),
+        crate::types::PciDeviceAttachmentKind::LinuxVfioPci
+    );
+    assert_eq!(
+        phys_vfio_hal.compute_execution_provenance(DeviceId(0)),
+        crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
+    );
+    let strict_va =
         phys_vfio_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
-    let va2 =
-        phys_vfio_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
-    let va_out =
-        phys_vfio_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
+    let add_mlir = br"module @p7_sriov { func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> { %z = stablehlo.add %x, %y : tensor<4xf32> return %z : tensor<4xf32> } }";
+    let add_prog = CompiledProgram::compile("mlir", add_mlir, b"")?;
+    assert!(matches!(
+        phys_vfio_hal.execute_program(
+            DeviceId(0),
+            &add_prog,
+            &[strict_va, strict_va],
+            &[strict_va]
+        ),
+        Err(LibTpuError::RealHardwareComputeUnavailable(_))
+    ));
+    phys_vfio_hal.deallocate_device_memory(DeviceId(0), strict_va)?;
+    phys_vfio_hal.release_hardware_resources();
+    drop(phys_vfio_hal);
+
+    // Under `PciAttachedHostCpu` (`--tpu_driver_mode=pci_attached_cpu`), VFIO/Gasket leasing & IOMMU pinning
+    // attach cleanly while compute explicitly runs on the host CPU SIMD runtime (§5.1 & §5.2):
+    let mut pci_cpu_vfio_cfg = strict_vfio_cfg.clone();
+    pci_cpu_vfio_cfg.apply_init_args("--tpu_driver_mode=pci_attached_cpu")?;
+    let pci_cpu_vfio_hal = try_create_default_hal_with_syscalls(
+        &pci_cpu_vfio_cfg,
+        &vfio_pci,
+        &dev_dir,
+        Arc::clone(&dyn_mock),
+        |_| true,
+    )?;
+    assert_eq!(
+        pci_cpu_vfio_hal.execution_target_mode(),
+        TpuExecutionTargetMode::PciAttachedHostCpu
+    );
+    assert_eq!(
+        pci_cpu_vfio_hal.pci_device_attachment(),
+        crate::types::PciDeviceAttachmentKind::LinuxVfioPci
+    );
+    assert_eq!(
+        pci_cpu_vfio_hal.compute_execution_provenance(DeviceId(0)),
+        crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
+    );
+    let va1 = pci_cpu_vfio_hal.allocate_device_memory(
+        DeviceId(0),
+        MemoryKind::DeviceHbm,
+        ByteSize(64),
+    )?;
+    let va2 = pci_cpu_vfio_hal.allocate_device_memory(
+        DeviceId(0),
+        MemoryKind::DeviceHbm,
+        ByteSize(64),
+    )?;
+    let va_out = pci_cpu_vfio_hal.allocate_device_memory(
+        DeviceId(0),
+        MemoryKind::DeviceHbm,
+        ByteSize(64),
+    )?;
     assert_eq!(va1.0 & 0xFFF, 0);
     assert_eq!(va2.0 & 0xFFF, 0);
     assert!(va2.0.abs_diff(va1.0) >= 4096);
     let in_f32_a = [10.0_f32, 20.0, 30.0, 40.0];
     let in_f32_b = [1.0_f32, 2.0, 3.0, 4.0];
-    phys_vfio_hal.write_device_memory(DeviceId(0), va1, bytemuck::cast_slice(&in_f32_a))?;
-    phys_vfio_hal.write_device_memory(DeviceId(0), va2, bytemuck::cast_slice(&in_f32_b))?;
-    let add_mlir = br"module @p7_sriov { func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> { %z = stablehlo.add %x, %y : tensor<4xf32> return %z : tensor<4xf32> } }";
-    let add_prog = CompiledProgram::compile("mlir", add_mlir, b"")?;
-    phys_vfio_hal.execute_program(DeviceId(0), &add_prog, &[va1, va2], &[va_out])?;
+    pci_cpu_vfio_hal.write_device_memory(DeviceId(0), va1, bytemuck::cast_slice(&in_f32_a))?;
+    pci_cpu_vfio_hal.write_device_memory(DeviceId(0), va2, bytemuck::cast_slice(&in_f32_b))?;
+    pci_cpu_vfio_hal.execute_program(DeviceId(0), &add_prog, &[va1, va2], &[va_out])?;
     let mut sum_bytes = [0_u8; 16];
-    phys_vfio_hal.read_device_memory(DeviceId(0), va_out, &mut sum_bytes)?;
+    pci_cpu_vfio_hal.read_device_memory(DeviceId(0), va_out, &mut sum_bytes)?;
     let sum_f32: [f32; 4] = bytemuck::pod_read_unaligned(&sum_bytes);
     assert_eq!(sum_f32, [11.0, 22.0, 33.0, 44.0]);
 
     let cst_mlir = br"module @p7_cst { func.func @main() -> tensor<4xf32> { %c = stablehlo.constant dense<7.0> : tensor<4xf32> return %c : tensor<4xf32> } }";
     let cst_prog = CompiledProgram::compile("mlir", cst_mlir, b"")?;
-    phys_vfio_hal.execute_program(DeviceId(0), &cst_prog, &[], &[va_out])?;
+    pci_cpu_vfio_hal.execute_program(DeviceId(0), &cst_prog, &[], &[va_out])?;
 
     // Cover `execute_from_hbm_with_cached_outputs` error propagation (`Err` branch)
     let direct_sriov_hal =
-        LinuxDeviceHal::with_raw_fd(KernelDriverMode::Vfio, empty_vfio_be, 7, &strict_vfio_cfg);
+        LinuxDeviceHal::with_raw_fd(KernelDriverMode::Vfio, empty_vfio_be, 7, &pci_cpu_vfio_cfg);
     assert!(
         direct_sriov_hal
             .execute_sriov_vf_iommu_staged_bitstream(DeviceId(0), 0, 0, 0, 0, &[], &[], 0)
             .is_err()
     );
 
-    phys_vfio_hal.deallocate_device_memory(DeviceId(0), va1)?;
-    phys_vfio_hal.deallocate_device_memory(DeviceId(0), va2)?;
-    phys_vfio_hal.deallocate_device_memory(DeviceId(0), va_out)?;
-    phys_vfio_hal.release_hardware_resources();
+    pci_cpu_vfio_hal.deallocate_device_memory(DeviceId(0), va1)?;
+    pci_cpu_vfio_hal.deallocate_device_memory(DeviceId(0), va2)?;
+    pci_cpu_vfio_hal.deallocate_device_memory(DeviceId(0), va_out)?;
+    pci_cpu_vfio_hal.release_hardware_resources();
 
     // Populated Gasket sysfs (with 2nd BDF + 3rd already-owned BDF) -> PhysicalTpuSilicon provenance!
     let gasket_pci = tmp.join("gasket_pci");
@@ -957,8 +1012,10 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
     *mock.fail_step.lock() = None;
     std::fs::write(&owned_path, "0\n")?;
 
+    let mut pci_cpu_gasket_cfg = strict_gasket_cfg;
+    pci_cpu_gasket_cfg.apply_init_args("--tpu_driver_mode=pci_attached_cpu")?;
     let phys_gasket_hal = try_create_default_hal_with_syscalls(
-        &strict_gasket_cfg,
+        &pci_cpu_gasket_cfg,
         &gasket_pci,
         &dev_dir,
         Arc::clone(&dyn_mock),
@@ -967,6 +1024,14 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
     assert_eq!(
         phys_gasket_hal.execution_backend_provenance(),
         ExecutionBackendProvenance::PhysicalTpuSilicon
+    );
+    assert_eq!(
+        phys_gasket_hal.pci_device_attachment(),
+        crate::types::PciDeviceAttachmentKind::LinuxGasketAccel
+    );
+    assert_eq!(
+        phys_gasket_hal.compute_execution_provenance(DeviceId(0)),
+        crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
     );
     // Cover Gasket branch of `kernel_iommu_device_iova` and lazy output staging error in `execute_sriov_vf_iommu_staged_bitstream`
     let ga1 =
@@ -988,6 +1053,192 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
     phys_gasket_hal.deallocate_device_memory(DeviceId(0), ga1)?;
     let _ = phys_gasket_hal.deallocate_device_memory(DeviceId(0), ga_lazy_out);
     phys_gasket_hal.release_hardware_resources();
+
+    // Cover `HalBackend::Linux` `execution_target_mode` & `output_memoization_policy`,
+    // `LinuxDeviceHal::real_hardware_compute_unavailable_error` with ungated `HibSiliconSecurityState`,
+    // `map_chip_bar_apertures_with_bar4` (`Vfio` `bar2_size == 0` & `bar4_size > 0` on char-dev vs regular file),
+    // `msix_reactor_overlap.rs` BAR4 aperture attach, and `physical_posix_backend.rs` cache-slot device-count mismatch.
+    let linux_raw = LinuxDeviceHal::with_raw_fd(
+        KernelDriverMode::Vfio,
+        PhysicalPosixHardwareBackend::from_vfio_driver(
+            Arc::clone(&dyn_mock),
+            VfioMultiChipDriver {
+                chips: Vec::new(),
+                device_to_chip_idx: BTreeMap::new(),
+            },
+        ),
+        9,
+        &pci_cpu_vfio_cfg,
+    );
+    linux_raw.hib_security_states.lock().insert(
+        DeviceId(0),
+        crate::types::HibSiliconSecurityState::AuthenticatedBareMetal,
+    );
+    let ungated_err =
+        linux_raw.real_hardware_compute_unavailable_error(DeviceId(0), "ungated diagnostic");
+    assert!(ungated_err.to_string().contains("BareMetalUngated"));
+    let linux_hb = HalBackend::Linux(linux_raw);
+    assert_eq!(
+        TpuHal::pci_device_attachment(&linux_hb),
+        crate::types::PciDeviceAttachmentKind::LinuxVfioPci
+    );
+    assert_eq!(
+        TpuHal::compute_execution_provenance(&linux_hb, DeviceId(0)),
+        crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
+    );
+    assert_eq!(
+        TpuHal::execution_target_mode(&linux_hb),
+        linux_hb.execution_target_mode()
+    );
+    assert_eq!(
+        TpuHal::output_memoization_policy(&linux_hb),
+        linux_hb.output_memoization_policy()
+    );
+    let emu_linux = LinuxDeviceHal::with_raw_fd(
+        KernelDriverMode::Gasket,
+        EmulatedKernelDriverBackend::default(),
+        3,
+        &TpuInitConfig::default(),
+    );
+    assert_eq!(
+        emu_linux.pci_device_attachment(),
+        crate::types::PciDeviceAttachmentKind::OfflineUnattached
+    );
+    let sim_hb = HalBackend::Simulated(SimulatedTpuHal::new(&TpuInitConfig::default()));
+    assert_eq!(
+        TpuHal::pci_device_attachment(&sim_hb),
+        crate::types::PciDeviceAttachmentKind::OfflineUnattached
+    );
+    assert_eq!(
+        TpuHal::compute_execution_provenance(&sim_hb, DeviceId(0)),
+        crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
+    );
+    assert_eq!(
+        TpuHal::execution_target_mode(&sim_hb),
+        TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator
+    );
+    assert_eq!(
+        TpuHal::output_memoization_policy(&sim_hb),
+        crate::types::OutputMemoizationPolicy::Disabled
+    );
+
+    let bar4_sparse_path = tmp.join("bar4_sparse_node");
+    std::fs::File::create(&bar4_sparse_path)?.set_len(0x4001_0000)?;
+    let posix_real = PosixKernelDriverBackend::new();
+    let vfio_char_bar4 = DiscoveredPciTpuDevice {
+        bdf_slot: String::from("0000:00:04.0"),
+        vendor_id: crate::types::PciVendorId(0x1ae0),
+        device_id: crate::types::PciDeviceId(0x006f),
+        generation: TpuGeneration::V6e,
+        driver_mode: KernelDriverMode::Vfio,
+        device_node_path: String::from("/dev/null"),
+        iommu_group_id: Some(0),
+        numa_node: 0,
+        bar0_phys_addr: 0,
+        bar0_size: 65_536,
+        bar0_mmap_offset: 0,
+        bar2_phys_addr: 0,
+        bar2_size: 0,
+        bar2_mmap_offset: 0,
+        bar4_phys_addr: 0,
+        bar4_size: 0x0100_0000,
+        bar4_mmap_offset: 0,
+        driver_version: String::from("1.0"),
+        chip_model: String::from("v6e"),
+        is_device_owned: false,
+    };
+    let (_b0_c, b2_c, _b4_c) = map_chip_bar_apertures_with_bar4(
+        posix_real,
+        crate::types::FileDescriptor(99_999),
+        &vfio_char_bar4,
+    );
+    assert!(b2_c.is_none());
+
+    let open_sparse_fd = posix_real.open_device(&bar4_sparse_path.to_string_lossy())?;
+    let mut vfio_file_bar4 = vfio_char_bar4;
+    vfio_file_bar4.device_node_path = bar4_sparse_path.to_string_lossy().into_owned();
+    let (_b0_f, b2_f, b4_f) = map_chip_bar_apertures_with_bar4(
+        posix_real,
+        crate::types::FileDescriptor(open_sparse_fd),
+        &vfio_file_bar4,
+    );
+    assert!(b2_f.is_none());
+    assert_eq!(b4_f.as_ref().map(|ap| ap.bar_index), Some(4));
+    if let Some(ap4) = b4_f {
+        let _ = posix_real.munmap_bar_aperture(ap4);
+    }
+    let _ = posix_real.close_device(open_sparse_fd);
+
+    // Exercise `msix_reactor_overlap.rs` line 313 (`ctx.bar4_aperture` `Some(ap4)`) via VFIO `create_default_hal_with_syscalls`.
+    let sysfs_bar4_pci = tmp.join("sysfs_bar4_pci");
+    let sysfs_bar4_dev = tmp.join("sysfs_bar4_dev");
+    let sbdf = sysfs_bar4_pci.join("0000:00:08.0");
+    std::fs::create_dir_all(sbdf.join("vfio-dev"))?;
+    std::fs::create_dir_all(sysfs_bar4_dev.join("vfio"))?;
+    std::fs::write(sbdf.join("vendor"), "0x1ae0\n")?;
+    std::fs::write(sbdf.join("device"), "0x006f\n")?;
+    std::fs::write(
+        sbdf.join("resource"),
+        "0x0000000000000000 0x000000000000ffff 0x000000000014020c\n\
+         0x0000000000000000 0x0000000000000000 0x0000000000000000\n\
+         0x0000000000000000 0x0000000000000000 0x0000000000000000\n\
+         0x0000000000000000 0x0000000000000000 0x0000000000000000\n\
+         0x0000000040000000 0x000000004000ffff 0x000000000014020c\n",
+    )?;
+    std::fs::File::create(sysfs_bar4_dev.join("vfio/0"))?.set_len(0x4001_0000)?;
+    let mut auto_bar4_cfg = TpuInitConfig {
+        generation: TpuGeneration::V6e,
+        chips_per_host_bounds: ChipCoordinates::new(1, 1, 1),
+        ..TpuInitConfig::default()
+    };
+    auto_bar4_cfg.apply_init_args("--tpu_driver_mode=auto")?;
+    let bar4_sysfs_hal = create_default_hal_with_syscalls(
+        &auto_bar4_cfg,
+        &sysfs_bar4_pci,
+        &sysfs_bar4_dev,
+        Arc::clone(&dyn_mock),
+        |_| false,
+    );
+    bar4_sysfs_hal.release_hardware_resources();
+
+    // Exercise `LinuxDeviceHal::compute_execution_provenance` `PhysicalAsicTensorCore` arm + `physical_posix_backend.rs` line 630.
+    let mut cached_4chip_cfg = TpuInitConfig {
+        generation: TpuGeneration::V6e,
+        chips_per_host_bounds: ChipCoordinates::new(2, 2, 1),
+        ..TpuInitConfig::default()
+    };
+    cached_4chip_cfg.apply_init_args("--tpu_driver_mode=auto")?;
+    let cached_4chip = Arc::new(LinuxDeviceHal::with_raw_fd(
+        KernelDriverMode::Vfio,
+        PhysicalPosixHardwareBackend::from_vfio_driver(
+            Arc::clone(&dyn_mock),
+            VfioMultiChipDriver {
+                chips: Vec::new(),
+                device_to_chip_idx: BTreeMap::new(),
+            },
+        ),
+        11,
+        &cached_4chip_cfg,
+    ));
+    cached_4chip
+        .sequencer_ready_devices
+        .lock()
+        .insert(DeviceId(0));
+    assert_eq!(
+        cached_4chip.compute_execution_provenance(DeviceId(0)),
+        crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+    );
+    let cache_slot = parking_lot::Mutex::new(Some(Arc::downgrade(&cached_4chip)));
+    let mismatch_fallback = try_create_default_hal_with_syscalls_and_cache(
+        &auto_bar4_cfg,
+        &sysfs_bar4_pci,
+        &sysfs_bar4_dev,
+        Arc::clone(&dyn_mock),
+        |_| false,
+        Some(&cache_slot),
+    )?;
+    assert_eq!(mismatch_fallback.discover_topology()?.devices.len(), 1);
+    drop(cached_4chip);
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

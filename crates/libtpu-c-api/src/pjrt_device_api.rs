@@ -1265,10 +1265,19 @@ mod tests {
                 };
                 assert!(PJRT_Device_ClearMemoryStats(ptr::addr_of_mut!(dv_clr).cast()).is_null());
 
+                let mut isolated_sim_dev = crate::pjrt_types::PJRT_Device {
+                    inner: (*dev0).inner.clone(),
+                    desc_ptr: (*dev0).desc_ptr,
+                    default_memory_ptr: (*dev0).default_memory_ptr,
+                    addressable_memory_ptrs: Vec::new(),
+                    hal: std::sync::Arc::new(libtpu_core::hal::SimulatedTpuHal::new(
+                        &libtpu_core::config::TpuInitConfig::default(),
+                    )),
+                };
                 let mut dv_pois = crate::pjrt_types::PJRT_Device_PoisonExecution_Args {
                     struct_size: size_of::<crate::pjrt_types::PJRT_Device_PoisonExecution_Args>(),
                     extension_start: ptr::null_mut(),
-                    device: (*client).device_ptrs.last().copied().unwrap_or(dev0),
+                    device: ptr::addr_of_mut!(isolated_sim_dev),
                     launch_id: 1,
                     error_code: 3,
                     error_message: ptr::null(),
@@ -1280,16 +1289,6 @@ mod tests {
                 };
                 assert!(PJRT_Device_PoisonExecution(ptr::addr_of_mut!(dv_pois).cast()).is_null());
                 assert!(dv_pois.poisoned);
-                let mut isolated_sim_dev = crate::pjrt_types::PJRT_Device {
-                    inner: (*dev0).inner.clone(),
-                    desc_ptr: (*dev0).desc_ptr,
-                    default_memory_ptr: (*dev0).default_memory_ptr,
-                    addressable_memory_ptrs: Vec::new(),
-                    hal: std::sync::Arc::new(libtpu_core::hal::SimulatedTpuHal::new(
-                        &libtpu_core::config::TpuInitConfig::default(),
-                    )),
-                };
-                dv_pois.device = ptr::addr_of_mut!(isolated_sim_dev);
                 dv_pois.launch_id = -1;
                 assert!(PJRT_Device_PoisonExecution(ptr::addr_of_mut!(dv_pois).cast()).is_null());
 

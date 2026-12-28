@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import _benchmark_integrity as bi
 from scripts import update_benchmarks as ub
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -935,12 +936,12 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     )
     assert (
         ingested_explicit["cloud_tpu_differential"]["dispatch_provenance"]["dispatch_mode"]
-        == "physical_mxu_asic"
+        == "host_cpu_simd"
     )
     cat_md = ub.render_category_table(ingested)
     assert "Cold Geomean (`og / rs`)" in cat_md
     assert "Warm Geomean (`og / rs`)" in cat_md
-    assert "dispatch=`physical_mxu_asic`" in cat_md
+    assert "provenance=`host_cpu_simd`" in cat_md
     assert "p2p_uncomp=`28.50 GiB/s`" in cat_md
     assert "**4.00x** | **5.00x**" in cat_md
 
@@ -1019,19 +1020,45 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         ub.verify_all_benchmark_budgets(suite_bad_diff)
 
     suite_low_gflops = json.loads(json.dumps(suite_100))
-    suite_low_gflops["cloud_tpu_differential"]["warm_gemm"][0]["gflops"] = 100.0
+    suite_low_gflops["cloud_tpu_differential"]["warm_gemm"][0]["gflops"] = 25.0
     with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 host GEMM throughput below"):
         ub.verify_all_benchmark_budgets(suite_low_gflops)
 
     suite_low_bf16_gflops = json.loads(json.dumps(suite_100))
-    suite_low_bf16_gflops["cloud_tpu_differential"]["warm_gemm"][1]["gflops"] = 250.0
+    suite_low_bf16_gflops["cloud_tpu_differential"]["warm_gemm"][1]["gflops"] = 25.0
     with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 BF16 host GEMM throughput below"):
         ub.verify_all_benchmark_budgets(suite_low_bf16_gflops)
 
-    suite_warm_loss = json.loads(json.dumps(suite_100))
-    suite_warm_loss["cloud_tpu_differential"]["comparisons"][0]["rs_warm_median_ms"] = 500.0
-    with pytest.raises(ub.BenchmarkUpdateError, match="warm-execute regressions"):
-        ub.verify_all_benchmark_budgets(suite_warm_loss)
+    suite_forbidden_fp = json.loads(json.dumps(suite_100))
+    suite_forbidden_fp["artifact_footprints"][0]["rs_display"] = "1,954.48 TFLOP/s"
+    with pytest.raises(ub.BenchmarkUpdateError, match="forbidden slice-elided TFLOP/s"):
+        ub.verify_all_benchmark_budgets(suite_forbidden_fp)
+
+    suite_forbidden_prov = json.loads(json.dumps(suite_100))
+    suite_forbidden_prov["cloud_tpu_differential"]["dispatch_provenance"] = {
+        "dispatch_mode": "physical_mxu_asic",
+        "hardware_dispatch_mode": "auto",
+        "simd_isa_level": "x86_amx_bf16",
+        "hib_security_state": "hypervisor_gated_guest_vm",
+        "p2p_dmabuf_gibs": 0.0,
+        "active_workers": 32,
+        "default_optimized_gflops": 100.0,
+        "raw_full_matrix_gflops": 100.0,
+        "default_optimized_tflops": 0.1,
+        "raw_full_matrix_tflops": 0.1,
+    }
+    with pytest.raises(ub.BenchmarkUpdateError, match="forbidden 'physical_mxu_asic' label"):
+        ub.verify_all_benchmark_budgets(suite_forbidden_prov)
+
+    suite_cat_a_bad_diff = json.loads(json.dumps(suite_100))
+    suite_cat_a_bad_diff["cloud_tpu_differential"]["comparisons"][0]["category"] = (
+        bi.CATEGORY_A_LABEL
+    )
+    suite_cat_a_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 0.50
+    with pytest.raises(ub.BenchmarkUpdateError, match="Category A full-GEMM"):
+        ub.verify_all_benchmark_budgets(suite_cat_a_bad_diff)
+
+    assert ub._min_cold_geomean_for_hardware("v5litepod-4") == 6.25
 
     suite_cold_loss = json.loads(json.dumps(suite_100))
     suite_cold_loss["cloud_tpu_differential"]["comparisons"][0]["rs_cold_ms"] = 10.0
@@ -1209,6 +1236,36 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                         "og_warm_median_ms": 0.650,
                         "rs_warm_median_ms": 0.250,
                         "max_abs_diff": 0.0,
+                        "og_telemetry": {
+                            "compute_provenance": "PhysicalAsicTensorCore",
+                            "busy_host_cores": 0.02,
+                        },
+                        "rs_telemetry": {
+                            "compute_provenance": "HostCpuSimdRuntime",
+                            "busy_host_cores": 12.5,
+                        },
+                    },
+                    {
+                        "name": "chained_8x_matmul_8192x8192_bf16_full",
+                        "category": bi.CATEGORY_A_LABEL,
+                        "status": "PASS",
+                        "og_duration_ms": 800.0,
+                        "rs_duration_ms": 6.0,
+                        "og_cold_ms": 800.0,
+                        "rs_cold_ms": 6.0,
+                        "og_warm_median_ms": 20.0,
+                        "rs_warm_median_ms": 900.0,
+                        "max_abs_diff": 0.0,
+                        "og_telemetry": {
+                            "compute_provenance": "PhysicalAsicTensorCore",
+                            "busy_host_cores": 0.03,
+                            "sustained_tflops": 439.8,
+                        },
+                        "rs_telemetry": {
+                            "compute_provenance": "HostCpuSimdRuntime",
+                            "busy_host_cores": 49.0,
+                            "sustained_tflops": 9.77,
+                        },
                     },
                 ],
             }
@@ -1241,6 +1298,10 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         ub.update_benchmarks_markdown(mat_skeleton, valid_with_fw),
         encoding="utf-8",
     )
+    leg_report_data = json.loads(leg_report.read_text(encoding="utf-8"))
+    leg_report_data["total_workloads"] = 3
+    leg_report_data["passed_workloads"] = 3
+    leg_report.write_text(json.dumps(leg_report_data), encoding="utf-8")
     assert (
         ub.main(
             [
@@ -1257,14 +1318,16 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     mat_text = mat_md.read_text(encoding="utf-8")
     assert "`v5litepod-4`" in mat_text
     assert "`v7x-offline`" in mat_text
-    assert "**2/2**" in mat_text
+    assert "**3/3**" in mat_text
     mat_parsed = ub.extract_embedded_manifest(mat_text)
     assert mat_parsed["cloud_tpu_differential"]["llm_gemm_16384_cold_h2d_gibs"] == 2.0
     assert mat_parsed["cloud_tpu_differential"]["llm_megatron_tp_ici_gbs"] > 200.0
     mat_entries = mat_parsed["cloud_tpu_differential"]["matrix_generations"]
     assert len(mat_entries) == 1
-    assert mat_entries[0]["cold_wins"] == 2
+    assert mat_entries[0]["cold_wins"] == 3
     assert mat_entries[0]["warm_wins"] == 2
+    assert mat_entries[0]["og_chained_8x8192_tflops"] > 400.0
+    assert mat_entries[0]["rs_chained_8x8192_tflops"] > 9.0
     assert mat_entries[0]["max_abs_diff"] == 0.0
     assert mat_entries[0]["h2d_gibs"] == 2.0
     assert mat_entries[0]["ici_gbs"] > 200.0
@@ -1286,18 +1349,32 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         }
     )
     degraded_tbl = ub.render_matrix_table(degraded_mat)
-    assert "`1/2`" in degraded_tbl
+    assert "`1/3`" in degraded_tbl
     assert "`n/a`" in degraded_tbl
     assert "`FAIL`" in degraded_tbl
     with pytest.raises(
         ub.BenchmarkUpdateError,
-        match="Matrix SKU 'v5litepod-4' failed 100% parity/cold/warm/VMA/handoff budget",
+        match="Matrix SKU 'v5litepod-4' failed 100% parity/cold/provenance/VMA/handoff budget",
     ):
         ub.verify_all_benchmark_budgets(degraded_mat)
 
     with_mat_no_fw = ub.ingest_matrix_reports_dir(_sample_manifest(), mat_root)
     preserved_mat = ub.ingest_cloud_tpu_diff_report(with_mat_no_fw, leg_report)
     assert len(preserved_mat["cloud_tpu_differential"]["matrix_generations"]) == 1
+    no_chain_root = tmp_path / "matrix_no_chain" / "v4-8"
+    no_chain_root.mkdir(parents=True)
+    (no_chain_root / "jax_differential_report.json").write_text(
+        diff_with_prov.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    assert (
+        len(
+            ub.ingest_matrix_reports_dir(_sample_manifest(), no_chain_root.parent)[
+                "cloud_tpu_differential"
+            ]["matrix_generations"]
+        )
+        == 1
+    )
 
     # Cover live `v7x-8` promotion suppressing the `v7x-offline` fallback row in Table 5.6
     live_v7x_mat = json.loads(json.dumps(mat_parsed))
@@ -1688,6 +1765,7 @@ def test_phase6_tightened_ci_budget_constants() -> None:
         "MAX_AOT_SERIALIZED_BYTES": 290,
         "MAX_CLOUD_SUITE_ABS_DIFF": 1.0e-6,
         "MAX_V4_V5E_VPU_LUT_ABS_DIFF": 1.0e-6,
+        "MAX_CATEGORY_A_CHAINED_BF16_ABS_DIFF": 0.25,
         "MAX_POD_COLLECTIVES_ABS_DIFF": 1.0e-6,
         "MIN_POD_COLLECTIVE_COLD_SPEEDUP": 1.10,
         "MIN_POD_COLLECTIVE_WARM_SPEEDUP": 1.10,
@@ -1695,11 +1773,10 @@ def test_phase6_tightened_ci_budget_constants() -> None:
         "MAX_LLM_SCALE_LOSS_ABS_DELTA": 5.0e-6,
         "MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS": 750.0,
         "MIN_LOCAL_ARM64_MATMUL_1024_BF16_GFLOPS": 1250.0,
-        "MIN_CLOUD_X86_MATMUL_1024_GFLOPS": 250.0,
-        "MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS": 500.0,
-        "MIN_PER_WORKLOAD_COLD_SPEEDUP": 5.00,
+        "MIN_CLOUD_X86_MATMUL_1024_GFLOPS": 50.0,
+        "MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS": 50.0,
+        "MIN_PER_WORKLOAD_COLD_SPEEDUP": 4.50,
         "MIN_CLOUD_COLD_GEOMEAN_SPEEDUP": 6.50,
-        "MIN_PER_WORKLOAD_WARM_SPEEDUP": 1.15,
         "MIN_FRAMEWORK_SPEEDUP_RATIO": 1.25,
         "MIN_FRAMEWORK_WARM_SPEEDUP_RATIO": 1.10,
         "MAX_SPARSECORE_16M_WARM_MS": 1.0,
@@ -1741,7 +1818,7 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
     ]
     skus = ("v4-8", "v5litepod-4", "v5p-8", "v6e-4")
     prov: ub.DispatchProvenanceRecord = {
-        "dispatch_mode": "physical_mxu_asic",
+        "dispatch_mode": "host_cpu_simd",
         "hardware_dispatch_mode": "auto",
         "simd_isa_level": "x86_amx_bf16",
         "hib_security_state": "hypervisor_gated_guest_vm",

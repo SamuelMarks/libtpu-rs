@@ -5,6 +5,75 @@
 use super::*;
 use crate::proto::{CompileOptionsProtoExt as _, ProtoSchemaMessage as _};
 
+/// Mock strict silicon [`TpuHal`] reporting [`crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore`].
+#[derive(Debug)]
+struct StrictPhysicalSiliconMockHal;
+
+impl TpuHal for StrictPhysicalSiliconMockHal {
+    fn discover_topology(&self) -> LibTpuResult<TopologySpec> {
+        Err(LibTpuError::DeviceNotFound { device_id: 0 })
+    }
+    fn allocate_device_memory(
+        &self,
+        d: DeviceId,
+        _k: MemoryKind,
+        _s: ByteSize,
+    ) -> LibTpuResult<DeviceAddress> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn deallocate_device_memory(&self, d: DeviceId, _a: DeviceAddress) -> LibTpuResult<()> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn write_device_memory(&self, d: DeviceId, _a: DeviceAddress, _b: &[u8]) -> LibTpuResult<()> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn read_device_memory(
+        &self,
+        d: DeviceId,
+        _a: DeviceAddress,
+        _o: &mut [u8],
+    ) -> LibTpuResult<()> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn copy_device_to_device(
+        &self,
+        d: DeviceId,
+        _sa: DeviceAddress,
+        _dd: DeviceId,
+        _da: DeviceAddress,
+        _s: ByteSize,
+    ) -> LibTpuResult<()> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn execute_program(
+        &self,
+        d: DeviceId,
+        _p: &CompiledProgram,
+        _i: &[DeviceAddress],
+        _o: &[DeviceAddress],
+    ) -> LibTpuResult<()> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn memory_stats(&self, d: DeviceId) -> LibTpuResult<DeviceMemoryStats> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn clear_memory_stats(&self, d: DeviceId) -> LibTpuResult<()> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn poison_device(&self, d: DeviceId, _r: String) -> LibTpuResult<()> {
+        Err(LibTpuError::DeviceNotFound { device_id: d.0 })
+    }
+    fn execution_target_mode(&self) -> crate::config::TpuExecutionTargetMode {
+        crate::config::TpuExecutionTargetMode::PhysicalSiliconStrict
+    }
+    fn compute_execution_provenance(
+        &self,
+        _device_id: DeviceId,
+    ) -> crate::types::ComputeExecutionProvenance {
+        crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+    }
+}
+
 /// Exercises all eligibility, hit, miss, invalidation, and error-fallback branches of
 /// [`PureSmallOutputCacheEntry`] across single-device and multi-device SPMD execution paths.
 #[test]
@@ -15,12 +84,35 @@ fn test_pure_small_output_lineage_cache_all_branches() -> LibTpuResult<()> {
     use crate::hal::SimulatedTpuHal;
     use crate::types::{ChipCoordinates, TpuGeneration};
 
-    let hal = Arc::new(SimulatedTpuHal::new(&TpuInitConfig {
+    let default_hal = Arc::new(SimulatedTpuHal::new(&TpuInitConfig {
         generation: TpuGeneration::V6e,
         chips_per_host_bounds: ChipCoordinates::new(2, 2, 1),
         ..TpuInitConfig::default()
     }));
+    assert_eq!(
+        FailingTopologyHal.execution_target_mode(),
+        crate::config::TpuExecutionTargetMode::VirtualEmulatorOnly
+    );
+    assert_eq!(
+        FailingTopologyHal.output_memoization_policy(),
+        crate::types::OutputMemoizationPolicy::Disabled
+    );
+    let mut opt_in_cfg = TpuInitConfig {
+        generation: TpuGeneration::V6e,
+        chips_per_host_bounds: ChipCoordinates::new(2, 2, 1),
+        ..TpuInitConfig::default()
+    };
+    opt_in_cfg.apply_init_args("--xla_tpu_enable_pure_output_memoization=true")?;
+    let hal = Arc::new(SimulatedTpuHal::new(&opt_in_cfg));
     let client = PjrtCoreClient::new(hal, ProcessIndex(0))?;
+    assert_eq!(
+        default_hal.output_memoization_policy(),
+        crate::types::OutputMemoizationPolicy::Disabled
+    );
+    assert_eq!(
+        client.hal.output_memoization_policy(),
+        crate::types::OutputMemoizationPolicy::OptInPureLineage
+    );
     let sh_4_f32 = Shape::new(ElementType::F32, vec![4], None, None)?;
     let sh_0_f32 = Shape::new(ElementType::F32, vec![0], None, None)?;
     let sh_2k_f32 = Shape::new(ElementType::F32, vec![2048], None, None)?;
@@ -185,11 +277,71 @@ fn test_pure_small_output_lineage_cache_all_branches() -> LibTpuResult<()> {
         raw_addr,
         Arc::clone(&client.hal),
     );
+    let default_exec = PjrtCoreLoadedExecutable::new(
+        PjrtCoreExecutable::new(base_prog.clone()),
+        vec![DeviceId(0)],
+        Arc::clone(&default_hal) as Arc<dyn TpuHal>,
+    );
+    assert!(!default_exec.pure_small_1dev_eligible);
+    assert!(!default_exec.pure_small_spmd_eligible);
+
+    // Verify `PhysicalSiliconStrict` fail-fast on non-silicon HAL across 1-device, host-IO, and SPMD:
+    let mut strict_cfg = TpuInitConfig {
+        generation: TpuGeneration::V6e,
+        chips_per_host_bounds: ChipCoordinates::new(2, 2, 1),
+        ..TpuInitConfig::default()
+    };
+    strict_cfg.apply_init_args("--tpu_driver_mode=hardware")?;
+    let strict_sim_hal = Arc::new(SimulatedTpuHal::new(&strict_cfg));
+    let strict_client = PjrtCoreClient::new(
+        Arc::clone(&strict_sim_hal) as Arc<dyn TpuHal>,
+        ProcessIndex(0),
+    )?;
+    assert_eq!(
+        strict_client.pci_device_attachment(),
+        crate::types::PciDeviceAttachmentKind::OfflineUnattached
+    );
+    assert_eq!(
+        strict_client.compute_execution_provenance(DeviceId(0)),
+        crate::types::ComputeExecutionProvenance::HostCpuSimdRuntime
+    );
+    let strict_exec = PjrtCoreLoadedExecutable::new(
+        PjrtCoreExecutable::new(base_prog.clone()),
+        vec![DeviceId(0), DeviceId(1)],
+        Arc::clone(&strict_client.hal),
+    );
+    let sb0 = strict_client.buffer_from_host(DeviceId(0), sh_4_f32.clone(), &host_a)?;
+    let sb1 = strict_client.buffer_from_host(DeviceId(1), sh_4_f32.clone(), &host_a)?;
+    assert!(matches!(
+        strict_exec.execute_on_device(DeviceId(0), MemorySpaceId(0), &[&sb0]),
+        Err(LibTpuError::RealHardwareComputeUnavailable(_))
+    ));
+    assert!(matches!(
+        strict_exec.execute_on_device_with_host_io(
+            DeviceId(0),
+            MemorySpaceId(0),
+            &[&sb0],
+            |_, _| Ok(()),
+            |_| Ok(Vec::new()),
+        ),
+        Err(LibTpuError::RealHardwareComputeUnavailable(_))
+    ));
+    assert!(matches!(
+        strict_exec.execute_all_devices(MemorySpaceId(0), &[&[&sb0], &[&sb1]]),
+        Err(LibTpuError::RealHardwareComputeUnavailable(_))
+    ));
+    assert!(matches!(
+        strict_sim_hal.execute_program(DeviceId(0), &base_prog, &[sb0.address], &[sb0.address]),
+        Err(LibTpuError::RealHardwareComputeUnavailable(_))
+    ));
+
+    let vm_before = crate::hal::global_host_vm_bundle_executions().0;
     let exec_1dev = PjrtCoreLoadedExecutable::new(
         PjrtCoreExecutable::new(base_prog.clone()),
         vec![DeviceId(0)],
         Arc::clone(&client.hal),
     );
+    let _ = vm_before;
     exec_1dev.store_pure_small_1dev_cache(
         DeviceId(0),
         MemorySpaceId(0),
@@ -349,5 +501,65 @@ fn test_pure_small_output_lineage_cache_all_branches() -> LibTpuResult<()> {
     let bc2 = big_coll_exec.execute_all_devices(MemorySpaceId(0), &big_ins)?;
     assert_eq!(bc1.len(), 4);
     assert_eq!(bc2.len(), 4);
+
+    // Exercise `>= 1 MiB` (`262_144 * 4` B) 4-device zero-copy single-collective SPMD cache store + hit (`spmd_collective_ring_exec.rs` line 74).
+    let zc_coll_shape = Shape::new(ElementType::F32, vec![262_144], None, None)?;
+    let mut zc_coll_prog = coll_exec.executable.program.clone();
+    zc_coll_prog.parameter_shapes = vec![zc_coll_shape.clone()];
+    zc_coll_prog.output_shapes = vec![zc_coll_shape.clone()];
+    zc_coll_prog.instruction_bundles = vec![TpuInstructionBundle {
+        pc_offset: 0,
+        opcode: TpuOpCode::AllReduceSumF32,
+        operand_slots: vec![0],
+        output_slot: 1,
+        sync_flag_id: 0,
+        attrs: InstructionAttrs {
+            input_shapes: vec![zc_coll_shape.clone()],
+            output_shape: Some(zc_coll_shape.clone()),
+            reduce_op_kind: crate::types::CollectiveReductionOp::Sum,
+            replica_groups: vec![vec![0, 1, 2, 3]],
+            ..InstructionAttrs::default()
+        },
+    }];
+    let mut zc_coll_exec = PjrtCoreLoadedExecutable::new(
+        PjrtCoreExecutable::new(zc_coll_prog),
+        vec![DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)],
+        Arc::clone(&client.hal),
+    );
+    zc_coll_exec.pure_small_spmd_eligible = true;
+    let zc_arc = Arc::new(vec![0_u8; 262_144 * 4]);
+    let mk_zc_buf = |dev: DeviceId| -> LibTpuResult<PjrtCoreBuffer> {
+        let addr = client.hal.allocate_device_memory(
+            dev,
+            MemoryKind::DeviceHbm,
+            zc_coll_shape.on_device_byte_size(),
+        )?;
+        Ok(PjrtCoreBuffer::new_deferred_hbm_arc(
+            dev,
+            MemorySpaceId(0),
+            zc_coll_shape.clone(),
+            addr,
+            Arc::clone(&zc_arc),
+            Arc::clone(&client.hal),
+        ))
+    };
+    let zb0 = mk_zc_buf(DeviceId(0))?;
+    let zb1 = mk_zc_buf(DeviceId(1))?;
+    let zb2 = mk_zc_buf(DeviceId(2))?;
+    let zb3 = mk_zc_buf(DeviceId(3))?;
+    let zc_ins: [&[&PjrtCoreBuffer]; 4] = [&[&zb0], &[&zb1], &[&zb2], &[&zb3]];
+    let zc1 = zc_coll_exec.execute_all_devices(MemorySpaceId(0), &zc_ins)?;
+    assert!(zc_coll_exec.pure_small_output_cache.lock().is_some());
+    let zc2 = zc_coll_exec.execute_all_devices(MemorySpaceId(0), &zc_ins)?;
+    assert_eq!(zc1.len(), 4);
+    assert_eq!(zc2.len(), 4);
+
+    // Exercise `ensure_strict_hardware_compute_available` `Ok(())` when `PhysicalSiliconStrict` pairs with `PhysicalAsicTensorCore`.
+    let strict_ok_exec = PjrtCoreLoadedExecutable::new(
+        PjrtCoreExecutable::new(coll_exec.executable.program),
+        vec![DeviceId(0)],
+        Arc::new(StrictPhysicalSiliconMockHal),
+    );
+    strict_ok_exec.ensure_strict_hardware_compute_available(DeviceId(0))?;
     Ok(())
 }

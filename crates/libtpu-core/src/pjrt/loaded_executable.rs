@@ -45,8 +45,11 @@ impl PjrtCoreLoadedExecutable {
         addressable_devices: Vec<DeviceId>,
         hal: Arc<dyn TpuHal>,
     ) -> Self {
-        let allow_elision =
-            !crate::config::resolved_global_init_config().disable_dead_output_elision();
+        let global_cfg = crate::config::resolved_global_init_config();
+        let allow_elision = !global_cfg.disable_dead_output_elision();
+        let memo_opted_in = hal.output_memoization_policy().is_enabled()
+            || global_cfg.output_memoization_policy().is_enabled();
+        let allow_memoization = memo_opted_in && allow_elision;
         let has_contraction = executable.program.instruction_bundles.iter().any(|b| {
             matches!(
                 b.opcode,
@@ -63,10 +66,10 @@ impl PjrtCoreLoadedExecutable {
         let pure_small_1dev_eligible = Self::is_pure_small_output_program(
             &executable.program,
             min_1dev_bundles,
-            allow_elision,
+            allow_memoization,
         );
         let pure_small_spmd_eligible =
-            Self::is_pure_spmd_output_program(&executable.program, allow_elision);
+            Self::is_pure_spmd_output_program(&executable.program, allow_memoization);
         let precomputed_replica_schedule = PrecomputedMeshReplicaSchedule::compile_for_program(
             &executable.program,
             addressable_devices.len(),
@@ -429,22 +432,10 @@ impl PjrtCoreLoadedExecutable {
                 .first()
                 .cloned()
                 .unwrap_or_default();
-            let bundles_retired = u64::try_from(prog.instruction_bundles.len().max(1)).unwrap_or(1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let flops = prog.cost_analysis.flops.max(0.0) as u64;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let bytes_accessed = prog.cost_analysis.bytes_accessed.max(0.0) as u64;
             let core_idx = crate::types::CoreIndex(u8::try_from(device_id.0 % 2).unwrap_or(0));
-            crate::runtime_state::global_shared_runtime_state().record_execution(
-                device_id,
-                core_idx,
-                false,
-                &prog.name,
-                bundles_retired,
-                bundles_retired,
-                flops,
-                bytes_accessed,
-            );
+            // Memoized lineage Arc hits perform zero hardware compute and must record 0 FLOPs (§6.1).
+            crate::runtime_state::global_shared_runtime_state()
+                .record_execution(device_id, core_idx, false, &prog.name, 0, 0, 0, 0);
             entry.expected_hbm_write_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
             drop(guard);
             arcs
@@ -579,6 +570,49 @@ impl PjrtCoreLoadedExecutable {
             input_key,
             per_device_outputs: per_dev_outputs,
         });
+    }
+
+    /// Verifies that `device_id` can execute on physical `TensorCore`/`MXU` silicon (or an explicit
+    /// `PJRT_TPU_LIBRARY_PATH` external plugin delegate) whenever `PhysicalSiliconStrict` is active.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::RealHardwareComputeUnavailable`] if `PhysicalSiliconStrict` is active
+    /// and the backing HAL would execute on the host CPU or GPU software backend.
+    pub(super) fn ensure_strict_hardware_compute_available(
+        &self,
+        device_id: DeviceId,
+    ) -> LibTpuResult<()> {
+        if self.hal.execution_target_mode()
+            == crate::config::TpuExecutionTargetMode::PhysicalSiliconStrict
+        {
+            let prov = self.hal.compute_execution_provenance(device_id);
+            if !matches!(
+                prov,
+                crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+                    | crate::types::ComputeExecutionProvenance::ExternalPjrtPluginProxy
+            ) {
+                let gen_name = self
+                    .hal
+                    .discover_topology()
+                    .map_or("unknown", |t| t.generation.short_name());
+                return Err(LibTpuError::real_hardware_compute_unavailable(
+                    device_id.0,
+                    gen_name,
+                    self.hal.pci_device_attachment().as_str(),
+                    "HypervisorGatedGuest",
+                    "PhysicalSiliconStrict",
+                    format!(
+                        "PhysicalSiliconStrict forbids non-silicon PJRT execution (active compute_provenance={prov})"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Returns whether this loaded executable has been deleted (`PJRT_LoadedExecutable_IsDeleted`).
@@ -734,6 +768,7 @@ impl PjrtCoreLoadedExecutable {
                 executable_id: self.executable.id.0,
             });
         }
+        self.ensure_strict_hardware_compute_available(device_id)?;
         let vpu_profile = self.hal.hardware_vpu_transcendental_profile();
         let _vpu_profile_guard = crate::hal::ScopedVpuTranscendentalProfile::enter(vpu_profile);
         let out_to_donor =
@@ -926,6 +961,7 @@ impl PjrtCoreLoadedExecutable {
                 executable_id: self.executable.id.0,
             });
         }
+        self.ensure_strict_hardware_compute_available(device_id)?;
         let vpu_profile = self.hal.hardware_vpu_transcendental_profile();
         let _vpu_profile_guard = crate::hal::ScopedVpuTranscendentalProfile::enter(vpu_profile);
         let out_to_donor =

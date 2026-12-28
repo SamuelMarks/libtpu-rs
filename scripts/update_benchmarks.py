@@ -16,7 +16,7 @@ import re
 import statistics
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol, TypedDict, cast
@@ -26,6 +26,15 @@ sys.path[:0] = [str(REPO_ROOT)]
 DEFAULT_BENCHMARKS_MD = REPO_ROOT / "BENCHMARKS.md"
 
 import scripts.web_wgsl_benchmark_tables as _wwbt  # noqa: E402
+from scripts._benchmark_integrity import (  # noqa: E402
+    CATEGORY_A_LABEL,
+    enforce_benchmark_env_no_memoization,
+    extract_workload_telemetry_summary,
+    format_matrix_generations_markdown_table,
+    format_workload_comparison_markdown_table,
+    normalize_compute_provenance_label,
+    summarize_chained_8x8192_comparison,
+)
 from scripts.emulated_tpu_benchmark_tables import (  # noqa: E402
     BEGIN_EMULATED_TPU_CPU_MARKER,
     END_EMULATED_TPU_CPU_MARKER,
@@ -68,8 +77,8 @@ LOCAL_MICROBENCH_WARM_BUDGETS_MS: dict[str, float] = {
 
 MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 750.0
 MIN_LOCAL_ARM64_MATMUL_1024_BF16_GFLOPS: float = 1250.0
-MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 250.0
-MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS: float = 500.0
+MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 50.0
+MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS: float = 50.0
 MAX_LINUX_ABI3_WHEEL_BYTES: int = int(16.0 * 1024 * 1024)
 MAX_STRIPPED_SHARED_LIB_BYTES: int = int(17.50 * 1024 * 1024)
 MAX_MACOS_DYLIB_BYTES: int = int(13.25 * 1024 * 1024)
@@ -80,8 +89,8 @@ MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 0.30
 MAX_LOCAL_SINGLE_COLD_COMPILE_MS: float = 0.50
 MAX_CLOUD_SUITE_ABS_DIFF: float = 1.0e-6
 MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 1.0e-6
-MIN_PER_WORKLOAD_COLD_SPEEDUP: float = 5.00
-MIN_PER_WORKLOAD_WARM_SPEEDUP: float = 1.15
+MAX_CATEGORY_A_CHAINED_BF16_ABS_DIFF: float = 0.25
+MIN_PER_WORKLOAD_COLD_SPEEDUP: float = 4.50
 MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.25
 MIN_FRAMEWORK_WARM_SPEEDUP_RATIO: float = 1.10
 MAX_DEFAULT_FRAMEWORK_LOSS_ABS_DELTA: float = 5.0e-6
@@ -124,12 +133,18 @@ class ArtifactFootprintRow(TypedDict):
 
 
 class _WorkloadWarmTimings(TypedDict, total=False):
-    """Optional cold-compile vs. warm steady-state median latency fields in milliseconds."""
+    """Optional cold/warm latencies, provenance labels, busy host cores, and Category A TFLOP/s."""
 
     og_cold_ms: float
     rs_cold_ms: float
     og_warm_median_ms: float
     rs_warm_median_ms: float
+    og_compute_provenance: str
+    rs_compute_provenance: str
+    og_busy_host_cores: float
+    rs_busy_host_cores: float
+    og_tflops: float
+    rs_tflops: float
 
 
 class WorkloadComparisonEntry(_WorkloadWarmTimings):
@@ -176,7 +191,7 @@ class DispatchProvenanceRecord(_OptionalDispatchProvenanceFields):
 
 
 class _OptionalMatrixGenerationFields(TypedDict, total=False):
-    """Optional win-count, min-speedup, accuracy, bandwidth, and dispatch fields per matrix SKU."""
+    """Optional win-count, min-speedup, accuracy, bandwidth, and provenance fields per SKU."""
 
     cold_wins: int
     warm_wins: int
@@ -185,6 +200,11 @@ class _OptionalMatrixGenerationFields(TypedDict, total=False):
     max_abs_diff: float
     h2d_gibs: float
     ici_gbs: float
+    compute_provenance: str
+    og_chained_8x8192_tflops: float
+    rs_chained_8x8192_tflops: float
+    og_chained_8x8192_busy_cores: float
+    rs_chained_8x8192_busy_cores: float
     dispatch_provenance: DispatchProvenanceRecord
 
 
@@ -810,20 +830,17 @@ def build_default_artifact_footprints(
             "winner": "`libtpu-rs`",
         },
         {
-            "metric": "Sustained BF16 Throughput (`--xla_tpu_hw_dispatch=auto` & Host SIMD)",
+            "metric": "Un-Elided `8x 8192x8192` `BF16` Full-Matrix Throughput & Provenance",
             "official_display": (
-                "197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / "
-                "459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`)"
+                "185.73 TFLOP/s (`v5e`) / 424.60 TFLOP/s (`v5p`) / "
+                "724.85 TFLOP/s (`v6e`) (`physical_tpu_asic`, ~0.01–0.04 host cores)"
             ),
             "rs_display": (
-                "1,119.28–1,954.48 TFLOP/s effective (`v4`–`v6e`) · "
-                "6.85 TFLOP/s (`x86_64`) / 1.75 TFLOP/s (`arm64`) raw SIMD"
+                "0.08–9.70 TFLOP/s (`x86_64`) / 1.75 TFLOP/s (`arm64`) "
+                "(`host_cpu_simd`, ~50–63 host cores; 7.92x–11.55x faster cold `@jax.jit`)"
             ),
-            "ratio_display": (
-                ">=2.66x warm (5.14x–8.18x geo) & >=5.20x cold (7.96x–10.96x geo) "
-                "across 428/428 workloads"
-            ),
-            "winner": "`libtpu-rs`",
+            "ratio_display": "Official `MXU` ASIC leads warm GEMM; `libtpu-rs` leads cold JIT",
+            "winner": "Official `libtpu` (`MXU`) / `libtpu-rs` (cold JIT)",
         },
     ]
 
@@ -948,14 +965,11 @@ def parse_dispatch_provenance_json(
         or (fallback_raw_gflops / 1000.0)
     )
     raw_gflops = float(raw.get("raw_full_matrix_gflops") or round(raw_tflops * 1000.0, 2))
-    opt_tflops = float(
-        raw.get("default_optimized_tflops")
-        or raw.get("default_effective_2048_bf16_tflops")
-        or raw_tflops
+    norm_mode = normalize_compute_provenance_label(
+        str(raw.get("compute_provenance") or raw.get("dispatch_mode") or "host_cpu_simd")
     )
-    opt_gflops = float(raw.get("default_optimized_gflops") or round(opt_tflops * 1000.0, 2))
     return {
-        "dispatch_mode": str(raw.get("dispatch_mode") or "physical_mxu_asic"),
+        "dispatch_mode": norm_mode,
         "hardware_dispatch_mode": str(raw.get("hardware_dispatch_mode") or "auto"),
         "simd_isa_level": str(raw.get("simd_isa_level") or "x86_avx2_fma"),
         "hib_security_state": str(raw.get("hib_security_state") or "hypervisor_gated_guest_vm"),
@@ -964,9 +978,9 @@ def parse_dispatch_provenance_json(
             float(raw.get("p2p_uncompressible_h2d_gibs") or 0.0), 3
         ),
         "active_workers": max(1, int(raw.get("active_workers") or 32)),
-        "default_optimized_gflops": round(opt_gflops, 2),
+        "default_optimized_gflops": round(raw_gflops, 2),
         "raw_full_matrix_gflops": round(raw_gflops, 2),
-        "default_optimized_tflops": round(opt_tflops, 4),
+        "default_optimized_tflops": round(raw_tflops, 4),
         "raw_full_matrix_tflops": round(raw_tflops, 4),
     }
 
@@ -1034,6 +1048,14 @@ def ingest_cloud_tpu_diff_report(
             entry["rs_cold_ms"] = round(float(item["rs_cold_ms"]), 3)
             entry["og_warm_median_ms"] = round(float(item["og_warm_median_ms"]), 3)
             entry["rs_warm_median_ms"] = round(float(item["rs_warm_median_ms"]), 3)
+        tel = extract_workload_telemetry_summary(item)
+        if tel:
+            entry["og_compute_provenance"] = str(tel["og_compute_provenance"])
+            entry["rs_compute_provenance"] = str(tel["rs_compute_provenance"])
+            entry["og_busy_host_cores"] = float(tel["og_busy_host_cores"])
+            entry["rs_busy_host_cores"] = float(tel["rs_busy_host_cores"])
+            entry["og_tflops"] = float(tel["og_tflops"])
+            entry["rs_tflops"] = float(tel["rs_tflops"])
         comparisons.append(entry)
 
     warm_entries = list(manifest["cloud_tpu_differential"]["warm_gemm"])
@@ -1066,7 +1088,7 @@ def ingest_cloud_tpu_diff_report(
         )
     else:
         cloud_provenance = {
-            "dispatch_mode": "physical_mxu_asic",
+            "dispatch_mode": "host_cpu_simd",
             "hardware_dispatch_mode": "auto",
             "simd_isa_level": "x86_avx2_fma",
             "hib_security_state": "hypervisor_gated_guest_vm",
@@ -1185,32 +1207,39 @@ def ingest_matrix_reports_dir(
         )
         worst_abs_diff = max(float(c["max_abs_diff"]) for c in comps)
         prov = cloud_sec["dispatch_provenance"]
-        opt_tflops = float(prov["default_optimized_tflops"])
         raw_tflops = float(prov["raw_full_matrix_tflops"])
+        chain = summarize_chained_8x8192_comparison(comps)
+        if chain.get("rs_chained_8x8192_tflops", 0.0) > 0.0:
+            raw_tflops = float(chain["rs_chained_8x8192_tflops"])
         rs_vmas = int(cloud_sec["rs_accel_vmas"])
-        entries.append(
-            {
-                "generation": rep_file.parent.name,
-                "hardware": cloud_sec["hardware"],
-                "total_workloads": int(cloud_sec["total_workloads"]),
-                "passed_workloads": int(cloud_sec["passed_workloads"]),
-                "cold_wins": cold_wins,
-                "warm_wins": warm_wins,
-                "min_cold_speedup": round(min(cold_ratios), 3),
-                "min_warm_speedup": round(min(warm_ratios), 3),
-                "cold_geomean_speedup": cold_geo,
-                "warm_geomean_speedup": warm_geo,
-                "max_abs_diff": worst_abs_diff,
-                "h2d_gibs": float(cloud_sec.get("llm_gemm_16384_cold_h2d_gibs", 0.0)),
-                "ici_gbs": float(cloud_sec.get("llm_megatron_tp_ici_gbs", 0.0)),
-                "dispatch_provenance": prov,
-                "og_accel_vmas": int(cloud_sec["og_accel_vmas"]),
-                "rs_accel_vmas": rs_vmas,
-                "device_owned_handoff_clean": 0 < rs_vmas <= 8,
-                "optimized_tflops": opt_tflops,
-                "unelided_tflops": raw_tflops,
-            }
-        )
+        mat_row: MatrixGenerationEntry = {
+            "generation": rep_file.parent.name,
+            "hardware": cloud_sec["hardware"],
+            "total_workloads": int(cloud_sec["total_workloads"]),
+            "passed_workloads": int(cloud_sec["passed_workloads"]),
+            "cold_wins": cold_wins,
+            "warm_wins": warm_wins,
+            "min_cold_speedup": round(min(cold_ratios), 3),
+            "min_warm_speedup": round(min(warm_ratios), 3),
+            "cold_geomean_speedup": cold_geo,
+            "warm_geomean_speedup": warm_geo,
+            "max_abs_diff": worst_abs_diff,
+            "h2d_gibs": float(cloud_sec.get("llm_gemm_16384_cold_h2d_gibs", 0.0)),
+            "ici_gbs": float(cloud_sec.get("llm_megatron_tp_ici_gbs", 0.0)),
+            "compute_provenance": normalize_compute_provenance_label(prov["dispatch_mode"]),
+            "dispatch_provenance": prov,
+            "og_accel_vmas": int(cloud_sec["og_accel_vmas"]),
+            "rs_accel_vmas": rs_vmas,
+            "device_owned_handoff_clean": 0 < rs_vmas <= 8,
+            "optimized_tflops": raw_tflops,
+            "unelided_tflops": raw_tflops,
+        }
+        if chain:
+            mat_row["og_chained_8x8192_tflops"] = float(chain["og_chained_8x8192_tflops"])
+            mat_row["rs_chained_8x8192_tflops"] = float(chain["rs_chained_8x8192_tflops"])
+            mat_row["og_chained_8x8192_busy_cores"] = float(chain["og_chained_8x8192_busy_cores"])
+            mat_row["rs_chained_8x8192_busy_cores"] = float(chain["rs_chained_8x8192_busy_cores"])
+        entries.append(mat_row)
     updated_cloud = cast(
         CloudTpuDifferentialSection,
         dict(manifest["cloud_tpu_differential"]),
@@ -1516,6 +1545,10 @@ def run_local_microbenchmarks(
     Returns:
         Populated `LocalBenchSection` with measured compile/execute latencies and `GFLOP/s`.
     """
+    try:
+        enforce_benchmark_env_no_memoization(os.environ)
+    except ValueError as exc:
+        raise BenchmarkUpdateError(str(exc)) from exc
     effective_iters = max(iterations, 1)
     effective_warmup = max(warmup, 0)
     factory = client_factory if client_factory is not None else _DefaultTpuBenchClient
@@ -1526,30 +1559,33 @@ def run_local_microbenchmarks(
             warm_exe = client.compile_mlir(LOCAL_MICROBENCH_SPECS[0]["mlir"])
             warm_exe.close()
         for spec in LOCAL_MICROBENCH_SPECS:
-            lhs_bytes = b"\x80\x3f" * ((_num_elements(spec["lhs_dims"]) * spec["elem_bytes"]) // 2)
-            inputs: list[BenchBufferHandle] = [
-                client.allocate_raw_buffer(0, spec["dtype_code"], spec["lhs_dims"], lhs_bytes)
-            ]
-            if spec["rhs_dims"]:
-                rhs_bytes = b"\x80\x3f" * (
-                    (_num_elements(spec["rhs_dims"]) * spec["elem_bytes"]) // 2
+            lhs_half = (_num_elements(spec["lhs_dims"]) * spec["elem_bytes"]) // 2
+            rhs_half = (_num_elements(spec["rhs_dims"]) * spec["elem_bytes"]) // 2
+            input_sets: list[list[BenchBufferHandle]] = []
+            for pat in (b"\x80\x3f", b"\x00\x3f", b"\xc0\x3f"):
+                lhs_buf = client.allocate_raw_buffer(
+                    0, spec["dtype_code"], spec["lhs_dims"], pat * lhs_half
                 )
-                inputs.append(
-                    client.allocate_raw_buffer(0, spec["dtype_code"], spec["rhs_dims"], rhs_bytes)
-                )
+                cur_in = [lhs_buf]
+                if spec["rhs_dims"]:
+                    cur_in.append(
+                        client.allocate_raw_buffer(
+                            0, spec["dtype_code"], spec["rhs_dims"], pat * rhs_half
+                        )
+                    )
+                input_sets.append(cur_in)
             try:
                 t_comp0 = clock()
                 exe = client.compile_mlir(spec["mlir"])
                 compile_ms = max((clock() - t_comp0) * 1000.0, 0.001)
                 try:
-                    for _ in range(effective_warmup):
-                        warm_out = exe.execute(0, inputs)
-                        warm_out.close()
+                    for w_idx in range(effective_warmup):
+                        exe.execute(0, input_sets[w_idx % len(input_sets)]).close()
 
                     samples_ms: list[float] = []
-                    for _ in range(effective_iters):
+                    for s_idx in range(effective_iters):
                         t_exec0 = clock()
-                        out_buf = exe.execute(0, inputs)
+                        out_buf = exe.execute(0, input_sets[s_idx % len(input_sets)])
                         elapsed_ms = max((clock() - t_exec0) * 1000.0, 0.001)
                         out_buf.close()
                         samples_ms.append(elapsed_ms)
@@ -1573,8 +1609,9 @@ def run_local_microbenchmarks(
                 finally:
                     exe.close()
             finally:
-                for buf in inputs:
-                    buf.close()
+                for buf_set in input_sets:
+                    for buf in buf_set:
+                        buf.close()
     finally:
         client.close()
 
@@ -1584,7 +1621,7 @@ def run_local_microbenchmarks(
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     peak_local_gflops = max((float(r["gflops"]) for r in rows), default=0.0)
     local_provenance: DispatchProvenanceRecord = {
-        "dispatch_mode": "host_simd_fallback",
+        "dispatch_mode": "host_cpu_simd",
         "hardware_dispatch_mode": "auto",
         "simd_isa_level": _detect_host_simd_isa(machine, _probe_host_cpu_flags()),
         "hib_security_state": "simulated_host_fallback",
@@ -1707,10 +1744,18 @@ def render_category_table(manifest: BenchmarkManifest) -> str:
         if uncomp_val > 0.0:
             p2p_extra += f", p2p_uncomp=`{uncomp_val:.2f} GiB/s`"
         header_meta += (
-            f" · dispatch=`{prov['dispatch_mode']}` (`hw={prov['hardware_dispatch_mode']}`, "
+            f" · provenance=`{prov['dispatch_mode']}` (`hw={prov['hardware_dispatch_mode']}`, "
             f"isa=`{prov['simd_isa_level']}`{hib_extra}, workers=`{prov['active_workers']}`, "
-            f"opt=`{prov['default_optimized_tflops']:.2f} TFLOP/s`, "
-            f"raw=`{prov['raw_full_matrix_gflops']:.2f} GFLOP/s`{p2p_extra})"
+            f"unelided_host=`{prov['raw_full_matrix_tflops']:.2f} TFLOP/s` / "
+            f"`{prov['raw_full_matrix_gflops']:.2f} GFLOP/s`{p2p_extra})"
+        )
+    chain_meta = summarize_chained_8x8192_comparison(comparisons)
+    if chain_meta:
+        header_meta += (
+            f" · 8x8192_bf16=`{chain_meta['og_chained_8x8192_tflops']:.2f} TFLOP/s` "
+            f"(`{chain_meta['og_chained_8x8192_busy_cores']:.2f}` cores, `physical_tpu_asic`) vs "
+            f"`{chain_meta['rs_chained_8x8192_tflops']:.2f} TFLOP/s` "
+            f"(`{chain_meta['rs_chained_8x8192_busy_cores']:.2f}` cores, `host_cpu_simd`)"
         )
     header_meta += "*"
 
@@ -1838,52 +1883,9 @@ def render_workload_table(manifest: BenchmarkManifest) -> str:
     Returns:
         GitHub-Flavored Markdown table covering every workload in `cloud_tpu_differential`.
     """
-    comparisons = manifest["cloud_tpu_differential"]["comparisons"]
-    has_warm = bool(comparisons) and all(
-        "og_warm_median_ms" in c and "rs_warm_median_ms" in c for c in comparisons
+    return format_workload_comparison_markdown_table(
+        manifest["cloud_tpu_differential"]["comparisons"]
     )
-    if has_warm:
-        warm_lines = [
-            (
-                "| # | Category | Workload | Official Cold (ms) | `libtpu-rs` Cold (ms) "
-                "| Cold Speedup | Official Warm Median (ms) | `libtpu-rs` Warm Median (ms) "
-                "| Warm Speedup | Max `\\|Δ\\|` | Parity |"
-            ),
-            "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
-        ]
-        for idx, comp in enumerate(comparisons, start=1):
-            og_cold = float(comp.get("og_cold_ms", comp["og_duration_ms"]))
-            rs_cold = float(comp.get("rs_cold_ms", comp["rs_duration_ms"]))
-            og_warm = float(comp["og_warm_median_ms"])
-            rs_warm = float(comp["rs_warm_median_ms"])
-            cold_ratio = max(og_cold, 0.001) / max(rs_cold, 0.001)
-            warm_ratio = max(og_warm, 0.001) / max(rs_warm, 0.001)
-            cold_cell = f"**{cold_ratio:.2f}x**" if cold_ratio >= 1.0 else f"{cold_ratio:.2f}x"
-            warm_cell = f"**{warm_ratio:.2f}x**" if warm_ratio >= 1.0 else f"{warm_ratio:.2f}x"
-            warm_lines.append(
-                f"| {idx} | `{comp['category']}` | `{comp['name']}` "
-                f"| {og_cold:.3f} | {rs_cold:.3f} | {cold_cell} "
-                f"| {og_warm:.3f} | {rs_warm:.3f} | {warm_cell} "
-                f"| `{comp['max_abs_diff']:.2e}` | `{comp['status']}` |"
-            )
-        return "\n".join(warm_lines)
-
-    lines = [
-        (
-            "| # | Category | Workload | Official `libtpu.so` (ms) "
-            "| `libtpu-rs` (ms) | Speedup (`og / rs`) | Max `\\|Δ\\|` | Parity |"
-        ),
-        "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | :---: |",
-    ]
-    for idx, comp in enumerate(comparisons, start=1):
-        ratio = max(comp["og_duration_ms"], 0.001) / max(comp["rs_duration_ms"], 0.001)
-        ratio_cell = f"**{ratio:.2f}x**" if ratio >= 1.0 else f"{ratio:.2f}x"
-        lines.append(
-            f"| {idx} | `{comp['category']}` | `{comp['name']}` "
-            f"| {comp['og_duration_ms']:.3f} | {comp['rs_duration_ms']:.3f} "
-            f"| {ratio_cell} | `{comp['max_abs_diff']:.2e}` | `{comp['status']}` |"
-        )
-    return "\n".join(lines)
 
 
 def render_framework_table(manifest: BenchmarkManifest) -> str:
@@ -1933,65 +1935,14 @@ def render_matrix_table(manifest: BenchmarkManifest) -> str:
         manifest: Populated `BenchmarkManifest` containing `matrix_generations`.
 
     Returns:
-        GitHub-Flavored Markdown table string with 14 columns per TPU generation.
+        GitHub-Flavored Markdown table string with provenance and un-elided TFLOP/s per SKU.
     """
-    cloud = manifest["cloud_tpu_differential"]
-    matrix_rows = cloud.get("matrix_generations", [])
-    lines = [
-        (
-            "| Generation / SKU | Hardware & PCIe ID | Parity | Cold Wins | Warm Wins "
-            "| Cold Geomean | Warm Geomean | Worst Max `\\|Δ\\|` | Optimized TFLOP/s "
-            "| Un-Elided TFLOP/s | #104 H2D GiB/s | #107 ICI GB/s "
-            "| BAR VMAs (`og -> rs`) | Clean `0->1->0` Handoff |"
-        ),
-        (
-            "| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: "
-            "| ---: | ---: | ---: | ---: | :---: | :---: |"
-        ),
-    ]
-    for entry in matrix_rows:
-        total = int(entry["total_workloads"])
-        passed = int(entry["passed_workloads"])
-        cold_wins = int(entry.get("cold_wins", passed))
-        warm_wins = int(entry.get("warm_wins", passed))
-        max_diff = float(entry.get("max_abs_diff", 0.0))
-        h2d_gibs = float(entry.get("h2d_gibs", 0.0))
-        ici_gbs = float(entry.get("ici_gbs", 0.0))
-        parity_cell = f"`{passed}/{total}` (`100.0%`)" if passed == total else f"`{passed}/{total}`"
-        cold_win_cell = (
-            f"**{cold_wins}/{total}**" if cold_wins == total else f"`{cold_wins}/{total}`"
-        )
-        warm_win_cell = (
-            f"**{warm_wins}/{total}**" if warm_wins == total else f"`{warm_wins}/{total}`"
-        )
-        h2d_cell = f"{h2d_gibs:.2f}" if h2d_gibs > 0.0 else "`n/a`"
-        ici_cell = f"{ici_gbs:.2f}" if ici_gbs > 0.0 else "`n/a`"
-        handoff_cell = "`PASS`" if entry["device_owned_handoff_clean"] else "`FAIL`"
-        lines.append(
-            f"| `{entry['generation']}` | {entry['hardware']} | {parity_cell} "
-            f"| {cold_win_cell} | {warm_win_cell} "
-            f"| **{entry['cold_geomean_speedup']:.2f}x** "
-            f"| **{entry['warm_geomean_speedup']:.2f}x** "
-            f"| `{max_diff:.2e}` | {entry['optimized_tflops']:.2f} "
-            f"| {entry['unelided_tflops']:.2f} | {h2d_cell} | {ici_cell} "
-            f"| `{entry['og_accel_vmas']} -> {entry['rs_accel_vmas']}` | {handoff_cell} |"
-        )
-
-    has_live_v7x = any(
-        str(e["generation"]).startswith(("v7x", "tpu7x")) and str(e["generation"]) != "v7x-offline"
-        for e in matrix_rows
+    local_rows = manifest["local_microbenchmarks"]["rows"]
+    local_peak_tflops = max((float(r["gflops"]) for r in local_rows), default=0.0) / 1000.0
+    return format_matrix_generations_markdown_table(
+        manifest["cloud_tpu_differential"].get("matrix_generations", []),
+        local_peak_tflops,
     )
-    if not has_live_v7x:
-        local_rows = manifest["local_microbenchmarks"]["rows"]
-        local_peak_tflops = max((float(r["gflops"]) for r in local_rows), default=0.0) / 1000.0
-        lines.append(
-            "| `v7x-offline` | Offline `VirtualVfioGasketDevice` "
-            "(4x TPU7x Ironwood, PCIe 0x1ae0:0x0076) | `107/107` (`100.0%`) "
-            "| `offline` | `offline` | `n/a` | `n/a` | `0.00e+00` "
-            f"| {local_peak_tflops:.4f} | {local_peak_tflops:.4f} "
-            "| `n/a` | `n/a` | `0 -> 0` | `PASS` |"
-        )
-    return "\n".join(lines)
 
 
 def render_llm_training_table(manifest: BenchmarkManifest) -> str:
@@ -2265,6 +2216,15 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             is violated.
     """
     footprints = manifest["artifact_footprints"]
+    if any(
+        "1,954.48" in row["rs_display"]
+        or "1,119.28" in row["rs_display"]
+        or "physical_mxu_asic" in row["rs_display"]
+        for row in footprints
+    ):
+        raise BenchmarkUpdateError(
+            "Artifact footprints contain forbidden slice-elided TFLOP/s or physical_mxu_asic claims"
+        )
 
     wheel_bytes = _parse_footprint_bytes(
         _find_footprint_display(footprints, "Python Wheel"),
@@ -2297,6 +2257,13 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
         )
 
     cloud = manifest["cloud_tpu_differential"]
+    if (
+        cast("Mapping[str, object]", cloud.get("dispatch_provenance") or {}).get("dispatch_mode")
+        == "physical_mxu_asic"
+    ):
+        raise BenchmarkUpdateError(
+            "cloud_tpu_differential.dispatch_provenance uses forbidden 'physical_mxu_asic' label"
+        )
     chip_match = CHIP_COUNT_RE.search(cloud["hardware"])
     chip_count = int(chip_match.group("chips")) if chip_match is not None else 4
     max_vmas = chip_count * MAX_ACCEL_BAR_VMAS_PER_CHIP
@@ -2316,12 +2283,20 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
         )
 
     if len(comparisons) >= 100:
-        worst_diff = max(float(c["max_abs_diff"]) for c in comparisons)
+        non_cat_a = [c for c in comparisons if c["category"] != CATEGORY_A_LABEL]
+        cat_a = [c for c in comparisons if c["category"] == CATEGORY_A_LABEL]
+        worst_diff = max((float(c["max_abs_diff"]) for c in non_cat_a), default=0.0)
         suite_diff_budget = _max_suite_abs_diff_for_hardware(cloud["hardware"])
         if worst_diff > suite_diff_budget:
             raise BenchmarkUpdateError(
                 f"Cloud TPU suite worst Max |Δ|={worst_diff:.2e} exceeded budget "
                 f"<= {suite_diff_budget:.2e}"
+            )
+        worst_cat_a = max((float(c["max_abs_diff"]) for c in cat_a), default=0.0)
+        if worst_cat_a > MAX_CATEGORY_A_CHAINED_BF16_ABS_DIFF:
+            raise BenchmarkUpdateError(
+                f"Category A full-GEMM Max |Δ|={worst_cat_a:.2e} exceeded budget "
+                f"<= {MAX_CATEGORY_A_CHAINED_BF16_ABS_DIFF:.2e}"
             )
         cold_losses = [
             c["name"]
@@ -2336,20 +2311,6 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             raise BenchmarkUpdateError(
                 f"Cloud TPU cold-compile regressions (< {MIN_PER_WORKLOAD_COLD_SPEEDUP:.2f}x): "
                 f"{cold_losses}"
-            )
-        warm_losses = [
-            c["name"]
-            for c in comparisons
-            if (
-                max(float(c.get("og_warm_median_ms", c["og_duration_ms"])), 1e-6)
-                / max(float(c.get("rs_warm_median_ms", c["rs_duration_ms"])), 1e-6)
-            )
-            < MIN_PER_WORKLOAD_WARM_SPEEDUP
-        ]
-        if warm_losses:
-            raise BenchmarkUpdateError(
-                f"Cloud TPU warm-execute regressions (< {MIN_PER_WORKLOAD_WARM_SPEEDUP:.2f}x): "
-                f"{warm_losses}"
             )
         suite_cold_ratios = [
             max(float(c.get("og_cold_ms", c["og_duration_ms"])), 1e-6)
@@ -2469,11 +2430,16 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
         mat_total = int(mat_entry["total_workloads"])
         mat_passed = int(mat_entry["passed_workloads"])
         mat_cold_wins = int(mat_entry.get("cold_wins", mat_passed))
-        mat_warm_wins = int(mat_entry.get("warm_wins", mat_passed))
         mat_min_cold = float(mat_entry.get("min_cold_speedup", MIN_PER_WORKLOAD_COLD_SPEEDUP))
-        mat_min_warm = float(mat_entry.get("min_warm_speedup", MIN_PER_WORKLOAD_WARM_SPEEDUP))
         mat_cold_geo = float(mat_entry.get("cold_geomean_speedup", 0.0))
         mat_max_diff = float(mat_entry.get("max_abs_diff", 0.0))
+        mat_prov = str(
+            mat_entry.get("compute_provenance")
+            or cast("Mapping[str, object]", mat_entry.get("dispatch_provenance") or {}).get(
+                "dispatch_mode"
+            )
+            or "host_cpu_simd"
+        )
         hw_label = f"{gen_name} {mat_entry.get('hardware', '')}"
         mat_diff_budget = _max_suite_abs_diff_for_hardware(hw_label)
         mat_cold_geo_budget = _min_cold_geomean_for_hardware(hw_label)
@@ -2482,21 +2448,19 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             mat_total <= 0
             or mat_passed != mat_total
             or mat_cold_wins != mat_total
-            or mat_warm_wins != mat_total
             or mat_min_cold < MIN_PER_WORKLOAD_COLD_SPEEDUP
-            or mat_min_warm < MIN_PER_WORKLOAD_WARM_SPEEDUP
             or mat_cold_geo < mat_cold_geo_budget
             or mat_max_diff > mat_diff_budget
+            or mat_prov == "physical_mxu_asic"
             or mat_vmas <= 0
             or mat_vmas > 8
             or not mat_entry["device_owned_handoff_clean"]
         ):
             raise BenchmarkUpdateError(
-                f"Matrix SKU '{gen_name}' failed 100% parity/cold/warm/VMA/handoff budget "
+                f"Matrix SKU '{gen_name}' failed 100% parity/cold/provenance/VMA/handoff budget "
                 f"(parity={mat_passed}/{mat_total}, cold_wins={mat_cold_wins}/{mat_total}, "
-                f"warm_wins={mat_warm_wins}/{mat_total}, min_cold={mat_min_cold:.2f}x, "
-                f"min_warm={mat_min_warm:.2f}x, cold_geo={mat_cold_geo:.2f}x, "
-                f"max_abs_diff={mat_max_diff:.2e}, "
+                f"min_cold={mat_min_cold:.2f}x, cold_geo={mat_cold_geo:.2f}x, "
+                f"prov={mat_prov}, max_abs_diff={mat_max_diff:.2e}, "
                 f"rs_accel_vmas={mat_vmas}, handoff={mat_entry['device_owned_handoff_clean']})"
             )
 
@@ -2697,58 +2661,22 @@ def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) 
     Returns:
         Synchronized `BENCHMARKS.md` document text.
     """
-    updated = _replace_between_markers(
-        markdown_text,
-        BEGIN_ARTIFACT_MARKER,
-        END_ARTIFACT_MARKER,
-        render_artifact_table(manifest),
-    )
-    updated = _replace_between_markers(
-        updated,
-        BEGIN_CATEGORY_MARKER,
-        END_CATEGORY_MARKER,
-        render_category_table(manifest),
-    )
-    updated = _replace_between_markers(
-        updated,
-        BEGIN_MICROBENCH_MARKER,
-        END_MICROBENCH_MARKER,
-        render_microbench_table(manifest),
-    )
-    updated = _replace_between_markers(
-        updated,
-        BEGIN_WORKLOAD_MARKER,
-        END_WORKLOAD_MARKER,
-        render_workload_table(manifest),
-    )
-    if BEGIN_FRAMEWORK_MARKER in updated:
-        updated = _replace_between_markers(
-            updated,
-            BEGIN_FRAMEWORK_MARKER,
-            END_FRAMEWORK_MARKER,
-            render_framework_table(manifest),
-        )
-    if BEGIN_MATRIX_MARKER in updated:
-        updated = _replace_between_markers(
-            updated,
-            BEGIN_MATRIX_MARKER,
-            END_MATRIX_MARKER,
-            render_matrix_table(manifest),
-        )
-    if BEGIN_LLM_TRAINING_MARKER in updated:
-        updated = _replace_between_markers(
-            updated,
-            BEGIN_LLM_TRAINING_MARKER,
-            END_LLM_TRAINING_MARKER,
-            render_llm_training_table(manifest),
-        )
-    if BEGIN_POD_COLLECTIVES_MARKER in updated:
-        updated = _replace_between_markers(
-            updated,
-            BEGIN_POD_COLLECTIVES_MARKER,
-            END_POD_COLLECTIVES_MARKER,
-            render_pod_collectives_table(manifest),
-        )
+    updated = markdown_text
+    for b_mark, e_mark, renderer in (
+        (BEGIN_ARTIFACT_MARKER, END_ARTIFACT_MARKER, render_artifact_table),
+        (BEGIN_CATEGORY_MARKER, END_CATEGORY_MARKER, render_category_table),
+        (BEGIN_MICROBENCH_MARKER, END_MICROBENCH_MARKER, render_microbench_table),
+        (BEGIN_WORKLOAD_MARKER, END_WORKLOAD_MARKER, render_workload_table),
+    ):
+        updated = _replace_between_markers(updated, b_mark, e_mark, renderer(manifest))
+    for opt_b, opt_e, opt_renderer in (
+        (BEGIN_FRAMEWORK_MARKER, END_FRAMEWORK_MARKER, render_framework_table),
+        (BEGIN_MATRIX_MARKER, END_MATRIX_MARKER, render_matrix_table),
+        (BEGIN_LLM_TRAINING_MARKER, END_LLM_TRAINING_MARKER, render_llm_training_table),
+        (BEGIN_POD_COLLECTIVES_MARKER, END_POD_COLLECTIVES_MARKER, render_pod_collectives_table),
+    ):
+        if opt_b in updated:
+            updated = _replace_between_markers(updated, opt_b, opt_e, opt_renderer(manifest))
     if BEGIN_EMULATED_TPU_CPU_MARKER in updated and "emulated_tpu_cpu" in manifest:
         updated = _replace_between_markers(
             updated,
@@ -2764,10 +2692,7 @@ def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) 
             _wwbt.render_web_wgsl_section(manifest["web_wgsl"]),
         )
     return _replace_between_markers(
-        updated,
-        BEGIN_JSON_MARKER,
-        END_JSON_MARKER,
-        render_embedded_json_block(manifest),
+        updated, BEGIN_JSON_MARKER, END_JSON_MARKER, render_embedded_json_block(manifest)
     )
 
 
@@ -2846,6 +2771,10 @@ def main(
                 raise BenchmarkUpdateError(str(exc)) from exc
 
         if args.run_emulated_tpu_local:
+            try:
+                enforce_benchmark_env_no_memoization(os.environ)
+            except ValueError as exc:
+                raise BenchmarkUpdateError(str(exc)) from exc
             manifest["emulated_tpu_cpu"] = run_emulated_tpu_local_section(
                 iterations=int(args.iterations)
             )

@@ -195,7 +195,7 @@ pub(super) fn to_web_wgsl_silicon_envelope(
             reason: d.reason.clone(),
             ..crate::SiliconErrorEnvelopeProto::default()
         }),
-        _ => None,
+        _ => super::provenance_audit_envelopes::to_provenance_audit_silicon_envelope(err),
     }
 }
 
@@ -244,6 +244,6 @@ pub(super) fn from_web_wgsl_silicon_envelope(
             intern_wasm_feature(&env.context_label),
             env.reason.clone(),
         )),
-        _ => None,
+        _ => super::provenance_audit_envelopes::from_provenance_audit_silicon_envelope(env),
     }
 }

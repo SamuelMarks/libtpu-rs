@@ -48,10 +48,16 @@ pub struct DiscoveredPciTpuDevice {
     pub bar0_mmap_offset: u64,
     /// BAR2 HBM/DeepSea CSR physical base address parsed from `/sys/bus/pci/devices/<bdf>/resource` (`0` if unavailable).
     pub bar2_phys_addr: u64,
-    /// BAR2 HBM/VMEM aperture byte size parsed from `resource`.
+    /// BAR2 HBM/VMEM aperture byte size parsed from `resource` (`0` on `v5e`/`v5p`/`v6e` VFIO).
     pub bar2_size: u64,
     /// Gasket `mmap` cookie offset in bytes for BAR2 (`0x1000_0000` default, parsed from `bar_offsets`).
     pub bar2_mmap_offset: u64,
+    /// BAR4 64-bit HIB/PCIe management physical base address parsed from `resource` (`16 MiB` on `v5e`/`v5p`/`v6e`).
+    pub bar4_phys_addr: u64,
+    /// BAR4 64-bit HIB/PCIe management aperture byte size parsed from `resource` (`0` on `v4` Gasket).
+    pub bar4_size: u64,
+    /// Optional `mmap` cookie offset in bytes for BAR4 (`0x4000_0000` default when unprobed by `VFIO`).
+    pub bar4_mmap_offset: u64,
     /// Kernel driver version string parsed from `/sys/class/accel/accel*/driver_version`.
     pub driver_version: String,
     /// Hardware chip model string parsed from `/sys/class/accel/accel*/chip_model`.
@@ -250,20 +256,22 @@ impl PciDeviceEnumerator {
         (driver_version, chip_model, is_device_owned)
     }
 
-    /// Probes BAR0/BAR2 physical base addresses, sizes, and `mmap` offsets for a `sysfs` slot.
+    /// Probes BAR0/BAR2/BAR4 physical base addresses, sizes, and `mmap` offsets for a `sysfs` slot.
     ///
     /// # Arguments
     ///
     /// * `pci_slot_path` - Path to `/sys/bus/pci/devices/<bdf>`.
     /// * `accel_dir` - Path to `/sys/class/accel/accel<idx>`.
     /// * `generation` - Detected [`TpuGeneration`].
+    #[allow(clippy::type_complexity)]
     fn probe_slot_bar_geometry(
         pci_slot_path: &std::path::Path,
         accel_dir: &std::path::Path,
         generation: TpuGeneration,
-    ) -> (u64, u64, u64, u64, u64, u64) {
+    ) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
         let resource_text =
             std::fs::read_to_string(pci_slot_path.join("resource")).unwrap_or_default();
+        let has_pci_resource_table = resource_text.lines().count() >= 5;
         let bar0_range = Self::parse_sysfs_resource_bar_range(&resource_text, 0);
         let bar0_phys_addr = bar0_range.map_or(0, |(start, _)| start);
         let bar0_size = bar0_range
@@ -277,12 +285,22 @@ impl PciDeviceEnumerator {
         let bar2_range = Self::parse_sysfs_resource_bar_range(&resource_text, 2);
         let bar2_phys_addr = bar2_range.map_or(0, |(start, _)| start);
         let bar2_size = bar2_range.map_or_else(
-            || generation.hbm_capacity_bytes_per_chip().0 as u64,
+            || {
+                if has_pci_resource_table {
+                    0
+                } else {
+                    generation.hbm_capacity_bytes_per_chip().0 as u64
+                }
+            },
             |(_, sz)| sz,
         );
+        let bar4_range = Self::parse_sysfs_resource_bar_range(&resource_text, 4);
+        let bar4_phys_addr = bar4_range.map_or(0, |(start, _)| start);
+        let bar4_size = bar4_range.map_or(0, |(_, sz)| sz);
         let bar_offsets_text =
             std::fs::read_to_string(accel_dir.join("bar_offsets")).unwrap_or_default();
         let (bar0_mmap_offset, bar2_mmap_offset) = Self::parse_accel_bar_offsets(&bar_offsets_text);
+        let bar4_mmap_offset = 0x4000_0000_u64;
         (
             bar0_phys_addr,
             bar0_size,
@@ -290,6 +308,9 @@ impl PciDeviceEnumerator {
             bar2_phys_addr,
             bar2_size,
             bar2_mmap_offset,
+            bar4_phys_addr,
+            bar4_size,
+            bar4_mmap_offset,
         )
     }
 
@@ -407,6 +428,9 @@ impl PciDeviceEnumerator {
                 bar2_phys_addr,
                 bar2_size,
                 bar2_mmap_offset,
+                bar4_phys_addr,
+                bar4_size,
+                bar4_mmap_offset,
             ) = Self::probe_slot_bar_geometry(&path, &accel_dir, generation);
             let (driver_version, chip_model, is_device_owned) =
                 Self::read_accel_sysfs_metadata(&accel_dir, generation);
@@ -427,6 +451,9 @@ impl PciDeviceEnumerator {
                 bar2_phys_addr,
                 bar2_size,
                 bar2_mmap_offset,
+                bar4_phys_addr,
+                bar4_size,
+                bar4_mmap_offset,
                 driver_version,
                 chip_model,
                 is_device_owned,
@@ -1543,6 +1570,52 @@ mod tests {
             Err(LibTpuError::BareMetalPcieSwitchP2pError(_))
         ));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// Verifies `PciDeviceEnumerator::scan_sysfs` against the exact `v6e` (`0x1ae0:0x006f`)
+    /// `vfio-pci` multi-line `resource` layout (`BAR0` `4 GiB`, `BAR2` `0` B, `BAR4` `16 MiB`, §7.1).
+    #[test]
+    fn test_v6e_vfio_bar0_4gib_bar2_zero_bar4_16mib_sysfs_resource() -> LibTpuResult<()> {
+        let tmp = std::env::temp_dir().join(format!("libtpu_pci_v6e_bar4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pci_dir = tmp.join("pci");
+        let dev_dir = tmp.join("dev");
+        let slot = pci_dir.join("0000:00:04.0");
+        std::fs::create_dir_all(slot.join("vfio-dev"))
+            .and_then(|()| std::fs::create_dir_all(dev_dir.join("vfio")))
+            .map_err(|e| LibTpuError::HardwareIoError {
+                operation: "mkdir",
+                errno: 1,
+                message: e.to_string(),
+            })?;
+        let _ = std::fs::write(slot.join("vendor"), "0x1ae0\n");
+        let _ = std::fs::write(slot.join("device"), "0x006f\n");
+        let _ = std::fs::write(slot.join("iommu_group"), "0\n");
+        let _ = std::fs::write(
+            slot.join("resource"),
+            "0x0000021000000000 0x00000210ffffffff 0x0014220c\n\
+             0x0000000000000000 0x0000000000000000 0x00000000\n\
+             0x0000000000000000 0x0000000000000000 0x00000000\n\
+             0x0000000000000000 0x0000000000000000 0x00000000\n\
+             0x0000021100000000 0x0000021100ffffff 0x00140204\n\
+             0x0000000000000000 0x0000000000000000 0x00000000\n",
+        );
+        let found = PciDeviceEnumerator::scan_sysfs(&pci_dir, &dev_dir);
+        assert_eq!(found.len(), 1);
+        let first = found
+            .first()
+            .ok_or(LibTpuError::DeviceNotFound { device_id: 0 })?;
+        assert_eq!(first.generation, TpuGeneration::V6e);
+        assert_eq!(first.driver_mode, KernelDriverMode::Vfio);
+        assert_eq!(first.bar0_phys_addr, 0x0210_0000_0000);
+        assert_eq!(first.bar0_size, 4 * 1024 * 1024 * 1024);
+        assert_eq!(first.bar2_phys_addr, 0);
+        assert_eq!(first.bar2_size, 0);
+        assert_eq!(first.bar4_phys_addr, 0x0211_0000_0000);
+        assert_eq!(first.bar4_size, 16 * 1024 * 1024);
+        assert_eq!(first.bar4_mmap_offset, 0x4000_0000);
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }

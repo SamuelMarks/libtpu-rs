@@ -11,6 +11,9 @@ mod codes_projections_tests;
 /// Unit tests covering post-`v0.0.54` error variants, payloads, and `SiliconErrorEnvelopeProto` encoding.
 ///
 mod post_v054_error_tests;
+/// Unit tests covering strict hardware provenance, `dot_general` contract, and anti-emulation gate variants.
+///
+mod provenance_audit_error_tests;
 /// Unit tests covering `WebGPU`, `WGSL`, and `WebAssembly` error variants and envelope payloads.
 ///
 mod web_wgsl_error_tests;

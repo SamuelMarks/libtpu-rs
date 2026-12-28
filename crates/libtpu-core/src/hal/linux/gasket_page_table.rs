@@ -421,14 +421,18 @@ pub struct PhysicalChipHandle {
     pub fd: crate::types::FileDescriptor,
     /// Kernel driver mode (`Gasket` or `Vfio`).
     pub mode: KernelDriverMode,
-    /// Optional `mmap`-backed BAR0 CSR aperture (`MappedBarAperture`).
+    /// Optional `mmap`-backed BAR0 CSR aperture (`MappedBarAperture`; `4 GiB` GCSR/HBM on `v5e`/`v5p`/`v6e`, `64 MiB` on `v4`).
     pub bar0_aperture: Option<MappedBarAperture>,
-    /// Optional `mmap`-backed BAR2 HBM/DeepSea CSR aperture (`MappedBarAperture`).
+    /// Optional `mmap`-backed BAR2 HBM/DeepSea CSR aperture (`MappedBarAperture`; `2 GiB` on `v4`, `None` on `v5e`/`v5p`/`v6e`).
     pub bar2_aperture: Option<MappedBarAperture>,
+    /// Optional `mmap`-backed BAR4 HIB/PCIe management aperture (`MappedBarAperture`; `16 MiB` on `v5e`/`v5p`/`v6e`).
+    pub bar4_aperture: Option<MappedBarAperture>,
     /// Physical BAR0 base address parsed from `/sys/bus/pci/devices/<bdf>/resource`.
     pub bar0_phys_addr: u64,
     /// Physical BAR2 base address parsed from `/sys/bus/pci/devices/<bdf>/resource`.
     pub bar2_phys_addr: u64,
+    /// Physical BAR4 base address parsed from `/sys/bus/pci/devices/<bdf>/resource`.
+    pub bar4_phys_addr: u64,
     /// Host NUMA socket index parsed from `/sys/bus/pci/devices/<bdf>/numa_node` (`0` default).
     pub numa_node: i32,
     /// Linux IOMMU group ID parsed from `/sys/bus/pci/devices/<bdf>/iommu_group`.
@@ -509,12 +513,18 @@ pub struct LinuxDeviceHal {
     pub bar0_aperture: parking_lot::Mutex<Option<MappedBarAperture>>,
     /// Optional real `mmap`-backed BAR2 HBM/VMEM [`super::MappedBarAperture`].
     pub bar2_aperture: parking_lot::Mutex<Option<MappedBarAperture>>,
+    /// Optional real `mmap`-backed BAR4 `16 MiB` HIB/PCIe [`super::MappedBarAperture`] (`v5e`/`v5p`/`v6e`).
+    pub bar4_aperture: parking_lot::Mutex<Option<MappedBarAperture>>,
     /// Per-device physical chip handles (`(DeviceId, fd, mode, BAR0, BAR2, claimed_path)`).
     pub chip_handles: parking_lot::Mutex<BTreeMap<DeviceId, PhysicalChipHandle>>,
     /// Whether gated opt-in physical ASIC `TensorCore`/DMA submission (`--xla_tpu_hw_dispatch=true`) is enabled.
     pub hw_dispatch_enabled: bool,
     /// Tri-state hardware dispatch policy (`ForceDisable`, `Auto`, or `ForceEnable`).
     pub hw_dispatch_mode: crate::config::HardwareDispatchMode,
+    /// Configured execution target mode (`PhysicalSiliconStrict`, `PhysicalSiliconOrOfflineEmulator`, `PciAttachedHostCpu`, or `VirtualEmulatorOnly`).
+    pub execution_target_mode: crate::config::TpuExecutionTargetMode,
+    /// Configured pure-lineage output memoization policy (`Disabled` by default).
+    pub output_memoization_policy: crate::types::OutputMemoizationPolicy,
     /// Timeout budget in milliseconds for gated physical ASIC `TensorCore` completion polling.
     pub hw_dispatch_timeout_ms: u64,
     /// Optional explicit emulated HBM capacity quota (`--xla_tpu_emulated_hbm_limit_mib=<MiB>`).

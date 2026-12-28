@@ -1,0 +1,1 @@
+{"workload": "scalar_add", "device_count": 4, "device_kind": "TPU v5 lite", "serialized_bytes": 73635}

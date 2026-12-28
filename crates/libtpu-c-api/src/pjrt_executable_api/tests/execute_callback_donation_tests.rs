@@ -140,6 +140,7 @@ fn test_pjrt_executable_host_callbacks_spmd_and_tuple_optimized_hlo() {
         }
     }
 
+    let _compiler_lock = crate::TEST_GLOBAL_COMPILER_LOCK.lock();
     // SAFETY: All FFI structures and pointers are stack/heap-allocated with valid sizes and lifetimes.
     unsafe {
         free_vec_chunk_deleter(ptr::null_mut(), ptr::null_mut());
@@ -471,7 +472,13 @@ func.return %arg0, %rec : tensor<4xf32>, tensor<4xf32>
             device_complete_events: ptr::null_mut(),
             execute_device: ptr::null_mut(),
         };
-        assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(two_dev_exec).cast()).is_null());
+        let two_err = PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(two_dev_exec).cast());
+        assert!(
+            two_err.is_null(),
+            "two_dev_exec failed (devices={}): {:?}",
+            cli_ref.device_ptrs.len(),
+            (*two_err).error
+        );
         for row in [&mut o0, &mut o1] {
             for b in row {
                 crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(*b);

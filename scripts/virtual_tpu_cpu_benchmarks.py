@@ -38,6 +38,7 @@ import libtpu  # noqa: E402
 from libtpu import _cli_env  # noqa: E402
 from libtpu.sdk import diagnostics  # noqa: E402
 from scripts import _virtual_tpu_workloads as vtw  # noqa: E402
+from scripts._benchmark_integrity import enforce_benchmark_env_no_memoization  # noqa: E402
 from scripts._virtual_tpu_workloads import (  # noqa: E402
     BackendTimingSample,
     BugCatcherResult,
@@ -128,6 +129,7 @@ def build_isolated_child_env(
         Isolated child environment dictionary.
     """
     src = dict(base_env if base_env is not None else os.environ)
+    enforce_benchmark_env_no_memoization(src)
     tpu_keys = (
         "TPU_LIBRARY_PATH",
         "PJRT_TPU_LIBRARY_PATH",
@@ -166,16 +168,7 @@ def build_isolated_child_env(
         host_isa=host_isa,
         base_env={},
     )
-    init_flags = exports.get("LIBTPU_INIT_ARGS", "")
-    unelided_flags = " ".join(
-        tok
-        for tok in (
-            init_flags,
-            "--xla_tpu_disable_dead_output_elision=true",
-        )
-        if tok
-    )
-    exports["LIBTPU_INIT_ARGS"] = unelided_flags
+    enforce_benchmark_env_no_memoization(exports, require_unelided=True)
     src.update(exports)
     return src
 

@@ -295,6 +295,39 @@ fn test_phase4_final_branch_completion_sweep() {
         ))
         .is_ok()
     );
+    let t_dyn_2d = MlirType::RankedTensor(RankedTensorType {
+        dims: vec![DimensionSize::Dynamic, DimensionSize::Static(2)],
+        element_type: ElementType::F32,
+        encoding: None,
+        layout: None,
+    });
+    let mut ok_dyn_dot = BTreeMap::new();
+    ok_dyn_dot.insert(
+        String::from("dot_dimension_numbers"),
+        MlirAttribute::DotDimensionNumbers(DotDimensionNumbersAttr {
+            lhs_batching_dimensions: vec![0],
+            rhs_batching_dimensions: vec![0],
+            lhs_contracting_dimensions: vec![1],
+            rhs_contracting_dimensions: vec![1],
+        }),
+    );
+    assert!(
+        verify_operation_static_and_dynamic_types(&mk_v(
+            DialectKind::StableHlo,
+            "dot_general",
+            AstOpKind::HardwareOp(TpuOpCode::DotGeneralF32),
+            2,
+            vec![t_dyn_2d.clone(), t_dyn_2d],
+            vec![MlirType::RankedTensor(RankedTensorType {
+                dims: vec![DimensionSize::Dynamic],
+                element_type: ElementType::F32,
+                encoding: None,
+                layout: None,
+            })],
+            ok_dyn_dot
+        ))
+        .is_ok()
+    );
 
     // reshape: valid static volumes & empty inputs
     assert!(

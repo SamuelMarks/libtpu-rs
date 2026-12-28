@@ -3,121 +3,1906 @@
   "workloads": [
     {
       "workload": "scalar_add",
-      "event_count": 894,
-      "mmio_jsonl_sha256": "40bcdb3945fc199237861f83f8775808a4d373210875c8265c3d040b221fec95",
-      "serialized_executable_bytes": 1512,
-      "serialized_executable_sha256": "ed22bea25a4d2f9f86582dcefd4bbf4b76d49cec98d8ff7693ced8408e3d1ea8",
-      "imem_code_bytes": 0,
-      "imem_code_sha256": "",
+      "trace_event_count": 1062,
+      "transition_count": 1060,
+      "serialized_executable_bytes": 73635,
+      "serialized_executable_sha256": "53516677c20788fab74d5b752eb1ff4fc54a1d27bad4a6a78d54328231d15903",
+      "imem_code_bytes": 52736,
+      "imem_code_sha256": "3fd95292e2d953328a944fa9a8e9e3a60acd74726dafb7b625dc8f2715ffd2e5",
       "cmem_data_bytes": 0,
       "cmem_data_sha256": "",
+      "dma_arena_snapshot_count": 36,
+      "dma_arenas": [
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x489c23bff940d897",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2014,
+          "fnv1a64_hex": "0x3953f210ea08e57a",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x6097329e6f2993cb",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2163,
+          "fnv1a64_hex": "0xbe3cba5c455931a4",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 1012,
+          "fnv1a64_hex": "0xf2f32356c56d8acc",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 1367,
+          "fnv1a64_hex": "0x503837e8a078d803",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 653,
+          "fnv1a64_hex": "0xa2ecc68c3dc527c4",
+          "head_hex": "00546b25000000002b0000000000000029000000000000002800000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 670,
+          "fnv1a64_hex": "0xe3c36d9cc81c2646",
+          "head_hex": "00446b25000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 1007,
+          "fnv1a64_hex": "0x4b9fa6b2a7e8ec4d",
+          "head_hex": "00000000000000001fa4000000000000d87fe725000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 540,
+          "fnv1a64_hex": "0x6850088b60c412dd",
+          "head_hex": "00346b2500000000230000000000000021000000000000002000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 1350,
+          "fnv1a64_hex": "0x21db658244640908",
+          "head_hex": "0000000000000000d08fe725000000001800000000000000b070f3d9af7f0000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 1043,
+          "fnv1a64_hex": "0xe1cf3b84c02258a7",
+          "head_hex": "0000000000000000a09fe725000000003ba4000000000000809fe72500000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 540,
+          "fnv1a64_hex": "0x6850088b60c412dd",
+          "head_hex": "00346b2500000000230000000000000021000000000000002000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 1355,
+          "fnv1a64_hex": "0x98e314e0f99fcf8d",
+          "head_hex": "00000000000000006e04000000000000a8afe7250000000044a4000000000000"
+        }
+      ],
       "metadata": {
         "workload": "scalar_add",
         "device_count": 4,
         "device_kind": "TPU v5 lite",
-        "serialized_bytes": 1512
+        "serialized_bytes": 73635
       }
     },
     {
       "workload": "vector_add_f32",
-      "event_count": 902,
-      "mmio_jsonl_sha256": "9b4a7dba55a26fefc7ff1621780c139caedbb4f0f3437e5e5fc466be597cfb1f",
-      "serialized_executable_bytes": 1744,
-      "serialized_executable_sha256": "9669cdc9a5148316c6e034e7955b68776431fe516301655b5a40910ed4d67a24",
-      "imem_code_bytes": 0,
-      "imem_code_sha256": "",
+      "trace_event_count": 1049,
+      "transition_count": 1043,
+      "serialized_executable_bytes": 75084,
+      "serialized_executable_sha256": "d362f06655a7923eab996559ecfde5755972c674fe1df72e0e4049faba9f957c",
+      "imem_code_bytes": 53248,
+      "imem_code_sha256": "f8947bb4382ef4f3751eec0920307b1db95641cce7225f656f26559dd9944c4f",
       "cmem_data_bytes": 0,
       "cmem_data_sha256": "",
+      "dma_arena_snapshot_count": 36,
+      "dma_arenas": [
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x6097329e6f2993cb",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2014,
+          "fnv1a64_hex": "0xac9bbf4a107b5ada",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x489c23bff940d897",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x489c23bff940d897",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2104,
+          "fnv1a64_hex": "0x2e947ffb00c38262",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x489c23bff940d897",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 778,
+          "fnv1a64_hex": "0xd1249230cfaa0479",
+          "head_hex": "00747b3500000000230000000000000021000000000000002000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 817,
+          "fnv1a64_hex": "0xde0201ced5b81023",
+          "head_hex": "00847b35000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 817,
+          "fnv1a64_hex": "0xde0201ced5b81023",
+          "head_hex": "00847b35000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 4,
+          "fnv1a64_hex": "0x7736a533e0024a15",
+          "head_hex": "00f0043701000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 817,
+          "fnv1a64_hex": "0x8a0b16265c471ae8",
+          "head_hex": "00647b3500000000270000000000000025000000000000002400000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
       "metadata": {
         "workload": "vector_add_f32",
         "device_count": 4,
         "device_kind": "TPU v5 lite",
-        "serialized_bytes": 1744
+        "serialized_bytes": 75084
       }
     },
     {
       "workload": "matmul_128x128_bf16",
-      "event_count": 902,
-      "mmio_jsonl_sha256": "3b6e41b8e8095570ec5d35f71aee9d7a8d083f96d4a9b0874c39c06a965f1221",
-      "serialized_executable_bytes": 3436,
-      "serialized_executable_sha256": "03f669555a188b2abef6b07623348b417430817f45e9cfa2f5d973d7e4324793",
-      "imem_code_bytes": 0,
-      "imem_code_sha256": "",
+      "trace_event_count": 1058,
+      "transition_count": 1049,
+      "serialized_executable_bytes": 84718,
+      "serialized_executable_sha256": "345806d84b72f85f8b53ea84982c8c61f5654a9774e3e993eed0a25c013d6b30",
+      "imem_code_bytes": 56832,
+      "imem_code_sha256": "a27e157af701c41c5740ab83b1ee18173d1c949a0a58699fa36bb24d4b14473e",
       "cmem_data_bytes": 0,
       "cmem_data_sha256": "",
+      "dma_arena_snapshot_count": 36,
+      "dma_arenas": [
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x489c23bff940d897",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x489c23bff940d897",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2020,
+          "fnv1a64_hex": "0xc0c21bbe2d01bcfe",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2104,
+          "fnv1a64_hex": "0x550303b4d1158c08",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 692,
+          "fnv1a64_hex": "0x81ee7e3db04f1d50",
+          "head_hex": "00249025000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 837,
+          "fnv1a64_hex": "0x23563ad04f6ad020",
+          "head_hex": "0004902500000000270000000000000025000000000000002400000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 692,
+          "fnv1a64_hex": "0x81ee7e3db04f1d50",
+          "head_hex": "00249025000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x261ffc182774742e",
+          "head_hex": "00e0f92600000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 692,
+          "fnv1a64_hex": "0x81ee7e3db04f1d50",
+          "head_hex": "00249025000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
       "metadata": {
         "workload": "matmul_128x128_bf16",
         "device_count": 4,
         "device_kind": "TPU v5 lite",
-        "serialized_bytes": 3436
+        "serialized_bytes": 84718
       }
     },
     {
       "workload": "matmul_256x256_bf16",
-      "event_count": 902,
-      "mmio_jsonl_sha256": "505b8eeb1110bbb14ad4edd743fab950ca273a4dc74b16fa8c6691ffa8aad1ff",
-      "serialized_executable_bytes": 3437,
-      "serialized_executable_sha256": "333b704c3d247f563274f8ef6240c31a8179d8e9c8bac3b159f3d90ca4f3deb1",
-      "imem_code_bytes": 0,
-      "imem_code_sha256": "",
+      "trace_event_count": 1060,
+      "transition_count": 1055,
+      "serialized_executable_bytes": 99058,
+      "serialized_executable_sha256": "862b22e270ffb368e2b0c9b6ba25c2648b3a78e043a609898b342da401870fcb",
+      "imem_code_bytes": 71168,
+      "imem_code_sha256": "ce707ed9cfb92df203aef0e53259059891ea950e7c3a125d6503d88c8a461fbf",
       "cmem_data_bytes": 0,
       "cmem_data_sha256": "",
+      "dma_arena_snapshot_count": 36,
+      "dma_arenas": [
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xa98bf816e76d7c63",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2019,
+          "fnv1a64_hex": "0x5bc8b5c0f4c6f3ed",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x13fcc2aa510650c1",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2103,
+          "fnv1a64_hex": "0x23086565a43e6a8d",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xa98bf816e76d7c63",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 868,
+          "fnv1a64_hex": "0x43f3d97e2b66fac1",
+          "head_hex": "00057926684f4d0e0080808080808080ff057926684f4d0e0080808080808080"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 868,
+          "fnv1a64_hex": "0x43f3d97e2b66fac1",
+          "head_hex": "00057926684f4d0e0080808080808080ff057926684f4d0e0080808080808080"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 868,
+          "fnv1a64_hex": "0x43f3d97e2b66fac1",
+          "head_hex": "00057926684f4d0e0080808080808080ff057926684f4d0e0080808080808080"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 4,
+          "fnv1a64_hex": "0x2ee9338c7b118164",
+          "head_hex": "00f0ba4201000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 868,
+          "fnv1a64_hex": "0x43f3d97e2b66fac1",
+          "head_hex": "00057926684f4d0e0080808080808080ff057926684f4d0e0080808080808080"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
       "metadata": {
         "workload": "matmul_256x256_bf16",
         "device_count": 4,
         "device_kind": "TPU v5 lite",
-        "serialized_bytes": 3437
+        "serialized_bytes": 99058
       }
     },
     {
       "workload": "h2d_d2h_dma_4mib",
-      "event_count": 893,
-      "mmio_jsonl_sha256": "d05c06213c444d5effd68e8be25b58e2df427f3d00daa0caedc3758f74665f6b",
-      "serialized_executable_bytes": 2460,
-      "serialized_executable_sha256": "06ce6fe069aaeb33b368eafdc28c810a714f92c20edeea634a4e0939328de090",
-      "imem_code_bytes": 0,
-      "imem_code_sha256": "",
+      "trace_event_count": 1057,
+      "transition_count": 1048,
+      "serialized_executable_bytes": 111779,
+      "serialized_executable_sha256": "f81773226f1d1fce8e1156ecf2b44a15e4b606551cddbeb6380075e6b2b10bbe",
+      "imem_code_bytes": 87552,
+      "imem_code_sha256": "1930cbe505a2046e2be2903d09a4d7fbcdb3a3d5499d48037270bb2f28185ff8",
       "cmem_data_bytes": 0,
       "cmem_data_sha256": "",
+      "dma_arena_snapshot_count": 36,
+      "dma_arenas": [
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x489c23bff940d897",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2019,
+          "fnv1a64_hex": "0x60f4549bdfe4c6e3",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2103,
+          "fnv1a64_hex": "0x4bc670c2c3a0c60b",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 802,
+          "fnv1a64_hex": "0xbe988d6ba37c60f3",
+          "head_hex": "00e42c13000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 802,
+          "fnv1a64_hex": "0xbe988d6ba37c60f3",
+          "head_hex": "00e42c13000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 772,
+          "fnv1a64_hex": "0x09e0e564f14805fb",
+          "head_hex": "00d42c1300000000230000000000000021000000000000002000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 830,
+          "fnv1a64_hex": "0x8b46973b4d3522fc",
+          "head_hex": "00c42c1300000000270000000000000025000000000000002400000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 4,
+          "fnv1a64_hex": "0x66ec5a88cf6ee935",
+          "head_hex": "00b0b51401000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
       "metadata": {
         "workload": "h2d_d2h_dma_4mib",
         "device_count": 4,
         "device_kind": "TPU v5 lite",
-        "serialized_bytes": 2460
+        "serialized_bytes": 111779
       }
     },
     {
       "workload": "sparsecore_gather_adagrad",
-      "event_count": 918,
-      "mmio_jsonl_sha256": "3b4162b76b2665c6aec8d4807acde77eaa401086d0574ef337ce499347fa43bf",
-      "serialized_executable_bytes": 22304,
-      "serialized_executable_sha256": "b932c7b5573d643701b67d67d5c9a0522d514159faae01b4522ff7358ee71477",
-      "imem_code_bytes": 0,
-      "imem_code_sha256": "",
+      "trace_event_count": 1079,
+      "transition_count": 1072,
+      "serialized_executable_bytes": 393122,
+      "serialized_executable_sha256": "a87a3b7bc21ce1e25490e6303c22b55a74171e0a86cdebb9258c30210d83f59f",
+      "imem_code_bytes": 312320,
+      "imem_code_sha256": "3bda4e3a4dd29076c3ccf7e3688e300cc515c01c3fb421e695a399dfcee8f2bb",
       "cmem_data_bytes": 0,
       "cmem_data_sha256": "",
+      "dma_arena_snapshot_count": 36,
+      "dma_arenas": [
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x6097329e6f2993cb",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2014,
+          "fnv1a64_hex": "0x718b870efb3707ba",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2104,
+          "fnv1a64_hex": "0x584299d2939de251",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x6097329e6f2993cb",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x6097329e6f2993cb",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 987,
+          "fnv1a64_hex": "0x888dfe61ad8db943",
+          "head_hex": "00648337000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 987,
+          "fnv1a64_hex": "0x888dfe61ad8db943",
+          "head_hex": "00648337000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 987,
+          "fnv1a64_hex": "0x888dfe61ad8db943",
+          "head_hex": "00648337000000002f000000000000002d000000000000002c00000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 782,
+          "fnv1a64_hex": "0x1518f3f3b1a5c19a",
+          "head_hex": "00748337000000002b0000000000000029000000000000002800000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 4,
+          "fnv1a64_hex": "0x609786b2afda1f75",
+          "head_hex": "00b00a3901000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
       "metadata": {
         "workload": "sparsecore_gather_adagrad",
         "device_count": 4,
         "device_kind": "TPU v5 lite",
-        "serialized_bytes": 22304
+        "serialized_bytes": 393122
       }
     },
     {
       "workload": "4_chip_all_reduce",
-      "event_count": 925,
-      "mmio_jsonl_sha256": "65c6df7818ed74e82ba2f7033b05644b1159f2bd672b980158377396948fee75",
-      "serialized_executable_bytes": 2150,
-      "serialized_executable_sha256": "94e87b4aa46ec590071f0c53e2469ef4a1092277b67086642972f9d86aa3a24b",
-      "imem_code_bytes": 0,
-      "imem_code_sha256": "",
-      "cmem_data_bytes": 0,
-      "cmem_data_sha256": "",
+      "trace_event_count": 1073,
+      "transition_count": 1065,
+      "serialized_executable_bytes": 101488,
+      "serialized_executable_sha256": "9d3c6b65a8987b67c6eca2285a90f245aa45bbc4178a3a26c535bf395a166c02",
+      "imem_code_bytes": 75264,
+      "imem_code_sha256": "d541c3e802bf08c7969fae95375a3af365ae03f411dfaa81f07069cc2c097634",
+      "cmem_data_bytes": 512,
+      "cmem_data_sha256": "984bb7b16601bbe0e0522de72a37ce069836ba17ebc4bd6b0f79cdeb7b6478a3",
+      "dma_arena_snapshot_count": 36,
+      "dma_arenas": [
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x5785b21e8b29280d",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0xe72b7e11b940867f",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2020,
+          "fnv1a64_hex": "0x7d0be87d34e0735e",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 2104,
+          "fnv1a64_hex": "0x0d8700ee3a0f49a5",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x13fcc2aa510650c1",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x0",
+          "size_bytes": 32768,
+          "nonzero_bytes": 150,
+          "fnv1a64_hex": "0x4f17c9ae697af259",
+          "head_hex": "0000000011000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x8000",
+          "size_bytes": 8192,
+          "nonzero_bytes": 143,
+          "fnv1a64_hex": "0xe887f416d210a9cc",
+          "head_hex": "0000000000000000ffffffffffffffff01000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xa000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x7b895d94c514d314",
+          "head_hex": "0f0000000f000000010000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xff000000",
+          "size_bytes": 4294967296,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef00000",
+          "size_bytes": 524288,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0x1ff000000",
+          "size_bytes": 268435456,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 607,
+          "fnv1a64_hex": "0x64a62785a06fe7de",
+          "head_hex": "00807b354a585c086480808080808038ff807b354a585c086480808080808038"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 352,
+          "fnv1a64_hex": "0x40bc4658a120ef5a",
+          "head_hex": "000c802400000000020000000000000000000000000000000100000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 352,
+          "fnv1a64_hex": "0x40bc4658a120ef5a",
+          "head_hex": "000c802400000000020000000000000000000000000000000100000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 1745,
+          "fnv1a64_hex": "0xb58f9a168af874d0",
+          "head_hex": "0a4120706c616365686f6c646572206f7020746f20726563656976652076616c"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xb000",
+          "size_bytes": 1048576,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xeb05052ea5b62325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 3,
+          "fnv1a64_hex": "0x4f3f293af909e2cb",
+          "head_hex": "0040792500000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "iova_hex": "0xfef80000",
+          "size_bytes": 4096,
+          "nonzero_bytes": 0,
+          "fnv1a64_hex": "0xb93a0c83ce3b6325",
+          "head_hex": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
       "metadata": {
         "workload": "4_chip_all_reduce",
         "device_count": 4,
         "device_kind": "TPU v5 lite",
-        "serialized_bytes": 2150
+        "serialized_bytes": 101488
       }
     }
   ]

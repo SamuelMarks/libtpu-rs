@@ -180,6 +180,7 @@ pub fn eval_dot_general_nd_tiled(
     rhs_sh: &Shape,
     attrs: &InstructionAttrs,
 ) -> Vec<u8> {
+    record_host_gemm_invocation();
     let l_batch = &attrs.dot_lhs_batch_dims;
     let r_batch = &attrs.dot_rhs_batch_dims;
     let l_cont = &attrs.dot_lhs_contracting_dims;
@@ -277,6 +278,7 @@ pub fn eval_dot_general_bytes_fast(
     b1: &[u8],
     attrs: &InstructionAttrs,
 ) -> Option<Vec<u8>> {
+    record_host_gemm_invocation();
     eval_dot_general_bytes_fast_with_isa(in_elem_type, out_elem_type, b0, b1, attrs, None)
 }
 
@@ -294,7 +296,7 @@ pub fn eval_dot_general_bytes_fast(
 /// * `isa_override` - Optional explicit [`SimdIsaLevel`] override (`None` detects host CPU).
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub(super) fn eval_dot_general_bytes_fast_with_isa(
+pub fn eval_dot_general_bytes_fast_with_isa(
     in_elem_type: ElementType,
     out_elem_type: ElementType,
     b0: &[u8],
@@ -312,8 +314,24 @@ pub(super) fn eval_dot_general_bytes_fast_with_isa(
         return None;
     }
 
+    let is_valid_outer_product = |lhs_sh: &Shape, rhs_sh: &Shape| -> bool {
+        let empty_cont_and_batch_eq = (
+            attrs.dot_lhs_contracting_dims.is_empty(),
+            attrs.dot_rhs_contracting_dims.is_empty(),
+            attrs.dot_lhs_batch_dims.len(),
+        ) == (true, true, attrs.dot_rhs_batch_dims.len());
+        empty_cont_and_batch_eq
+            && attrs.output_shape.as_ref().is_some_and(|out_sh| {
+                out_sh.rank()
+                    == lhs_sh
+                        .rank()
+                        .saturating_add(rhs_sh.rank())
+                        .saturating_sub(attrs.dot_lhs_batch_dims.len())
+            })
+    };
+
     if let (Some(lhs_sh), Some(rhs_sh)) = (attrs.input_shapes.first(), attrs.input_shapes.get(1))
-        && !attrs.dot_lhs_contracting_dims.is_empty()
+        && (!attrs.dot_lhs_contracting_dims.is_empty() || is_valid_outer_product(lhs_sh, rhs_sh))
     {
         let lhs_et = lhs_sh.element_type;
         let rhs_et = rhs_sh.element_type;
@@ -748,5 +766,76 @@ mod dot_general_branch_tests {
             Some(SimdIsaLevel::ScalarPortable),
         );
         assert_eq!(out_d.as_ref().map(Vec::len), Some(2 * 3 * 3 * 4));
+    }
+
+    /// Exercises 0-contracting-axis outer products and rejected outer-product shapes.
+    #[test]
+    fn verifies_outer_product_fast_path_and_rejection_branches() {
+        let vec2 = Shape {
+            element_type: ElementType::F32,
+            dims: vec![2],
+            dynamic_dims: vec![false],
+            layout: MemoryLayout::default_tpu_tiled(1),
+        };
+        let vec3 = Shape {
+            element_type: ElementType::F32,
+            dims: vec![3],
+            dynamic_dims: vec![false],
+            layout: MemoryLayout::default_tpu_tiled(1),
+        };
+        let mat2x3 = Shape {
+            element_type: ElementType::F32,
+            dims: vec![2, 3],
+            dynamic_dims: vec![false, false],
+            layout: MemoryLayout::default_tpu_tiled(2),
+        };
+        let attrs_outer_ok = InstructionAttrs {
+            input_shapes: vec![vec2.clone(), vec3.clone()],
+            output_shape: Some(mat2x3),
+            ..InstructionAttrs::default()
+        };
+        let out_outer = eval_dot_general_bytes_fast_with_isa(
+            ElementType::F32,
+            ElementType::F32,
+            &[0_u8; 8],
+            &[0_u8; 12],
+            &attrs_outer_ok,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(out_outer.as_ref().map(Vec::len), Some(2 * 3 * 4));
+
+        let attrs_outer_bad_rank = InstructionAttrs {
+            input_shapes: vec![vec2.clone(), vec3.clone()],
+            output_shape: Some(vec3.clone()),
+            ..InstructionAttrs::default()
+        };
+        assert!(
+            eval_dot_general_bytes_fast_with_isa(
+                ElementType::F32,
+                ElementType::F32,
+                &[0_u8; 8],
+                &[0_u8; 12],
+                &attrs_outer_bad_rank,
+                Some(SimdIsaLevel::ScalarPortable),
+            )
+            .is_none()
+        );
+
+        let attrs_outer_bad_rhs_cont = InstructionAttrs {
+            input_shapes: vec![vec2, vec3],
+            dot_rhs_contracting_dims: vec![0],
+            ..InstructionAttrs::default()
+        };
+        assert!(
+            eval_dot_general_bytes_fast_with_isa(
+                ElementType::F32,
+                ElementType::F32,
+                &[0_u8; 8],
+                &[0_u8; 12],
+                &attrs_outer_bad_rhs_cont,
+                Some(SimdIsaLevel::ScalarPortable),
+            )
+            .is_none()
+        );
     }
 }
