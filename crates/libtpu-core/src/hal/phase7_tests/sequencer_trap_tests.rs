@@ -53,7 +53,11 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     let pci_root = tmp_dir.join("pci");
     let dev_root = tmp_dir.join("dev");
     let accel_root = tmp_dir.join("accel");
-    let slot0 = pci_root.join("0000:00:04.0");
+    let slot0 = pci_root.join(if cfg!(windows) {
+        "0000-00-04.0"
+    } else {
+        "0000:00:04.0"
+    });
     let accel0 = accel_root.join("accel0");
     std::fs::create_dir_all(&slot0).ok();
     std::fs::create_dir_all(&dev_root).ok();
@@ -372,7 +376,11 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     let _ = dyn_hybrid.ioctl_pod(p_fd, super::GASKET_IOCTL_MAP_BUFFER, &mut map_p)?;
 
     // 8. Multi-chip create_default_hal_with_sysfs (2 chips `/dev/accel0..1`, visible_devices=None & Some, + V5p SparseCoreV3)
-    let slot1 = pci_root.join("0000:00:05.0");
+    let slot1 = pci_root.join(if cfg!(windows) {
+        "0000-00-05.0"
+    } else {
+        "0000:00:05.0"
+    });
     std::fs::create_dir_all(&slot1).ok();
     std::fs::write(slot1.join("vendor"), "0x1ae0\n").ok();
     std::fs::write(slot1.join("device"), "0x005e\n").ok();

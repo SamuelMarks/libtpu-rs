@@ -67,8 +67,16 @@ fn test_pci_acs_distance_classifier_and_dmabuf_io_uring_syscall_defaults() -> Li
     let tmp = std::env::temp_dir().join(format!("libtpu_p2p_sysfs_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let devs = tmp.join("bus").join("pci").join("devices");
-    let nvme_dir = devs.join("0000:81:00.0");
-    let tpu_dir = devs.join("0000:82:00.0");
+    let nvme_dir = devs.join(if cfg!(windows) {
+        "0000-81-00.0"
+    } else {
+        "0000:81:00.0"
+    });
+    let tpu_dir = devs.join(if cfg!(windows) {
+        "0000-82-00.0"
+    } else {
+        "0000:82:00.0"
+    });
     std::fs::create_dir_all(&nvme_dir).map_err(|e| LibTpuError::HardwareIoError {
         operation: "mkdir",
         errno: 1,
@@ -338,7 +346,10 @@ fn test_physical_and_golden_trace_replay_mmio_transports() -> LibTpuResult<()> {
     // 2. PosixKernelDriverBackend implementations of ioctl_int, pread_device, pwrite_device, mmap_device_region
     let posix = PosixKernelDriverBackend::new();
     let (pipe_r, pipe_w) = posix.create_eventfd_pair()?;
+    #[cfg(unix)]
     assert_eq!(posix.ioctl_int(pipe_r.0, POSIX_FIOCLEX_IOCTL, 0)?, 0);
+    #[cfg(not(unix))]
+    assert!(posix.ioctl_int(pipe_r.0, POSIX_FIOCLEX_IOCTL, 0).is_err());
     assert!(posix.ioctl_int(-1, POSIX_FIOCLEX_IOCTL, 0).is_err());
     posix.close_eventfd_pair(pipe_r, pipe_w)?;
 
@@ -360,11 +371,16 @@ fn test_physical_and_golden_trace_replay_mmio_transports() -> LibTpuResult<()> {
         message: e.to_string(),
     })?;
     let tmp_rw_str = tmp_rw.to_string_lossy().into_owned();
-    let rw_fd = posix.open_device(&tmp_rw_str)?;
-    assert_eq!(posix.pwrite_device(rw_fd, &[0xDE, 0xAD, 0xBE, 0xEF], 4)?, 4);
-    assert_eq!(posix.pread_device(rw_fd, &mut pread_buf, 4)?, 4);
-    assert_eq!(pread_buf, [0xDE, 0xAD, 0xBE, 0xEF]);
-    posix.close_device(rw_fd)?;
+    #[cfg(unix)]
+    {
+        let rw_fd = posix.open_device(&tmp_rw_str)?;
+        assert_eq!(posix.pwrite_device(rw_fd, &[0xDE, 0xAD, 0xBE, 0xEF], 4)?, 4);
+        assert_eq!(posix.pread_device(rw_fd, &mut pread_buf, 4)?, 4);
+        assert_eq!(pread_buf, [0xDE, 0xAD, 0xBE, 0xEF]);
+        posix.close_device(rw_fd)?;
+    }
+    #[cfg(not(unix))]
+    assert!(posix.open_device(&tmp_rw_str).is_err());
     let _ = std::fs::remove_file(&tmp_rw);
 
     assert!(

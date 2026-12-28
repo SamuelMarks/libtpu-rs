@@ -78,9 +78,16 @@ fn test_phase2_bare_metal_acs_multi_queue_uring_and_safetensors_all_branches() -
     let tmp = std::env::temp_dir().join(format!("libtpu_p2_iommu_st_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let devs = tmp.join("bus").join("pci").join("devices");
-    let switch_dir = devs.join("0000:80:01.0");
-    let nvme_dir = devs.join("0000:81:00.0");
-    let tpu_dir = devs.join("0000:82:00.0");
+    let bdf_fs = |s: &str| {
+        if cfg!(windows) {
+            s.replace(':', "-")
+        } else {
+            String::from(s)
+        }
+    };
+    let switch_dir = devs.join(bdf_fs("0000:80:01.0"));
+    let nvme_dir = devs.join(bdf_fs("0000:81:00.0"));
+    let tpu_dir = devs.join(bdf_fs("0000:82:00.0"));
     for dir in [&switch_dir, &nvme_dir, &tpu_dir] {
         std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
             operation: "mkdir",
@@ -632,9 +639,16 @@ fn test_iommu_acs_p2p_fallbacks_dmabuf_errors_and_shard_extent_bounds() -> LibTp
     let tmp = std::env::temp_dir().join(format!("libtpu_iommu_acs_cov_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let devs = tmp.join("bus").join("pci").join("devices");
-    let switch_dir = devs.join("0000:80:01.0");
-    let nvme_dir = devs.join("0000:81:00.0");
-    let tpu_dir = devs.join("0000:82:00.0");
+    let bdf_fs = |s: &str| {
+        if cfg!(windows) {
+            s.replace(':', "-")
+        } else {
+            String::from(s)
+        }
+    };
+    let switch_dir = devs.join(bdf_fs("0000:80:01.0"));
+    let nvme_dir = devs.join(bdf_fs("0000:81:00.0"));
+    let tpu_dir = devs.join(bdf_fs("0000:82:00.0"));
     for dir in [&switch_dir, &nvme_dir, &tpu_dir] {
         std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
             operation: "mkdir",

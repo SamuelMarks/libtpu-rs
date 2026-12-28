@@ -1012,4 +1012,75 @@ mod monotonic_condvar_tests {
             future_deadline
         ));
     }
+
+    #[test]
+    fn barrier_in_flight_cancel_and_service_error_wake_deterministically() {
+        let state_cancel = CoordinationServiceState::new(2, 1);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                state_cancel.handle_barrier(&BarrierRequestProto {
+                    barrier_id: String::from("det_cancel"),
+                    barrier_timeout_in_ms: 5_000,
+                    tasks: Vec::new(),
+                    source_task: None,
+                    counter: 7,
+                })
+            });
+            while !state_cancel
+                .inner
+                .lock()
+                .barriers
+                .contains_key(&(String::from("det_cancel"), 7))
+            {
+                std::thread::yield_now();
+            }
+            assert!(
+                state_cancel
+                    .handle_cancel_barrier(&CancelBarrierRequestProto {
+                        barrier_id: String::from("det_cancel"),
+                        source_task: None,
+                        counter: 7,
+                    })
+                    .is_ok()
+            );
+            let res = waiter.join();
+            assert!(matches!(
+                res,
+                Ok(Err(LibTpuError::CoordinationServiceError { ref message, .. }))
+                    if message.contains("cancelled while waiting")
+            ));
+        });
+
+        let state_err = CoordinationServiceState::new(2, 1);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                state_err.handle_barrier(&BarrierRequestProto {
+                    barrier_id: String::from("det_err"),
+                    barrier_timeout_in_ms: 5_000,
+                    tasks: Vec::new(),
+                    source_task: None,
+                    counter: 8,
+                })
+            });
+            while !state_err
+                .inner
+                .lock()
+                .barriers
+                .contains_key(&(String::from("det_err"), 8))
+            {
+                std::thread::yield_now();
+            }
+            let _ = state_err.handle_report_error_to_service(ReportErrorToServiceRequestProto {
+                error_code: PjrtErrorCode::Aborted as i32,
+                error_message: String::from("det_abort"),
+                error_origin: None,
+            });
+            let res = waiter.join();
+            assert!(matches!(
+                res,
+                Ok(Err(LibTpuError::CoordinationServiceError { ref message, .. }))
+                    if message == "det_abort"
+            ));
+        });
+    }
 }

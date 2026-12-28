@@ -74,6 +74,8 @@ def test_libscript_standards_windows_parity_and_readme_docs() -> None:
     assert "export STACK=" in sh_text
     assert "LIBSCRIPT_ROOT_DIR" in sh_text
     assert "git push" not in sh_text
+    assert "cargo build --release -p libtpu-c-api --lib" in sh_text
+    assert "cargo build --release -p libtpu-py --lib" in sh_text
     assert re.search(r"(^|[;&|\s])eval\s+", sh_text, flags=re.MULTILINE) is None
 
     sh_lines = sh_text.splitlines()

@@ -1213,7 +1213,7 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     assert real_lib.exists(), f"Expected built libtpu shared library at {real_lib}"
     real_backend = do.LibtpuSharedLibraryBackend(real_lib)
     assert real_backend.api_pointer != 0
-    summaries = do.run_differential_corpus(real_backend, corpus[:3])
+    summaries = do.run_differential_corpus(real_backend, corpus)
     corpus_72 = do.build_differential_corpus(72)
     assert len(corpus_72) == 72
     assert {c.dialect_kind for c in corpus_72[64:72]} == {"ironwood_mx", "whole_step_donation"}
@@ -1230,7 +1230,7 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     ext_80_summaries = do.run_differential_corpus(real_backend, corpus_80[72:80])
     assert len(ext_80_summaries) == 8
     assert all(0 < s.byte_length <= 300 for s in ext_80_summaries)
-    assert len(summaries) == 3
+    assert len(summaries) == 25
     assert summaries[0].byte_length > 12
     assert len(summaries[0].wire_field_numbers) >= 1
 

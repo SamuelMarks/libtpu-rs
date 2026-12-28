@@ -166,7 +166,7 @@ def build_isolated_child_env(
         topology=virtual_topology,
         emulated_hbm_limit_mib=emulated_hbm_limit_mib,
         host_isa=host_isa,
-        base_env={},
+        base_env={"LIBTPU_INIT_ARGS": "--tpu_driver_mode=simulated"},
     )
     enforce_benchmark_env_no_memoization(exports, require_unelided=True)
     src.update(exports)

@@ -14,8 +14,6 @@ import math
 from pathlib import Path
 from typing import Final, TypedDict, cast
 
-from typing_extensions import NotRequired
-
 BEGIN_EMULATED_TPU_CPU_MARKER: Final[str] = "<!-- BEGIN GENERATED EMULATED TPU CPU TABLE -->"
 END_EMULATED_TPU_CPU_MARKER: Final[str] = "<!-- END GENERATED EMULATED TPU CPU TABLE -->"
 
@@ -120,8 +118,8 @@ class EmulatedHostProfileSummary(TypedDict):
     bug_catchers_passed: int
 
 
-class EmulatedTpuCpuSection(TypedDict):
-    """Embedded `BENCHMARKS.md` manifest section driving Section 5.9 tables and budgets."""
+class _EmulatedTpuCpuSectionRequired(TypedDict):
+    """Required keys for the `BENCHMARKS.md` Section 5.9 embedded manifest dictionary."""
 
     recorded_at_utc: str
     host_os_arch: str
@@ -135,7 +133,12 @@ class EmulatedTpuCpuSection(TypedDict):
     isa_scaling: list[IsaScalingRow]
     differential_workloads: list[EmulatedTpuVsCpuRow]
     bug_catchers: list[PreQuotaBugCatchRow]
-    host_profiles: NotRequired[dict[str, EmulatedHostProfileSummary]]
+
+
+class EmulatedTpuCpuSection(_EmulatedTpuCpuSectionRequired, total=False):
+    """Embedded `BENCHMARKS.md` manifest section driving Section 5.9 tables and budgets."""
+
+    host_profiles: dict[str, EmulatedHostProfileSummary]
 
 
 def parse_emulated_tpu_report_file(report_path: Path) -> EmulatedTpuCpuSection:

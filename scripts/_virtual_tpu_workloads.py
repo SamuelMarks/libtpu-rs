@@ -343,10 +343,10 @@ def quantize_bf16_np(arr: F64Array) -> F64Array:
         `float64` array rounded to exact `bfloat16` grid points.
     """
     f32 = arr.astype(np.float32)
-    bits = f32.view(np.uint32)
+    bits = f32.view(np.dtype(np.uint32))
     lsb = (bits >> np.uint32(16)) & np.uint32(1)
     rounded = ((bits + np.uint32(0x7FFF) + lsb) >> np.uint32(16)) << np.uint32(16)
-    return rounded.view(np.float32).astype(np.float64)
+    return np.asarray(rounded.view(np.dtype(np.float32)), dtype=np.float64)
 
 
 def quantize_fp8_e4m3fn_np(arr: F64Array) -> F64Array:
@@ -378,9 +378,9 @@ def encode_bf16_bytes(arr: F64Array) -> bytes:
         Packed `2 * arr.size` byte buffer.
     """
     f32 = arr.astype(np.float32)
-    bits = f32.view(np.uint32)
+    bits = f32.view(np.dtype(np.uint32))
     lsb = (bits >> np.uint32(16)) & np.uint32(1)
-    u16 = ((bits + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype("<u2")
+    u16 = np.asarray((bits + np.uint32(0x7FFF) + lsb) >> np.uint32(16), dtype=np.dtype("<u2"))
     return u16.tobytes()
 
 

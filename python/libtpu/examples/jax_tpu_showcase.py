@@ -107,10 +107,10 @@ def _quantize_bf16_f64(values: Float64Array) -> Float64Array:
         `float64` array rounded to `bfloat16` mantissa precision (`8` bits).
     """
     f32 = values.astype(np.float32)
-    bits = f32.view(np.uint32)
+    bits = f32.view(np.dtype(np.uint32))
     lsb = (bits >> np.uint32(16)) & np.uint32(1)
     rounded = (bits + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
-    return rounded.view(np.float32).astype(np.float64)
+    return np.asarray(rounded.view(np.dtype(np.float32)), dtype=np.float64)
 
 
 def _silu_f64(values: Float64Array) -> Float64Array:
@@ -122,8 +122,8 @@ def _silu_f64(values: Float64Array) -> Float64Array:
     Returns:
         Elementwise `SiLU` activation array.
     """
-    clipped = np.clip(values, -40.0, 40.0)
-    return values / (1.0 + np.exp(-clipped))
+    clipped: Float64Array = np.asarray(np.clip(values, -40.0, 40.0), dtype=np.float64)
+    return np.asarray(values / (1.0 + np.exp(-clipped)), dtype=np.float64)
 
 
 def numpy_reference_swiglu_block(

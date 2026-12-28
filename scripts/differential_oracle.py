@@ -1079,6 +1079,16 @@ def build_differential_corpus(target_count: int = 560) -> list[OracleProgramCase
         op_name = STABLEHLO_OPS[idx % len(STABLEHLO_OPS)]
         dialect = dialects[(idx // len(TPU_ORACLE_TOPOLOGIES)) % len(dialects)]
         tensor_ty = shapes[(idx // len(STABLEHLO_OPS)) % len(shapes)]
+        _, rhs_dim, rhs_elem = tensor_ty.split("x")
+        rhs_ty = (
+            f"{rhs_dim}x{rhs_dim}x{rhs_elem}" if op_name == "stablehlo.dot_general" else tensor_ty
+        )
+        op_stmt = (
+            f"%0 = {op_name} %arg0, %arg1, contracting_dims = [1] x [0]"
+            f" : (tensor<{tensor_ty}>, tensor<{rhs_ty}>) -> tensor<{tensor_ty}>"
+            if op_name == "stablehlo.dot_general"
+            else f"%0 = {op_name} %arg0, %arg1 : tensor<{tensor_ty}>"
+        )
         case_id = f"case_{idx:04d}_{gen}_{dialect}"
 
         if dialect == "shardy":
@@ -1089,9 +1099,10 @@ def build_differential_corpus(target_count: int = 560) -> list[OracleProgramCase
                 + '  sdy.mesh @mesh = <["x"=2, "y"=2]>'
                 + chr(10)
                 + f"  func.func @main(%arg0: tensor<{tensor_ty}>"
-                + f" {{sdy.sharding = {sharding}}}) -> tensor<{tensor_ty}> {{"
+                + f" {{sdy.sharding = {sharding}}}, %arg1: tensor<{rhs_ty}>)"
+                + f" -> tensor<{tensor_ty}> {{"
                 + chr(10)
-                + f"    %0 = {op_name} %arg0, %arg0 : tensor<{tensor_ty}>"
+                + f"    {op_stmt}"
                 + chr(10)
                 + f"    return %0 : tensor<{tensor_ty}>"
                 + chr(10)
@@ -1118,8 +1129,8 @@ def build_differential_corpus(target_count: int = 560) -> list[OracleProgramCase
             )
         else:
             mlir = f"""module @{case_id} {{
-  func.func @main(%arg0: tensor<{tensor_ty}>, %arg1: tensor<{tensor_ty}>) -> tensor<{tensor_ty}> {{
-    %0 = {op_name} %arg0, %arg1 : tensor<{tensor_ty}>
+  func.func @main(%arg0: tensor<{tensor_ty}>, %arg1: tensor<{rhs_ty}>) -> tensor<{tensor_ty}> {{
+    {op_stmt}
     return %0 : tensor<{tensor_ty}>
   }}
 }}

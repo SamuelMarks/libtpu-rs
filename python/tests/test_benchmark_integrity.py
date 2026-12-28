@@ -353,7 +353,11 @@ def test_classification_tflops_counters_and_telemetry(
 
     snap0 = bi.sample_rusage_and_counters(include_children=False, cdll_override=_FakeCdllOk(10, 20))
     snap1 = bi.sample_rusage_and_counters(include_children=True, cdll_override=_FakeCdllOk(15, 50))
-    assert len(snap0) == 5 and len(snap1) == 5
+    with mock.patch.object(bi, "_RESOURCE_MOD", None):
+        snap_nt = bi.sample_rusage_and_counters(
+            include_children=False, cdll_override=_FakeCdllOk(20, 60)
+        )
+    assert len(snap0) == 5 and len(snap1) == 5 and len(snap_nt) == 5
 
     assert bi.resolve_worker_provenance(is_official_libtpu=True) == (
         "OfficialLibtpuDriver",

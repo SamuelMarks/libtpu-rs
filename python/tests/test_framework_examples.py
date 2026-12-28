@@ -687,7 +687,9 @@ def _build_fake_tensorflow_module(
     tf_mod.Variable = lambda arr, dtype=np.float32: _FakeTfTensor(np.asarray(arr, dtype=dtype))
     tf_mod.constant = lambda arr, dtype=np.float32: _FakeTfTensor(np.asarray(arr, dtype=dtype))
     tf_mod.cast = lambda x, dtype: _FakeTfTensor(
-        np.asarray(x.arr if isinstance(x, _FakeTfTensor) else x, dtype=dtype)
+        np.asarray(x.arr if isinstance(x, _FakeTfTensor) else x, dtype=np.int32)
+        if dtype is np.int32
+        else np.asarray(x.arr if isinstance(x, _FakeTfTensor) else x, dtype=np.float32)
     )
     tf_mod.gather = lambda params, ids: _FakeTfTensor(
         np.asarray(params.arr[ids.arr], dtype=np.float32)
@@ -695,7 +697,11 @@ def _build_fake_tensorflow_module(
     tf_mod.linalg = SimpleNamespace(
         matmul=lambda a, b: _FakeTfTensor(np.asarray(a.arr @ b.arr, dtype=np.float32))
     )
-    tf_mod.nn = SimpleNamespace(relu=lambda a: _FakeTfTensor(np.maximum(a.arr, np.float32(0.0))))
+    tf_mod.nn = SimpleNamespace(
+        relu=lambda a: _FakeTfTensor(
+            np.asarray(np.maximum(a.arr, np.float32(0.0)), dtype=np.float32)
+        )
+    )
     tf_mod.reduce_mean = lambda a: _FakeTfTensor(np.asarray(np.mean(a.arr), dtype=np.float32))
     tf_mod.GradientTape = _FakeTape
     tf_mod.keras = SimpleNamespace(optimizers=SimpleNamespace(AdamW=_FakeAdamW))
@@ -795,10 +801,7 @@ class _FakeTorchTensor:
         """
         return self._wrap(self.arr.T)
 
-    def __getitem__(
-        self,
-        item: slice | int | tuple[slice | int, ...],
-    ) -> _FakeTorchTensor:
+    def __getitem__(self, item: slice | int | tuple[slice | int, ...]) -> _FakeTorchTensor:
         """Slices tensor with NumPy indexing.
 
         Args:
@@ -888,16 +891,10 @@ class _FakeTorchTensor:
         Returns:
             Mean `_FakeTorchTensor`.
         """
-        return self._wrap(
-            np.asarray(np.mean(self.arr, axis=dim, keepdims=keepdim), dtype=np.float32)
-        )
+        red = np.mean(self.arr, axis=dim, keepdims=True) if keepdim else np.mean(self.arr, axis=dim)
+        return self._wrap(np.asarray(red, dtype=np.float32))
 
-    def sum(
-        self,
-        *,
-        dim: int | None = None,
-        keepdim: bool = False,
-    ) -> _FakeTorchTensor:
+    def sum(self, *, dim: int | None = None, keepdim: bool = False) -> _FakeTorchTensor:
         """Computes sum reduction over all elements or along `dim`.
 
         Args:
@@ -907,9 +904,8 @@ class _FakeTorchTensor:
         Returns:
             Sum `_FakeTorchTensor`.
         """
-        return self._wrap(
-            np.asarray(np.sum(self.arr, axis=dim, keepdims=keepdim), dtype=np.float32)
-        )
+        red = np.sum(self.arr, axis=dim, keepdims=True) if keepdim else np.sum(self.arr, axis=dim)
+        return self._wrap(np.asarray(red, dtype=np.float32))
 
     def unsqueeze(self, axis: int) -> _FakeTorchTensor:
         """Inserts a size-1 axis at `axis`.
@@ -1086,7 +1082,8 @@ def _build_fake_torch_and_torchtpu_modules() -> tuple[ModuleType, ModuleType]:
         Returns:
             `"dltensor"` `PyCapsule`.
         """
-        return cast(PyCapsule, np.ascontiguousarray(tensor.arr).__dlpack__())
+        raw_cap: object = np.ascontiguousarray(tensor.arr).__dlpack__()
+        return cast(PyCapsule, raw_cap)
 
     def _from_dlpack_cap(cap: PyCapsule) -> _FakeTorchTensor:
         """Imports a `"dltensor"` `PyCapsule` back into `_FakeTorchTensor` via `libtpu._C`.
@@ -1116,7 +1113,9 @@ def _build_fake_torch_and_torchtpu_modules() -> tuple[ModuleType, ModuleType]:
             Normalized probability `_FakeTorchTensor`.
         """
         shifted = np.exp(t.arr - np.max(t.arr, axis=dim, keepdims=True))
-        return t._wrap(shifted / np.sum(shifted, axis=dim, keepdims=True))
+        return t._wrap(
+            np.asarray(shifted / np.sum(shifted, axis=dim, keepdims=True), dtype=np.float32)
+        )
 
     torch_mod.nn = SimpleNamespace(
         Parameter=lambda t: _FakeTorchTensor(t.arr.copy(), device=t.device, requires_grad=True),

@@ -212,10 +212,10 @@ def _quantize_bf16_f64(values: Float64Array) -> Float64Array:
         `bfloat16`-rounded `float64` NumPy array.
     """
     f32 = values.astype(np.float32)
-    bits = f32.view(np.uint32)
+    bits = f32.view(np.dtype(np.uint32))
     lsb = (bits >> np.uint32(16)) & np.uint32(1)
     rounded = (bits + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
-    return rounded.view(np.float32).astype(np.float64)
+    return np.asarray(rounded.view(np.dtype(np.float32)), dtype=np.float64)
 
 
 def numpy_reference_rmsnorm_sdpa_block(
@@ -988,7 +988,7 @@ module @torchtpu_compiled_step {
 
                 # 3. Multi-chip device copy + reduction + zero-copy DLPack handoff
                 expected_sum = float(sum(idx + 1 for idx in range(device_count)))
-                acc = np.zeros((8,), dtype=np.float32)
+                acc: npt.NDArray[np.float32] = np.zeros((8,), dtype=np.float32)
                 for idx, dev in enumerate(devices):
                     with client.buffer_from_floats(dev.id(), [float(idx + 1)] * 8, [8]) as chip_buf:
                         if dev.id() != 0:

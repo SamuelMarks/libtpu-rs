@@ -3660,6 +3660,9 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNIT
 if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   cargo build --release -p libtpu-c-api --lib
 fi
+if [ ! -f '${ER_REMOTE_ROOT}/target/release/liblibtpu_py.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/liblibtpu_py.dylib' ]; then
+  cargo build --release -p libtpu-py --lib
+fi
 cargo test --release --workspace --exclude libtpu-c-api
 cargo test --release -p libtpu-c-api -- --test-threads=1
 if [ '${ER_LOCAL_MODE}' != '1' ] && grep -q '0x1ae0' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
@@ -3798,7 +3801,7 @@ PY
     python3 scripts/differential_oracle.py --corpus-count 6 --library \"\${_og_so}\" > '${ER_REMOTE_ROOT}/results/differential_og.json' || true
   fi
   if \"\${_py_bin}\" -m pytest --version >/dev/null 2>&1; then
-    CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH='${ER_REMOTE_ROOT}/target/release/libtpu.so' PYTHONPATH=python \"\${_py_bin}\" -m pytest python/tests/ -q
+    CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH='${ER_REMOTE_ROOT}/target/release/libtpu.so' PYTHONPATH=python:. \"\${_py_bin}\" -m pytest python/tests/ -q
   fi
 fi"
   er_exec_logged 'test_remote' "${_tr_cmd}"

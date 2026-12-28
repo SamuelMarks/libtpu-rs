@@ -70,6 +70,29 @@ pub struct DiscoveredPciTpuDevice {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PciDeviceEnumerator;
 
+/// Joins a `PCIe` BDF slot identifier onto `devices_dir`, preserving `:` on POSIX `sysfs`.
+///
+/// # Arguments
+///
+/// * `devices_dir` - Parent `sysfs` `devices` directory.
+/// * `bdf` - `PCIe` BDF slot identifier (e.g., `"0000:81:00.0"`).
+#[cfg(not(windows))]
+fn join_sysfs_bdf_dir(devices_dir: &std::path::Path, bdf: &str) -> std::path::PathBuf {
+    devices_dir.join(bdf)
+}
+
+/// Joins a `PCIe` BDF slot identifier onto `devices_dir`, translating `:` to `-` on Windows NTFS
+/// where `:` is reserved for drive letters and Alternate Data Streams (`ERROR_INVALID_NAME`).
+///
+/// # Arguments
+///
+/// * `devices_dir` - Parent `sysfs` `devices` directory.
+/// * `bdf` - `PCIe` BDF slot identifier (e.g., `"0000:81:00.0"`).
+#[cfg(windows)]
+fn join_sysfs_bdf_dir(devices_dir: &std::path::Path, bdf: &str) -> std::path::PathBuf {
+    devices_dir.join(bdf.replace(':', "-"))
+}
+
 impl PciDeviceEnumerator {
     /// Maps a Google `PCIe` Device ID (`0x1ae0:<device_id>`) to its [`TpuGeneration`].
     ///
@@ -527,7 +550,7 @@ impl PciDeviceEnumerator {
         bdf: &str,
     ) -> Vec<PcieAcsBridgeHop> {
         let devices_dir = sysfs_root.join("bus").join("pci").join("devices");
-        let slot_dir = devices_dir.join(bdf);
+        let slot_dir = join_sysfs_bdf_dir(&devices_dir, bdf);
         if !slot_dir.exists() {
             return Vec::new();
         }
@@ -546,7 +569,7 @@ impl PciDeviceEnumerator {
                 if bridge_bdf.is_empty() || bridge_bdf == bdf {
                     continue;
                 }
-                let bridge_cfg = devices_dir.join(bridge_bdf).join("config");
+                let bridge_cfg = join_sysfs_bdf_dir(&devices_dir, bridge_bdf).join("config");
                 let bridge_flags = std::fs::read(bridge_cfg)
                     .ok()
                     .and_then(|cfg| Self::parse_pcie_acs_capability_flags(&cfg))
@@ -701,10 +724,12 @@ impl PciDeviceEnumerator {
     ) -> LibTpuResult<BareMetalPcieSwitchLinkReport> {
         let topo = Self::validate_acs_p2p_switch_topology(sysfs_root, peer_bdf, tpu_bdf, false)?;
         let devices_dir = sysfs_root.join("bus").join("pci").join("devices");
-        let (peer_gen, peer_w) = Self::probe_sysfs_pcie_link_status(&devices_dir.join(peer_bdf))
-            .unwrap_or((libtpu_types::types::PcieLinkSpeedGen::Gen4_16GT, 16));
-        let (tpu_gen, tpu_w) = Self::probe_sysfs_pcie_link_status(&devices_dir.join(tpu_bdf))
-            .unwrap_or((libtpu_types::types::PcieLinkSpeedGen::Gen4_16GT, 16));
+        let (peer_gen, peer_w) =
+            Self::probe_sysfs_pcie_link_status(&join_sysfs_bdf_dir(&devices_dir, peer_bdf))
+                .unwrap_or((libtpu_types::types::PcieLinkSpeedGen::Gen4_16GT, 16));
+        let (tpu_gen, tpu_w) =
+            Self::probe_sysfs_pcie_link_status(&join_sysfs_bdf_dir(&devices_dir, tpu_bdf))
+                .unwrap_or((libtpu_types::types::PcieLinkSpeedGen::Gen4_16GT, 16));
         let eff_gen = peer_gen.min(tpu_gen);
         let eff_width = peer_w.min(tpu_w);
         let bridge_label = topo
@@ -775,8 +800,8 @@ impl PciDeviceEnumerator {
         strict_bare_metal_p2p: bool,
     ) -> LibTpuResult<PcieAcsP2pTopologyReport> {
         let devices_dir = sysfs_root.join("bus").join("pci").join("devices");
-        let peer_dir = devices_dir.join(peer_bdf);
-        let tpu_dir = devices_dir.join(tpu_bdf);
+        let peer_dir = join_sysfs_bdf_dir(&devices_dir, peer_bdf);
+        let tpu_dir = join_sysfs_bdf_dir(&devices_dir, tpu_bdf);
         let peer_hops = Self::inspect_upstream_acs_bridge_chain(sysfs_root, peer_bdf);
         let tpu_hops = Self::inspect_upstream_acs_bridge_chain(sysfs_root, tpu_bdf);
 
@@ -1003,8 +1028,8 @@ pub fn classify_sysfs_pci_p2p_distance(
     tpu_bdf: &str,
 ) -> PcieP2pDistanceClass {
     let devices_dir = sysfs_root.join("bus").join("pci").join("devices");
-    let peer_dir = devices_dir.join(peer_bdf);
-    let tpu_dir = devices_dir.join(tpu_bdf);
+    let peer_dir = join_sysfs_bdf_dir(&devices_dir, peer_bdf);
+    let tpu_dir = join_sysfs_bdf_dir(&devices_dir, tpu_bdf);
     if !peer_dir.exists() || !tpu_dir.exists() {
         return PcieP2pDistanceClass::CrossSocketHostBounceRequired;
     }
@@ -1127,9 +1152,9 @@ mod tests {
         ));
 
         let devs = tmp.join("bus").join("pci").join("devices");
-        let switch_dir = devs.join("0000:80:01.0");
-        let nvme_dir = devs.join("0000:81:00.0");
-        let tpu_dir = devs.join("0000:82:00.0");
+        let switch_dir = join_sysfs_bdf_dir(&devs, "0000:80:01.0");
+        let nvme_dir = join_sysfs_bdf_dir(&devs, "0000:81:00.0");
+        let tpu_dir = join_sysfs_bdf_dir(&devs, "0000:82:00.0");
         for dir in [&switch_dir, &nvme_dir, &tpu_dir] {
             std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
                 operation: "mkdir",
@@ -1290,9 +1315,9 @@ mod tests {
         assert!(scan_sysfs_pci_tpu_devices(&tmp.join("missing")).is_err());
 
         let devs = tmp.join("bus").join("pci").join("devices");
-        let switch_dir = devs.join("0000:80:01.0");
-        let peer_dir = devs.join("0000:81:00.0");
-        let tpu_dir = devs.join("0000:82:00.0");
+        let switch_dir = join_sysfs_bdf_dir(&devs, "0000:80:01.0");
+        let peer_dir = join_sysfs_bdf_dir(&devs, "0000:81:00.0");
+        let tpu_dir = join_sysfs_bdf_dir(&devs, "0000:82:00.0");
         for dir in [&switch_dir, &peer_dir, &tpu_dir] {
             std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
                 operation: "mkdir",
@@ -1406,9 +1431,9 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("libtpu_pci_gen5_p2p_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let devs = tmp.join("bus").join("pci").join("devices");
-        let switch_dir = devs.join("0000:80:01.0");
-        let peer_dir = devs.join("0000:81:00.0");
-        let tpu_dir = devs.join("0000:82:00.0");
+        let switch_dir = join_sysfs_bdf_dir(&devs, "0000:80:01.0");
+        let peer_dir = join_sysfs_bdf_dir(&devs, "0000:81:00.0");
+        let tpu_dir = join_sysfs_bdf_dir(&devs, "0000:82:00.0");
         for dir in [&switch_dir, &peer_dir, &tpu_dir] {
             std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
                 operation: "mkdir",
@@ -1531,9 +1556,9 @@ mod tests {
             std::env::temp_dir().join(format!("libtpu_pci_gen_mismatch_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let devs = tmp.join("bus").join("pci").join("devices");
-        let switch_dir = devs.join("0000:80:01.0");
-        let peer_dir = devs.join("0000:81:00.0");
-        let tpu_dir = devs.join("0000:82:00.0");
+        let switch_dir = join_sysfs_bdf_dir(&devs, "0000:80:01.0");
+        let peer_dir = join_sysfs_bdf_dir(&devs, "0000:81:00.0");
+        let tpu_dir = join_sysfs_bdf_dir(&devs, "0000:82:00.0");
         for dir in [&switch_dir, &peer_dir, &tpu_dir] {
             std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
                 operation: "mkdir",
@@ -1582,7 +1607,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let pci_dir = tmp.join("pci");
         let dev_dir = tmp.join("dev");
-        let slot = pci_dir.join("0000:00:04.0");
+        let slot = join_sysfs_bdf_dir(&pci_dir, "0000:00:04.0");
         std::fs::create_dir_all(slot.join("vfio-dev"))
             .and_then(|()| std::fs::create_dir_all(dev_dir.join("vfio")))
             .map_err(|e| LibTpuError::HardwareIoError {

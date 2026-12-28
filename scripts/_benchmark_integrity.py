@@ -18,11 +18,45 @@ Provides shared benchmark-hygiene enforcement across `scripts/live_jax_different
 from __future__ import annotations
 
 import ctypes
+import importlib
 import os
-import resource
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
-from typing import Final, TypedDict
+from typing import Final, Protocol, TypedDict, cast
+
+
+class _RusageStruct(Protocol):
+    """Structural protocol for POSIX `resource.struct_rusage` (`ru_utime`, `ru_stime`)."""
+
+    @property
+    def ru_utime(self) -> float:
+        """User CPU time in seconds."""
+
+    @property
+    def ru_stime(self) -> float:
+        """System CPU time in seconds."""
+
+
+class _ResourceModuleProtocol(Protocol):
+    """Structural protocol for POSIX `resource` module (`getrusage`, `RUSAGE_*` constants)."""
+
+    RUSAGE_SELF: int
+    RUSAGE_CHILDREN: int
+
+    def getrusage(self, who: int) -> _RusageStruct:
+        """Returns CPU resource usage counters for `who`.
+
+        Args:
+            who: Target process selector (`RUSAGE_SELF` or `RUSAGE_CHILDREN`).
+
+        Returns:
+            Populated `_RusageStruct` snapshot.
+        """
+
+
+_RESOURCE_MOD: _ResourceModuleProtocol | None = (
+    cast(_ResourceModuleProtocol, importlib.import_module("resource")) if os.name != "nt" else None
+)
 
 FORBIDDEN_MEMO_FLAG: Final[str] = "--xla_tpu_enable_pure_output_memoization"
 UNELIDED_FLAG: Final[str] = "--xla_tpu_disable_dead_output_elision"
@@ -254,13 +288,18 @@ def sample_rusage_and_counters(
         5-tuple `(wall_s, user_s, sys_s, gemm_invocations, vm_bundle_executions)`.
     """
     wall_s = time.perf_counter()
-    ru_self = resource.getrusage(resource.RUSAGE_SELF)
-    user_s = float(ru_self.ru_utime)
-    sys_s = float(ru_self.ru_stime)
-    if include_children:
-        ru_child = resource.getrusage(resource.RUSAGE_CHILDREN)
-        user_s += float(ru_child.ru_utime)
-        sys_s += float(ru_child.ru_stime)
+    res_mod = _RESOURCE_MOD
+    if res_mod is not None:
+        ru_self = res_mod.getrusage(res_mod.RUSAGE_SELF)
+        user_s = float(ru_self.ru_utime)
+        sys_s = float(ru_self.ru_stime)
+        if include_children:
+            ru_child = res_mod.getrusage(res_mod.RUSAGE_CHILDREN)
+            user_s += float(ru_child.ru_utime)
+            sys_s += float(ru_child.ru_stime)
+    else:
+        user_s = float(time.process_time())
+        sys_s = 0.0
     gemm_cnt, vm_cnt = query_host_emulator_counters(cdll_override=cdll_override)
     return (wall_s, user_s, sys_s, gemm_cnt, vm_cnt)
 

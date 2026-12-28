@@ -719,6 +719,12 @@ fn test_bar0_pmu_counter_sampler_all_domains_fallback_and_errors() -> LibTpuResu
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o444)).ok();
     }
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::metadata(&attr_p) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&attr_p, perms).ok();
+    }
     let (pol0, _) = configure_sysfs_reset_on_open_policy(
         &ro_root,
         0,
@@ -730,11 +736,24 @@ fn test_bar0_pmu_counter_sampler_all_domains_fallback_and_errors() -> LibTpuResu
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o644)).ok();
     }
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::metadata(&attr_p) {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&attr_p, perms).ok();
+    }
     std::fs::write(&attr_p, b"0\n").ok();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o444)).ok();
+    }
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::metadata(&attr_p) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&attr_p, perms).ok();
     }
     let (pol1, _) =
         configure_sysfs_reset_on_open_policy(&ro_root, 0, ResetOnOpenPolicy::TriggerKernelReset);
@@ -743,6 +762,13 @@ fn test_bar0_pmu_counter_sampler_all_domains_fallback_and_errors() -> LibTpuResu
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o644)).ok();
+    }
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::metadata(&attr_p) {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&attr_p, perms).ok();
     }
     std::fs::remove_dir_all(&ro_root).ok();
 

@@ -139,16 +139,19 @@ jobs:
 
       - name: Verify hardware SIMD auto-detection, 0-1 ULP ISA scaling, and pre-quota bug-catchers
         shell: bash
-        env:
-          PYTHONPATH: python:.
         run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            export PYTHONPATH="python;."
+          else
+            export PYTHONPATH="python:."
+          fi
           python -m libtpu --info-json > simd_info.json
           python -c '
           import json
           info = json.load(open("simd_info.json", encoding="utf-8"))
           assert info["execution_backend"] == "EmulatedTpuCpuSimd", info
           assert info["active_simd_isa"] != "scalar_portable", info
-          assert info["uses_fused_bf16_pair_gemm"] is True, info
+          assert info["uses_fused_bf16_pair_gemm"] is (info["active_simd_isa"] != "aarch64_neon"), info
           '
           python scripts/virtual_tpu_cpu_benchmarks.py --isa-scaling --verify-bug-catchers --quick --iterations=3 --output=simd_smoke.json
           python -c '

@@ -1167,7 +1167,11 @@ mod tests {
         );
 
         let pop_pci = tmp.join("pop_pci");
-        let bdf0 = pop_pci.join("0000:00:04.0");
+        let bdf0 = pop_pci.join(if cfg!(windows) {
+            "0000-00-04.0"
+        } else {
+            "0000:00:04.0"
+        });
         std::fs::create_dir_all(bdf0.join("vfio-dev/vfio0"))?;
         std::fs::write(bdf0.join("vendor"), "0x1ae0\n")?;
         std::fs::write(bdf0.join("device"), "0x006f\n")?;

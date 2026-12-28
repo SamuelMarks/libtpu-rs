@@ -205,7 +205,7 @@ class _MockArray:
 
     def __neg__(self) -> _MockArray:
         """Unary negation."""
-        return _MockArray(-self.arr)
+        return _MockArray(-self.arr.astype(np.float32))
 
 
 def _u(x: object) -> npt.NDArray[np.generic]:
@@ -242,7 +242,9 @@ def _build_mock_framework_modules(
         matmul=lambda a, b, **_kw: _MockArray(np.matmul(_u(a), _u(b)).astype(np.float32)),
         maximum=lambda a, b: _MockArray(np.maximum(_u(a), _u(b))),
         max=lambda a, axis=-1, keepdims=False: _MockArray(
-            np.max(_u(a), axis=axis, keepdims=keepdims)
+            np.max(_u(a).astype(np.float32), axis=axis, keepdims=True)
+            if keepdims
+            else np.max(_u(a).astype(np.float32), axis=axis)
         ),
         abs=lambda a: _MockArray(np.abs(_u(a))),
         log2=lambda a: _MockArray(np.log2(_u(a))),
@@ -320,7 +322,7 @@ def _build_mock_framework_modules(
                 psum=lambda x, _axis: x,
             ),
             "nn": SimpleNamespace(
-                sigmoid=lambda x: _MockArray(1.0 / (1.0 + np.exp(-_u(x)))),
+                sigmoid=lambda x: _MockArray(1.0 / (1.0 + np.exp(-_u(x).astype(np.float64)))),
                 softmax=_softmax,
             ),
             "random": SimpleNamespace(PRNGKey=lambda s: s, uniform=_uniform),
@@ -436,10 +438,10 @@ def _build_mock_framework_modules(
             ),
             "math": SimpleNamespace(
                 sqrt=lambda a: _MockArray(np.sqrt(_u(a))),
-                sigmoid=lambda a: _MockArray(1.0 / (1.0 + np.exp(-_u(a)))),
+                sigmoid=lambda a: _MockArray(1.0 / (1.0 + np.exp(-_u(a).astype(np.float64)))),
             ),
             "tensor_scatter_nd_add": _scatter_nd_add,
-            "gather_nd": lambda t, idx: _MockArray(_u(t)[_u(idx).reshape(-1)]),
+            "gather_nd": lambda t, idx: _MockArray(_u(t)[_u(idx).astype(np.intp).reshape(-1)]),
             "function": lambda fn, **_kw: fn,
         }
     )
@@ -778,6 +780,7 @@ def test_benchmark_runner_env_subprocesses_bug_catchers_and_cli(
         emulated_hbm_limit_mib=64,
         base_env={},
     )
+    assert "--tpu_driver_mode=simulated" in tpu_env["LIBTPU_INIT_ARGS"]
     assert "--xla_tpu_disable_dead_output_elision=true" in tpu_env["LIBTPU_INIT_ARGS"]
     assert "--xla_tpu_emulated_hbm_limit_mib=64" in tpu_env["LIBTPU_INIT_ARGS"]
 
@@ -815,7 +818,10 @@ def test_benchmark_runner_env_subprocesses_bug_catchers_and_cli(
 
     # Exercise `hbm_quota_overflow_catch` both uncapped, capped in-process, and via subprocess
     assert bench.execute_bug_catcher_in_process("hbm_quota_overflow_catch")["passed"] is False
-    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_tpu_emulated_hbm_limit_mib=16")
+    monkeypatch.setenv(
+        "LIBTPU_INIT_ARGS",
+        "--tpu_driver_mode=simulated --xla_tpu_emulated_hbm_limit_mib=16",
+    )
     assert bench.execute_bug_catcher_in_process("hbm_quota_overflow_catch")["passed"] is True
     monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
 

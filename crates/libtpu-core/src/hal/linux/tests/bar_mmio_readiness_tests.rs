@@ -329,7 +329,10 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
         requested_interrupt_vectors: 1,
         requested_simple_entries: None,
     };
+    #[cfg(unix)]
     assert!(GasketChipSession::attach(Arc::clone(&dyn_mock), &char_unowned_spec).is_err());
+    #[cfg(not(unix))]
+    GasketChipSession::attach(Arc::clone(&dyn_mock), &char_unowned_spec)?.teardown();
     *mock.fail_step.lock() = None;
     // Real character device (`/dev/null`) transitioning `is_device_owned` 0 -> 1 succeeds!
     let char_owned_ok = GasketChipSession::attach(Arc::clone(&dyn_mock), &char_unowned_spec)?;
@@ -734,8 +737,15 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
     assert!(!auto_empty_hal.uses_bare_metal_physical_ici(DeviceId(0)));
 
     // Populated VFIO sysfs (with extra 2nd BDF exceeding 1-chip topology + owned BDF) -> PhysicalTpuSilicon provenance!
+    let bdf_fs = |s: &str| {
+        if cfg!(windows) {
+            s.replace(':', "-")
+        } else {
+            String::from(s)
+        }
+    };
     let vfio_pci = tmp.join("vfio_pci");
-    let bdf0 = vfio_pci.join("0000:00:08.0");
+    let bdf0 = vfio_pci.join(bdf_fs("0000:00:08.0"));
     std::fs::create_dir_all(bdf0.join("vfio-dev/vfio0"))?;
     std::fs::write(bdf0.join("vendor"), "0x1ae0\n")?;
     std::fs::write(bdf0.join("device"), "0x006f\n")?;
@@ -743,7 +753,7 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
         bdf0.join("resource"),
         "0x0000003100000000 0x00000031ffffffff 0x000000000014220c\n",
     )?;
-    let bdf1 = vfio_pci.join("0000:00:09.0");
+    let bdf1 = vfio_pci.join(bdf_fs("0000:00:09.0"));
     std::fs::create_dir_all(bdf1.join("vfio-dev/vfio1"))?;
     std::fs::write(bdf1.join("vendor"), "0x1ae0\n")?;
     std::fs::write(bdf1.join("device"), "0x006f\n")?;
@@ -982,16 +992,16 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
 
     // Populated Gasket sysfs (with 2nd BDF + 3rd already-owned BDF) -> PhysicalTpuSilicon provenance!
     let gasket_pci = tmp.join("gasket_pci");
-    let gbdf0 = gasket_pci.join("0000:00:04.0");
+    let gbdf0 = gasket_pci.join(bdf_fs("0000:00:04.0"));
     std::fs::create_dir_all(gbdf0.join("accel/accel0"))?;
     std::fs::write(gbdf0.join("vendor"), "0x1ae0\n")?;
     std::fs::write(gbdf0.join("device"), "0x005e\n")?;
-    let gbdf1 = gasket_pci.join("0000:00:05.0");
+    let gbdf1 = gasket_pci.join(bdf_fs("0000:00:05.0"));
     std::fs::create_dir_all(gbdf1.join("accel/accel1"))?;
     std::fs::write(gbdf1.join("vendor"), "0x1ae0\n")?;
     std::fs::write(gbdf1.join("device"), "0x005e\n")?;
     std::fs::write(dev_dir.join("accel1"), b"")?;
-    let gbdf2 = gasket_pci.join("0000:00:06.0");
+    let gbdf2 = gasket_pci.join(bdf_fs("0000:00:06.0"));
     std::fs::create_dir_all(gbdf2.join("accel/accel2"))?;
     std::fs::write(gbdf2.join("vendor"), "0x1ae0\n")?;
     std::fs::write(gbdf2.join("device"), "0x005e\n")?;
@@ -1154,25 +1164,32 @@ fn test_pure_gasket_driver_physical_backend_and_target_modes() -> LibTpuResult<(
     );
     assert!(b2_c.is_none());
 
+    #[cfg(unix)]
     let open_sparse_fd = posix_real.open_device(&bar4_sparse_path.to_string_lossy())?;
+    #[cfg(not(unix))]
+    let open_sparse_fd = -1_i32;
     let mut vfio_file_bar4 = vfio_char_bar4;
     vfio_file_bar4.device_node_path = bar4_sparse_path.to_string_lossy().into_owned();
-    let (_b0_f, b2_f, b4_f) = map_chip_bar_apertures_with_bar4(
+    let (b0_f, b2_f, b4_f) = map_chip_bar_apertures_with_bar4(
         posix_real,
         crate::types::FileDescriptor(open_sparse_fd),
         &vfio_file_bar4,
     );
     assert!(b2_f.is_none());
     assert_eq!(b4_f.as_ref().map(|ap| ap.bar_index), Some(4));
+    if let Some(ap0) = b0_f {
+        let _ = posix_real.munmap_bar_aperture(ap0);
+    }
     if let Some(ap4) = b4_f {
         let _ = posix_real.munmap_bar_aperture(ap4);
     }
+    #[cfg(unix)]
     let _ = posix_real.close_device(open_sparse_fd);
 
     // Exercise `msix_reactor_overlap.rs` line 313 (`ctx.bar4_aperture` `Some(ap4)`) via VFIO `create_default_hal_with_syscalls`.
     let sysfs_bar4_pci = tmp.join("sysfs_bar4_pci");
     let sysfs_bar4_dev = tmp.join("sysfs_bar4_dev");
-    let sbdf = sysfs_bar4_pci.join("0000:00:08.0");
+    let sbdf = sysfs_bar4_pci.join(bdf_fs("0000:00:08.0"));
     std::fs::create_dir_all(sbdf.join("vfio-dev"))?;
     std::fs::create_dir_all(sysfs_bar4_dev.join("vfio"))?;
     std::fs::write(sbdf.join("vendor"), "0x1ae0\n")?;
