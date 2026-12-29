@@ -469,9 +469,12 @@ fn phase8_multihost_topology_handshake_and_concurrent_barrier_cancel() -> LibTpu
     // 2. CancelBarrier waking an in-flight waiter, WaitForAllTasks timeout & service_error paths
     let srv_cancel = CoordinationGrpcServer::start("127.0.0.1:0", 2)?;
     let c_addr = srv_cancel.local_addr();
+    let cancel_state = Arc::clone(&srv_cancel.state);
     std::thread::scope(|s| {
         s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
+            while cancel_state.tracked_barrier_count() == 0 {
+                std::thread::yield_now();
+            }
             let cli = CoordinationGrpcClient::new(c_addr);
             let _ = cli.cancel_barrier(&CancelBarrierRequestProto {
                 barrier_id: String::from("live_cancel"),
@@ -482,7 +485,7 @@ fn phase8_multihost_topology_handshake_and_concurrent_barrier_cancel() -> LibTpu
         let cli_wait = CoordinationGrpcClient::new(c_addr);
         let res = cli_wait.barrier(&BarrierRequestProto {
             barrier_id: String::from("live_cancel"),
-            barrier_timeout_in_ms: 1_000,
+            barrier_timeout_in_ms: 10_000,
             tasks: Vec::new(),
             source_task: None,
             counter: 7,
@@ -493,9 +496,12 @@ fn phase8_multihost_topology_handshake_and_concurrent_barrier_cancel() -> LibTpu
     // Service error waking a barrier waiter & WaitForAllTasks failing on service_error
     let srv_err = CoordinationGrpcServer::start("127.0.0.1:0", 2)?;
     let e_addr = srv_err.local_addr();
+    let err_state = Arc::clone(&srv_err.state);
     std::thread::scope(|s| {
         s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
+            while err_state.tracked_barrier_count() == 0 {
+                std::thread::yield_now();
+            }
             let cli = CoordinationGrpcClient::new(e_addr);
             let _ = cli.report_error_to_service(&ReportErrorToServiceRequestProto {
                 error_code: PjrtErrorCode::Aborted as i32,
@@ -508,7 +514,7 @@ fn phase8_multihost_topology_handshake_and_concurrent_barrier_cancel() -> LibTpu
             cli_wait
                 .barrier(&BarrierRequestProto {
                     barrier_id: String::from("err_barrier"),
-                    barrier_timeout_in_ms: 1_000,
+                    barrier_timeout_in_ms: 10_000,
                     tasks: Vec::new(),
                     source_task: None,
                     counter: 0,
@@ -520,6 +526,17 @@ fn phase8_multihost_topology_handshake_and_concurrent_barrier_cancel() -> LibTpu
                 .wait_for_all_tasks(&WaitForAllTasksRequestProto {
                     source_task: None,
                     device_info: None,
+                })
+                .is_err()
+        );
+        assert!(
+            cli_wait
+                .barrier(&BarrierRequestProto {
+                    barrier_id: String::from("post_err_barrier"),
+                    barrier_timeout_in_ms: 1_000,
+                    tasks: Vec::new(),
+                    source_task: None,
+                    counter: 1,
                 })
                 .is_err()
         );
@@ -562,7 +579,9 @@ fn phase8_multihost_topology_handshake_and_concurrent_barrier_cancel() -> LibTpu
     std::thread::scope(|s| {
         let st_bg = Arc::clone(&st_wakeup);
         s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(25));
+            while st_bg.waiting_device_task_count() == 0 {
+                std::thread::yield_now();
+            }
             let _ = st_bg.dispatch_unary_rpc(
                 "RegisterTask",
                 &RegisterTaskRequestProto {

@@ -179,7 +179,7 @@ impl LibTpuError {
                     d.reason
                 ),
             ),
-            _ => return,
+            _ => return self.append_v055_payload(out),
         };
         out.push(ErrorPayload::new(String::from(key), body.into_bytes()));
     }
@@ -242,7 +242,7 @@ impl LibTpuError {
                 hlo_op_name = d.host_vm_invocations_delta.to_string();
                 reason = &d.reason;
             }
-            _ => return None,
+            _ => return self.encode_v055_envelope_wire_bytes(),
         }
 
         let mut buf = Vec::with_capacity(128);

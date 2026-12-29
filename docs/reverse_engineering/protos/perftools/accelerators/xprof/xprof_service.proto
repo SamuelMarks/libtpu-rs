@@ -50,7 +50,6 @@ message XprofRequest {
     NCCL_ML_OPS = 19;
     GRPC_EVENTS = 20;
     MPU = 21;
-    XOS_CLIENT = 22;
   }
   enum TcMallocProfile {
     TCMALLOC_PROFILE_NONE = 0;
@@ -391,7 +390,6 @@ message XprofMonitorResponse {
 service XprofService {
   rpc GetXprofService(.xprof.XprofRequest) returns (.xprof.XprofResponse);
   rpc GetXprofStream(.xprof.XprofRequest) returns (stream .xprof.XprofResponse);
-  rpc XprofMonitoring(.xprof.XprofMonitorRequest) returns (.xprof.XprofMonitorResponse);
   rpc TerminateEnd2EndTracing(.xprof.TerminateEnd2EndRequest) returns (.xprof.TerminateEnd2EndResponse);
   rpc StartProfiling(.xprof.StartProfilingRequest) returns (.xprof.StartProfilingResponse);
   rpc StopProfiling(.xprof.StopProfilingRequest) returns (.xprof.StopProfilingResponse);

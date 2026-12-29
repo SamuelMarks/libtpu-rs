@@ -1827,7 +1827,7 @@ def _scan_proto_memory_segments(
 def _unpack_riegeli_executable_proto_bytes(cand: bytes) -> bytes:
     """Unpacks uncompressed Riegeli `'r'` record chunks into concatenated protobuf wire bytes.
 
-    Official `libtpu==0.0.54` `PJRT_Executable_Serialize` frames `xla.TpuExecutableProto` inside a
+    Official `libtpu==0.0.55` `PJRT_Executable_Serialize` frames `xla.TpuExecutableProto` inside a
     Riegeli stream (`24`-byte `BlockHeader` every `65,536` bytes + `40`-byte `ChunkHeader` per
     chunk, starting with `'s'` signature chunk at offset `24` and `'r'` metadata chunk naming
     `"xla.TpuExecutableProto"`).
@@ -1892,7 +1892,7 @@ def extract_imem_and_cmem_from_serialized_executable(
 ) -> tuple[bytes, bytes]:
     """Extracts raw relocated `IMEM` (`CODE`) and `CMEM` (`DATA`) segments from an executable.
 
-    Supports official `libtpu==0.0.54` `PJRT_Executable_Serialize` envelopes (IFRT-prefixed Riegeli
+    Supports official `libtpu==0.0.55` `PJRT_Executable_Serialize` envelopes (IFRT-prefixed Riegeli
     `xla.TpuExecutableProto` streams as well as bare and varint-length-prefixed
     `xla.TpuExecutableProto` / `tpu.TpuCoreProgramProto` with Zstandard compression) and `LTPUEXEC`
     AOT envelopes.
@@ -2145,7 +2145,7 @@ def run_live_reference_workload_traces(
         generation: Target Cloud TPU generation (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
         artifacts_dir: Output directory receiving `.c`, `.so`, `.jsonl`, `.tpu_executable.bin`,
             `.imem.bin`, and `.cmem.bin` artifacts.
-        python_executable: Python interpreter having official `jax` + `libtpu==0.0.54`.
+        python_executable: Python interpreter having official `jax` + `libtpu==0.0.55`.
         cc_executable: C11 compiler executable used to build `libtpu_mmio_tracer.so`.
         subprocess_runner: Injectable command runner for compilation and traced execution.
         base_env: Optional base environment mapping (defaults to `os.environ`).
@@ -2265,7 +2265,7 @@ def run_live_reference_workload_traces(
     transitions = symbolize_sequencer_trace(norm, combined_events, csr_lookup=csr_lookup)
     return {
         "generation": norm,
-        "trace_source": "live_official_libtpu_0_0_54_ld_preload",
+        "trace_source": "live_official_libtpu_0_0_55_ld_preload",
         "event_count": len(combined_events),
         "transition_count": len(transitions),
         "transitions": [asdict(t) for t in transitions],
@@ -2288,7 +2288,7 @@ def capture_hib_trace_report(
         library_path: Optional PJRT shared library used to AOT-compile the 7 reference workloads.
         trace_jsonl_path: Optional `LD_PRELOAD` JSONL file captured during `PJRT_Client_Create`.
         run_live_workloads: When `True`, compiles `libtpu_mmio_tracer.so` and runs all 7 live JAX
-            workloads against official `libtpu==0.0.54`.
+            workloads against official `libtpu==0.0.55`.
         artifacts_dir: Output directory for live workload `.jsonl` and `IMEM`/`CMEM` binaries.
         subprocess_runner: Injectable command runner for `run_live_reference_workload_traces`.
 

@@ -1,0 +1,9 @@
+syntax = "proto3";
+package xla;
+message StridedGatherProto {
+  int64 element_size = 1;
+  repeated int64 counts = 2;
+  int64 src_byte_offset = 3;
+  int64 src_byte_size = 4;
+  repeated int64 src_byte_strides = 5;
+}

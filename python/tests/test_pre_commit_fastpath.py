@@ -24,14 +24,14 @@ def _write_minimal_clean_workspace(ws: Path) -> None:
     """
     ws.mkdir(parents=True, exist_ok=True)
     (ws / "Cargo.toml").write_text(
-        '[workspace.package]\nversion = "0.0.54"\n',
+        '[workspace.package]\nversion = "0.0.55"\n',
         encoding="utf-8",
     )
     (ws / "Cargo.lock").write_text(
-        '[[package]]\nname = "libtpu-core"\nversion = "0.0.54"\n',
+        '[[package]]\nname = "libtpu-core"\nversion = "0.0.55"\n',
         encoding="utf-8",
     )
-    (ws / "pyproject.toml").write_text('[project]\nversion = "0.0.54"\n', encoding="utf-8")
+    (ws / "pyproject.toml").write_text('[project]\nversion = "0.0.55"\n', encoding="utf-8")
     (ws / "README.md").write_text(
         f"# `libtpu-rs`{NL}{NL}"
         "[![% doc coverage](https://img.shields.io/badge/doc%20coverage-100%25-brightgreen.svg)]"
@@ -47,7 +47,7 @@ def _write_minimal_clean_workspace(ws: Path) -> None:
         encoding="utf-8",
     )
     (core_src / "lib.rs").write_text(
-        '//! Core.\npub const LIBTPU_PYPI_VERSION: &str = "0.0.54";\n',
+        '//! Core.\npub const LIBTPU_PYPI_VERSION: &str = "0.0.55";\n',
         encoding="utf-8",
     )
     (core_src / "error.rs").write_text(
@@ -57,14 +57,14 @@ def _write_minimal_clean_workspace(ws: Path) -> None:
     py_pkg = ws / "python" / "libtpu"
     py_pkg.mkdir(parents=True, exist_ok=True)
     (py_pkg / "__init__.py").write_text(
-        '"""Package doc."""\n__version__: str = "0.0.54"\n',
+        '"""Package doc."""\n__version__: str = "0.0.55"\n',
         encoding="utf-8",
     )
     (ws / "python" / "conftest.py").write_text('"""Root conftest."""\n', encoding="utf-8")
     cpp_src = ws / "cpp" / "src"
     cpp_src.mkdir(parents=True, exist_ok=True)
     (cpp_src / "libtpu.h").write_text(
-        '/** @file libtpu.h */\n#define LIBTPU_VERSION_STRING "0.0.54"\n',
+        '/** @file libtpu.h */\n#define LIBTPU_VERSION_STRING "0.0.55"\n',
         encoding="utf-8",
     )
 

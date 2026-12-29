@@ -328,10 +328,11 @@ int main(void) {
   const PJRT_Api *api = GetPjrtApi();
   if (api == NULL || api->struct_size != 1144U ||
       api->pjrt_api_version.minor_version != LIBTPU_PJRT_API_MINOR ||
-      LIBTPU_VERSION_PATCH != 54 ||
-      strcmp(LIBTPU_VERSION_STRING, "0.0.54") != 0 ||
-      strcmp(libtpu_rs_version(), "0.0.54") != 0 ||
-      strcmp(TpuDriver_Version(), "0.0.54") != 0) {
+      LIBTPU_PJRT_API_MINOR != 120 || LIBTPU_RUNTIME_BASE_ABI_VERSION != 168 ||
+      LIBTPU_VERSION_PATCH != 55 ||
+      strcmp(LIBTPU_VERSION_STRING, "0.0.55") != 0 ||
+      strcmp(libtpu_rs_version(), "0.0.55") != 0 ||
+      strcmp(TpuDriver_Version(), "0.0.55") != 0) {
     return 1;
   }
 
@@ -1145,6 +1146,63 @@ int main(void) {
   if (wgsl_ok.code != 0 || wgsl_out_len == 0U) {
     libtpu_rs_status_free(wgsl_ok);
     return 47;
+  }
+
+  /* Phase 5 §8.2 C11 0.0.55 StepWatch attributed_cause & StridedGatherSpec */
+  if (strcmp(libtpu_c11_stepwatch_attributed_cause_name(-1),
+             "STEPWATCH_CAUSE_UNSPECIFIED") != 0 ||
+      strcmp(libtpu_c11_stepwatch_attributed_cause_name(99),
+             "STEPWATCH_CAUSE_UNSPECIFIED") != 0 ||
+      strcmp(libtpu_c11_stepwatch_attributed_cause_name(
+                 LIBTPU_STEPWATCH_CAUSE_MXLA_D2H_DMA),
+             "MXLA_D2H_DMA") != 0) {
+    return 48;
+  }
+  const uint8_t sg_src[24] = {0U,  1U,  2U,  3U,  4U,  5U,  6U,  7U,
+                              8U,  9U,  10U, 11U, 12U, 13U, 14U, 15U,
+                              16U, 17U, 18U, 19U, 20U, 21U, 22U, 23U};
+  uint8_t sg_dst[24] = {0U};
+  const size_t sg_counts[3] = {2U, 1U, 3U};
+  const ptrdiff_t sg_strides[3] = {12, 4, -4};
+  const LibTpuStridedGatherSpec sg_ok = {4U, 3U, sg_counts, 8, 24U, sg_strides};
+  if (libtpu_c11_strided_gather(&sg_ok, sg_src, 24U, sg_dst, 24U) != 0 ||
+      sg_dst[0] != 8U || sg_dst[4] != 4U || sg_dst[8] != 0U ||
+      sg_dst[12] != 20U || sg_dst[20] != 12U) {
+    return 49;
+  }
+  const LibTpuStridedGatherSpec sg_scalar = {4U, 0U, NULL, 0, 4U, NULL};
+  const size_t zero_cnt[1] = {0U};
+  const ptrdiff_t zero_str[1] = {4};
+  const LibTpuStridedGatherSpec sg_empty = {4U, 1U, zero_cnt, 0, 4U, zero_str};
+  const LibTpuStridedGatherSpec sg_zero_el = {0U, 1U, sg_counts,
+                                              0,  4U, sg_strides};
+  const LibTpuStridedGatherSpec sg_bad_rk = {4U, 7U, sg_counts,
+                                             0,  4U, sg_strides};
+  const LibTpuStridedGatherSpec sg_no_cnt = {4U, 1U, NULL, 0, 4U, sg_strides};
+  const LibTpuStridedGatherSpec sg_no_str = {4U, 1U, sg_counts, 0, 4U, NULL};
+  const LibTpuStridedGatherSpec sg_neg_off = {4U, 1U, sg_counts,
+                                              -4, 4U, sg_strides};
+  const LibTpuStridedGatherSpec sg_oob_win = {4U, 1U,  sg_counts,
+                                              0,  32U, sg_strides};
+  const LibTpuStridedGatherSpec sg_underflow = {4U, 3U,  sg_counts,
+                                                4,  24U, sg_strides};
+  const LibTpuStridedGatherSpec sg_overflow = {4U, 3U,  sg_counts,
+                                               16, 24U, sg_strides};
+  if (libtpu_c11_strided_gather(&sg_scalar, sg_src, 24U, sg_dst, 4U) != 0 ||
+      libtpu_c11_strided_gather(&sg_empty, NULL, 24U, NULL, 0U) != 0 ||
+      libtpu_c11_strided_gather(NULL, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_zero_el, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_bad_rk, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_no_cnt, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_no_str, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_neg_off, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_oob_win, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_ok, NULL, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_ok, sg_src, 24U, NULL, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_ok, sg_src, 24U, sg_dst, 8U) == 0 ||
+      libtpu_c11_strided_gather(&sg_underflow, sg_src, 24U, sg_dst, 24U) == 0 ||
+      libtpu_c11_strided_gather(&sg_overflow, sg_src, 24U, sg_dst, 24U) == 0) {
+    return 50;
   }
 
   libtpu_rs_client_destroy(don_cli);

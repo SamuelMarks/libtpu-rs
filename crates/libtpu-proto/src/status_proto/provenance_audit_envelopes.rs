@@ -159,7 +159,7 @@ pub(super) fn to_provenance_audit_silicon_envelope(
             reason: d.reason.clone(),
             ..crate::SiliconErrorEnvelopeProto::default()
         }),
-        _ => None,
+        _ => super::v055_envelopes::to_v055_silicon_envelope(err),
     }
 }
 
@@ -231,6 +231,6 @@ pub(super) fn from_provenance_audit_silicon_envelope(
                 env.reason.clone(),
             ))
         }
-        _ => None,
+        _ => super::v055_envelopes::from_v055_silicon_envelope(env),
     }
 }

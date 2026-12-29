@@ -90,6 +90,30 @@ PINNED_LIBTPU_0_0_53_2_SHA256: dict[str, str] = {
     ),
 }
 
+PINNED_LIBTPU_0_0_53_3_SHA256: dict[str, str] = {
+    "libtpu-0.0.53.3-cp311-cp311-manylinux_2_31_x86_64.whl": (
+        "a92dc4091722930ed4ffc4611f56e0953b032dcbeef5fdac15b53ad464e17f65"
+    ),
+    "libtpu-0.0.53.3-cp312-cp312-manylinux_2_31_x86_64.whl": (
+        "5f509cb6fbf3b3dfa06006f9c6b544fd8f26d6dc6f7e05cf93a3e434310a7601"
+    ),
+    "libtpu-0.0.53.3-cp313-cp313-manylinux_2_31_x86_64.whl": (
+        "bfe3f4b25f215a5c9eea813842cb7cd8cf98b6ea3f2c10dbf038944353cba991"
+    ),
+    "libtpu-0.0.53.3-cp314-cp314-manylinux_2_31_x86_64.whl": (
+        "36ec9bdb0ee6fbf0f5c6c3f6fd2782970c7e93b310d904bbfe60b4f490365e1c"
+    ),
+    "libtpu-0.0.53.3-cp314-cp314t-manylinux_2_31_x86_64.whl": (
+        "889fa0c3cbf9ced62bfd88ed32e029584510bb7f01cd2690d3a05d6f4e8706fb"
+    ),
+    "libtpu-0.0.53.3-cp315-cp315-manylinux_2_31_x86_64.whl": (
+        "bc106698fca75085b5730edc2d43a89678d1bdc4e3399aaed06344991e23f6cf"
+    ),
+    "libtpu-0.0.53.3-cp315-cp315t-manylinux_2_31_x86_64.whl": (
+        "a544cc51fdb089c01a7b92cb2d08b223097494921a27abe9366ce624d6c051bb"
+    ),
+}
+
 PINNED_LIBTPU_0_0_54_SHA256: dict[str, str] = {
     "libtpu-0.0.54-cp311-cp311-manylinux_2_31_x86_64.whl": (
         "79aa5ee7bb12232146e0974cc71b4ab98560d6b67f91aefafc0a931913da088f"
@@ -114,10 +138,36 @@ PINNED_LIBTPU_0_0_54_SHA256: dict[str, str] = {
     ),
 }
 
+PINNED_LIBTPU_0_0_55_SHA256: dict[str, str] = {
+    "libtpu-0.0.55-cp311-cp311-manylinux_2_31_x86_64.whl": (
+        "42f11fcd905b03e50d555eb1abfe769a1483695a30cd80e52f7c6c86b8902abc"
+    ),
+    "libtpu-0.0.55-cp312-cp312-manylinux_2_31_x86_64.whl": (
+        "78729acd20070c9fa7dbfd2fd74e74cdbf9ffc711fe34e4ab33a79d0a6bba2b6"
+    ),
+    "libtpu-0.0.55-cp313-cp313-manylinux_2_31_x86_64.whl": (
+        "481db7f6deb075b4becd2d305b31f0d56aa9a9a4f7c3476fbdd943902a71a8a1"
+    ),
+    "libtpu-0.0.55-cp314-cp314-manylinux_2_31_x86_64.whl": (
+        "a29ba8cbd4d4fecd8303b755e872a6a88811d8f9b8ee3d16e084509cb44d3efc"
+    ),
+    "libtpu-0.0.55-cp314-cp314t-manylinux_2_31_x86_64.whl": (
+        "8dd7c36fe5a684ab8ac13bf1ca4452035bdaa54928896f7e92962d4db02887b4"
+    ),
+    "libtpu-0.0.55-cp315-cp315-manylinux_2_31_x86_64.whl": (
+        "39c4b582efe15a3cc5f73db5df96b151b2bfdf9d4bfff68458d293c612a86383"
+    ),
+    "libtpu-0.0.55-cp315-cp315t-manylinux_2_31_x86_64.whl": (
+        "29468ff53b3f74583df3313287058bc9bd597bcbbcfd5e51fc68c191734d08b4"
+    ),
+}
+
 PINNED_WHEEL_SHA256: dict[str, str] = {
     **PINNED_LIBTPU_0_0_53_1_SHA256,
     **PINNED_LIBTPU_0_0_53_2_SHA256,
+    **PINNED_LIBTPU_0_0_53_3_SHA256,
     **PINNED_LIBTPU_0_0_54_SHA256,
+    **PINNED_LIBTPU_0_0_55_SHA256,
 }
 
 PINNED_BINARY_SHA256: dict[tuple[str, str], str] = {
@@ -155,6 +205,18 @@ PINNED_BINARY_SHA256: dict[tuple[str, str], str] = {
     ): "f5009076d148c32be60495945e1a3724963a730f842aec620dc48f378b5163c9",
     (
         "0.0.54",
+        "libtpu/sdk.so:freethreaded",
+    ): "cc4c90043a916bfe1dd51cc07f399dbf277307d30f31eae42200e7bf4aba0252",
+    (
+        "0.0.55",
+        "libtpu/libtpu.so",
+    ): "b9450617b45e9e0939d82199cb2e660d49d9ea4bd57ff357502ee8eb09cd1f1d",
+    (
+        "0.0.55",
+        "libtpu/sdk.so",
+    ): "f5009076d148c32be60495945e1a3724963a730f842aec620dc48f378b5163c9",
+    (
+        "0.0.55",
         "libtpu/sdk.so:freethreaded",
     ): "cc4c90043a916bfe1dd51cc07f399dbf277307d30f31eae42200e7bf4aba0252",
 }
@@ -296,7 +358,7 @@ def parse_wheel_tags(filename: str) -> tuple[str, str, str]:
 
 
 def resolve_pypi_wheels(
-    version: str = "0.0.54",
+    version: str = "0.0.55",
     platform_tag: str = "manylinux_2_31_x86_64",
     python_tag: str | None = "cp311",
     pypi_json_url: str = PYPI_LIBTPU_JSON_URL,
@@ -644,7 +706,7 @@ def diff_wheel_reports(
 
 
 def resolve_pinned_wheels(
-    version: str = "0.0.54",
+    version: str = "0.0.55",
     platform_tag: str = "manylinux_2_31_x86_64",
     python_tag: str | None = None,
     cache_dir: Path | None = None,
@@ -717,7 +779,7 @@ def main(argv: list[str] | None = None, reader: UrlReader = default_url_reader) 
         default=Path(".cache/wheels"),
         help="Target directory for cached wheels and extracted .so binaries",
     )
-    parser.add_argument("--version", default="0.0.54", help="Target PyPI libtpu version")
+    parser.add_argument("--version", default="0.0.55", help="Target PyPI libtpu version")
     parser.add_argument(
         "--platform",
         default=TARGET_PLATFORMS[0],

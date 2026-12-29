@@ -157,6 +157,8 @@ fn test_0_0_54_mosaic_pallas_and_shardy_dialect_coverage() {
     use crate::types::ElementType;
 
     assert!(VhloVersion::V1_27_1.is_supported());
+    assert!(VhloVersion::V1_27_4.is_supported());
+    assert!(VhloVersion::V1_27_4 > VhloVersion::V1_27_1);
     let empty_attrs = BTreeMap::new();
     for (dialect, mnem, expected) in [
         (

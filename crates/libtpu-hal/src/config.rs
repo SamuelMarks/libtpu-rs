@@ -624,6 +624,9 @@ impl TpuInitConfig {
                         ),
                     });
                 }
+                "auto_enum" => {
+                    validate_v055_flag(key, value)?;
+                }
                 "auto_u32" if value != "auto" && value.parse::<u32>().is_err() => {
                     return Err(LibTpuError::InvalidArgument {
                         parameter: spec.name,
@@ -806,6 +809,7 @@ impl TpuInitConfig {
             )?;
         }
         post_v054_flags::validate_post_v054_flag(key, value)?;
+        validate_v055_flag(key, value)?;
         web_wgsl_flags::validate_web_wgsl_flag(key, value)?;
         Ok(())
     }
@@ -1397,6 +1401,10 @@ impl TpuInitConfig {
 /// Post-`v0.0.54` runtime flag validators and typed accessors on [`TpuInitConfig`].
 ///
 mod post_v054_flags;
+/// `libtpu==0.0.55` `TpuCompilationEnvironment` (`tags 1391..1402` & `AutoProto` tag `38`) validators and accessors.
+///
+mod v055_flags;
+pub use self::v055_flags::*;
 /// `WebGPU`, `WGSL`, and `WebAssembly` runtime flag validators and typed accessors on [`TpuInitConfig`].
 ///
 mod web_wgsl_flags;

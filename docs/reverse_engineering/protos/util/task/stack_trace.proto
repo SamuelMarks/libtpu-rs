@@ -1,6 +1,6 @@
 syntax = "proto2";
 package util;
-import "n2a/p4r2d3/bridge/proto/message_set.proto";
+import "net/proto2/bridge/proto/message_set.proto";
 message StackTrace {
   repeated uint64 addresses = 1;
 }

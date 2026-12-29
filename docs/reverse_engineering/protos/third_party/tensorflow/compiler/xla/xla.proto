@@ -431,6 +431,12 @@ message DebugOptions {
     AUTOTUNE_CACHE_MODE_READ = 2;
     AUTOTUNE_CACHE_MODE_WRITE_ONLY = 3;
   }
+  enum TempBufferMode {
+    TEMP_BUFFER_MODE_UNSPECIFIED = 0;
+    TEMPS_MAY_SHARE_OUTPUTS = 1;
+    ISOLATE_TEMPS_FROM_ALL_OUTPUTS = 2;
+    ISOLATE_TEMPS_FROM_NON_DONATED_OUTPUTS = 3;
+  }
   message CollectiveFilter {
     .xla.DebugOptions.CollectiveOpType collective = 1;
     optional int64 max_size_bytes = 2;
@@ -450,6 +456,7 @@ message DebugOptions {
   optional int32 xla_recognize_reduction_optimization_level = 463;
   optional int64 xla_while_loop_all_reduce_dus_code_motion_max_size_bytes = 528;
   optional .xla.DebugOptions.CpuOptPreset xla_cpu_opt_preset = 467;
+  optional bool xla_cpu_aot_emit_shared_object = 594;
   optional int32 xla_cpu_collective_call_terminate_timeout_seconds = 417;
   optional int32 xla_cpu_collective_call_warn_stuck_seconds = 418;
   optional int32 xla_cpu_collective_timeout_seconds = 438;
@@ -527,6 +534,7 @@ message DebugOptions {
   optional bool xla_gpu_deterministic_ops = 148;
   repeated .xla.DebugOptions.CollectiveOpType xla_gpu_disable_async_collectives = 289;
   optional bool xla_gpu_disable_gpuasm_optimizations = 103;
+  optional bool xla_gpu_disable_layout_normalization = 592;
   optional int32 xla_gpu_dot_merger_threshold_mb = 331;
   optional string xla_gpu_dump_autotune_results_to = 222;
   optional bool xla_gpu_dump_autotuned_gemm_fusions = 232;
@@ -584,6 +592,7 @@ message DebugOptions {
   optional bool xla_gpu_experimental_autotune_post_fusion = 481;
   optional string xla_gpu_experimental_autotuner_cache_dir = 407;
   optional int64 xla_gpu_experimental_collective_cse_distance_threshold = 374;
+  optional bool xla_gpu_experimental_collective_peer_op_rewrites = 596;
   optional string xla_gpu_experimental_collective_perf_table_path = 377;
   optional bool xla_gpu_experimental_collective_start_as_early_as_possible = 488;
   optional .xla.DebugOptions.DeterministicOpsTritonMode xla_gpu_experimental_deterministic_ops_triton = 556;
@@ -809,6 +818,9 @@ message DebugOptions {
   optional bool xla_gpu_experimental_enable_raft_u64_radix = 584;
   optional string xla_gpu_compileiq_db_path = 588;
   optional bool xla_gpu_enable_nontemporal_hints = 591;
+  optional .xla.DebugOptions.TempBufferMode xla_gpu_experimental_temp_buffer_mode = 593;
+  optional bool xla_gpu_experimental_dot_reduce_scatter_rewrite = 597;
+  optional bool xla_gpu_experimental_explicit_launch_ordering = 595;
   map<string, string> xla_backend_extra_options = 500;
   optional bool xla_enable_hlo_modules_upload = 535;
 }

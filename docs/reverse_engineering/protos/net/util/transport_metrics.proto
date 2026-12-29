@@ -2,7 +2,7 @@ syntax = "proto2";
 package transport_metrics_log;
 import "google/protobuf/duration.proto";
 import "net/base/qos.proto";
-import "n2a/p4r2d3/bridge/proto/message_set.proto";
+import "net/proto2/bridge/proto/message_set.proto";
 message TransportMetrics {
   optional .transport_metrics_log.Flow flow = 1;
   optional .transport_metrics_log.ConnectionMetrics connection_metrics = 2;

@@ -926,7 +926,8 @@ pub fn extract_kernel_capture_from_executable_bytes(
 
     if let Some(ref abi) = core_prog.abi
         && abi.base_abi_version != 0
-        && abi.base_abi_version != 167
+        && !libtpu_core::types::TpuRuntimeBaseAbiVersion(abi.base_abi_version)
+            .is_backward_compatible()
     {
         return Err(LibTpuError::executable_relocation_segment_error(
             String::from("ABI"),
@@ -934,7 +935,7 @@ pub fn extract_kernel_capture_from_executable_bytes(
             0,
             0,
             format!(
-                "Unsupported TpuCoreProgramAbiProto.base_abi_version {} (expected 167)",
+                "Unsupported TpuCoreProgramAbiProto.base_abi_version {} (expected 166..=168)",
                 abi.base_abi_version
             ),
         ));
@@ -1512,7 +1513,7 @@ mod tests {
                 },
             ],
             abi: Some(TpuCoreProgramAbiProto {
-                base_abi_version: 167,
+                base_abi_version: 168,
                 ..TpuCoreProgramAbiProto::default()
             }),
             ..TpuCoreProgramProto::default()

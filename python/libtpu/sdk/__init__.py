@@ -77,7 +77,7 @@ from libtpu.sdk.tpumonitoring import (
     list_supported_metrics as list_supported_metrics,
 )
 
-__version__: str = "0.0.54"
+__version__: str = "0.0.55"
 
 __all__: list[str] = [
     "ChipCoordinates",

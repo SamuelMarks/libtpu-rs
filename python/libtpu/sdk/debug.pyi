@@ -40,13 +40,13 @@ class MegascaleWorkerError:
 
 @dataclass(frozen=True)
 class MegascaleErrorDigestMetadata:
-    """Metadata header of a `0.0.54` `MegascaleErrorDigestEvent`."""
+    """Metadata header of a `0.0.55` `MegascaleErrorDigestEvent`."""
 
     first_error_type: str
 
 @dataclass(frozen=True)
 class MegascaleErrorDigestPayload:
-    """Payload body of a `0.0.54` `MegascaleErrorDigestEvent`."""
+    """Payload body of a `0.0.55` `MegascaleErrorDigestEvent`."""
 
     potential_cause: str
     potential_culprit_workers: tuple[MegascaleWorkerInfo, ...]
@@ -57,7 +57,7 @@ class MegascaleErrorDigestPayload:
 
 @dataclass(frozen=True)
 class MegascaleErrorDigestEvent:
-    """Decoded `libtpu==0.0.54` `MegascaleErrorDigestEvent` diagnostic record."""
+    """Decoded `libtpu==0.0.55` `MegascaleErrorDigestEvent` diagnostic record."""
 
     metadata: MegascaleErrorDigestMetadata
     payload: MegascaleErrorDigestPayload
@@ -77,7 +77,7 @@ def register_debug_callback(cb: Callable[[], None]) -> int:
 def register_megascale_digest_callback(
     cb: Callable[[MegascaleErrorDigestEvent], None],
 ) -> int:
-    """Registers a typed `0.0.54` `MegascaleErrorDigestEvent` listener callback.
+    """Registers a typed `0.0.55` `MegascaleErrorDigestEvent` listener callback.
 
     Args:
         cb: Callable accepting a decoded `MegascaleErrorDigestEvent`.
@@ -96,7 +96,7 @@ def unregister_debug_callback(callback_id: int) -> None:
     ...
 
 def build_megascale_error_digest_wire(*, is_sparse: bool = False) -> bytes:
-    """Serializes a synthetic `0.0.54` `DeviceDebugEvent` carrying a `MegascaleErrorDigestEvent`.
+    """Serializes a synthetic `0.0.55` `DeviceDebugEvent` carrying a `MegascaleErrorDigestEvent`.
 
     Args:
         is_sparse: When `True`, omits culprit workers, faulty network links, and worker errors.
@@ -111,7 +111,7 @@ def decode_megascale_error_digest(
     *,
     callback_id: int = 0,
 ) -> MegascaleErrorDigestEvent:
-    """Decodes a `0.0.54` `DeviceDebugEvent` or `MegascaleErrorDigestEvent` protobuf payload.
+    """Decodes a `0.0.55` `DeviceDebugEvent` or `MegascaleErrorDigestEvent` protobuf payload.
 
     Args:
         wire_bytes: Protobuf wire bytes containing a `MegascaleErrorDigestEvent`.
@@ -123,7 +123,7 @@ def decode_megascale_error_digest(
     ...
 
 def get_last_triggered_megascale_digest() -> MegascaleErrorDigestEvent | None:
-    """Returns the most recently triggered `0.0.54` `MegascaleErrorDigestEvent`, if any.
+    """Returns the most recently triggered `0.0.55` `MegascaleErrorDigestEvent`, if any.
 
     Returns:
         Most recent `MegascaleErrorDigestEvent` or `None`.
@@ -136,7 +136,7 @@ def synthesize_pmu_stall_megascale_digest(
     vmem_conflict_stall_threshold: int = 10_000,
     ici_credit_stall_threshold: int = 10_000,
 ) -> MegascaleErrorDigestEvent | None:
-    """Synthesizes a `0.0.54` `MegascaleErrorDigestEvent` when hardware `PMU` stall thresholds trip.
+    """Synthesizes a `0.0.55` `MegascaleErrorDigestEvent` when hardware `PMU` stall thresholds trip.
 
     Args:
         snapshot: Optional pre-sampled `PmuTelemetrySnapshot` (samples device `0` when `None`).
@@ -175,8 +175,8 @@ def _trigger_debug_callback_for_test(
         is_ici_sdc_mismatch: Simulate an `IciSdcMismatchEvent`.
         is_ici_sdc_test_log: Simulate an `IciSdcTestLogEvent`.
         is_ici_sdc_timeout: Simulate an `IciSdcTimeoutEvent`.
-        is_megascale_error_digest: Simulate a full `0.0.54` `MegascaleErrorDigestEvent`.
-        is_megascale_error_digest_sparse: Simulate a sparse `0.0.54` `MegascaleErrorDigestEvent`.
+        is_megascale_error_digest: Simulate a full `0.0.55` `MegascaleErrorDigestEvent`.
+        is_megascale_error_digest_sparse: Simulate a sparse `0.0.55` `MegascaleErrorDigestEvent`.
         is_sc_mismatch: Simulate an `ScMismatchEvent`.
         is_sdc_mismatch: Simulate an `HloOutputMismatchEvent`.
         is_sdc_nan_inf: Simulate a `NanInfEvent`.

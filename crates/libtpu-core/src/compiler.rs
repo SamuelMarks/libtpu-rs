@@ -35,6 +35,8 @@ pub mod passes;
 pub mod serialization;
 pub mod sparsecore;
 pub mod transform_registry;
+/// `libtpu==0.0.55` `ScaleSubdimensions`, Mosaic `v24`, and LLO DMA/routing lowering helpers.
+pub mod v055_lowering;
 pub mod vliw;
 
 #[cfg(test)]
@@ -165,12 +167,14 @@ pub use self::passes::{
     RegisterLivenessInterval, SpillAction, VmemRectanglePlacement, analyze_hlo_computation_dag,
 };
 pub use self::serialization::{
-    DEEPSEA_COMPILER_HASH_0_0_54, DeepseaRelocatedArtifact, EM_DEEPSEA, EXECUTABLE_FORMAT_VERSION,
-    EXECUTABLE_MAGIC, ExecutableBinaryHeader, LEGACY_DEEPSEA_COMPILER_HASH_0_0_53,
-    R_DEEPSEA_HBM_ABS64, R_DEEPSEA_IMEM_REL32, R_DEEPSEA_SYNC_FLAG16, R_DEEPSEA_VMEM_OFF32,
-    TPU_RUNTIME_ABI_FEATURE_MAP_0_0_54, TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
-    current_tpu_runtime_abi_proto_0_0_54, default_host_command_abi_versions_0_0_54,
-    is_compatible_deepsea_compiler_hash,
+    DEEPSEA_COMPILER_HASH_0_0_54, DEEPSEA_COMPILER_HASH_0_0_55, DeepseaRelocatedArtifact,
+    EM_DEEPSEA, EXECUTABLE_FORMAT_VERSION, EXECUTABLE_MAGIC, ExecutableBinaryHeader,
+    LEGACY_DEEPSEA_COMPILER_HASH_0_0_53, R_DEEPSEA_HBM_ABS64, R_DEEPSEA_IMEM_REL32,
+    R_DEEPSEA_SYNC_FLAG16, R_DEEPSEA_VMEM_OFF32, TPU_RUNTIME_ABI_FEATURE_MAP_0_0_54,
+    TPU_RUNTIME_ABI_FEATURE_MAP_0_0_55, TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
+    TPU_RUNTIME_BASE_ABI_VERSION_0_0_55, current_tpu_runtime_abi_proto_0_0_54,
+    current_tpu_runtime_abi_proto_0_0_55, default_host_command_abi_versions_0_0_54,
+    default_host_command_abi_versions_0_0_55, is_compatible_deepsea_compiler_hash,
 };
 pub use self::sparsecore::{
     CooCsrSorter, CooSparseEntry, CsrSparseBatch, EmbeddingCombiner, EmbeddingGatherDedupEngine,
@@ -180,6 +184,12 @@ pub use self::sparsecore::{
     SparseCoreSiliconQueuePort, SparseCoreSpmemOverlapPort, SparseCoreSubcoreKind,
     SparseCoreTensorCoreSyncPipeline, SparseCoreV2Codec, SparseCoreV2Instruction,
     SparseCoreV3Codec, SparseCoreV3Instruction, SpmemScratchpadTiler, compute_sparsecore_tag8,
+};
+pub use self::v055_lowering::{
+    apply_llo_dma_locality_and_routing_annotations, compute_lhs_hbm_temporary_budget_bytes,
+    eval_dot_general_v3_with_scale_subdimensions, resolve_tensor_block_scale_subdimensions,
+    should_apply_fp8xn_packed_gemm_rewrite, validate_mosaic_backend_config_version,
+    validate_mosaic_dialect_version_blob,
 };
 pub use self::vliw::{
     AsyncDmaSlot, ExtendedUnarySlot, JfcV2V3BundleWord, LloVliwScheduler, MatrixMxuSlot,

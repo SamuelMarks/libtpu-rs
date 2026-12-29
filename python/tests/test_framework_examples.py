@@ -1177,7 +1177,7 @@ def test_examples_shared_config_metrics_maps_and_cli_helpers(
         framework="jax",
         framework_version="0.12.1",
         backend_mode="live",
-        libtpu_version="0.0.54",
+        libtpu_version="0.0.55",
         libtpu_library_path="/opt/libtpu/libtpu.so",
         loaded_maps_library="/opt/libtpu/libtpu.so",
         device_count=4,
@@ -1891,7 +1891,7 @@ def test_multi_framework_dlpack_interop_and_abi_verifier(
     fake_null_cdll = SimpleNamespace(GetPjrtApi=lambda: 0)
     with monkeypatch.context() as mp:
         mp.setattr(ctypes, "CDLL", lambda _p: fake_null_cdll)
-        assert multi_framework_dlpack_interop.verify_pjrt_v0119_and_abi_version_extension("x") == (
+        assert multi_framework_dlpack_interop.verify_pjrt_v0120_and_abi_version_extension("x") == (
             False,
             0,
         )
@@ -1903,15 +1903,15 @@ def test_multi_framework_dlpack_interop_and_abi_verifier(
         24,
         0,
         0,
-        119,
+        120,
     )
     fake_no_abi_cdll = SimpleNamespace(GetPjrtApi=lambda: ctypes.addressof(hdr_no_abi))
     with monkeypatch.context() as mp:
         mp.setattr(ctypes, "CDLL", lambda _p: fake_no_abi_cdll)
         mp.setenv("LIBTPU_PJRT_API_MINOR_VERSION", "54")
-        assert multi_framework_dlpack_interop.verify_pjrt_v0119_and_abi_version_extension("x") == (
+        assert multi_framework_dlpack_interop.verify_pjrt_v0120_and_abi_version_extension("x") == (
             False,
-            119,
+            120,
         )
 
     # 2. Offline fallback (`prefer_live_framework=False`, `steps=1`, `configure_env=False`)

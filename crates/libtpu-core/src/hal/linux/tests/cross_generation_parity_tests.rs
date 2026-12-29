@@ -384,7 +384,7 @@ fn test_live_cloud_tpu_phase2_and_phase3_hardware_bringup_and_iommu() -> LibTpuR
     assert_eq!(bringup_reports.len(), functions.len());
     for rep in &bringup_reports {
         println!("LIVE_CHIP_BRINGUP_REPORT: {rep:?}");
-        assert_eq!(rep.runtime_base_abi_version, 167);
+        assert_eq!(rep.runtime_base_abi_version, 168);
         assert!(rep.chip_config_version > 0);
         if driver_mode == KernelDriverMode::Vfio {
             assert!(rep.sequencer_ready);

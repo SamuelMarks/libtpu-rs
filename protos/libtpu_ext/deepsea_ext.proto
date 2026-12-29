@@ -206,6 +206,8 @@ message SiliconErrorEnvelopeProto {
   string reason = 13;
   int32 os_errno = 14;
   bool has_os_errno = 15;
+  repeated int64 strided_counts = 16;
+  repeated int64 strided_byte_strides = 17;
 }
 
 // Structured live LD_PRELOAD kernel ioctl, mmap, BAR0/BAR2 MMIO, and eventfd trace record.

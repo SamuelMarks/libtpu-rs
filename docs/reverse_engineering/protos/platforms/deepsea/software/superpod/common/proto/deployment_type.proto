@@ -9,7 +9,7 @@ enum DeploymentType {
   VIPERFISH = 4;
   VIPERLITE = 11;
   VIPERLITE_POD = 5;
-  SEABAT = 12;
+  a42740 = 12;
   c_6acc60406_LITE = 8;
   c_6acc60406_SAMPLING = 9;
   GHOSTLITE_POD = 6;

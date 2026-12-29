@@ -190,6 +190,8 @@ message OpMetadata {
   int32 stack_frame_id = 15;
   string scheduling_name = 16;
   .xla.Payload metadata_payload = 20;
+  float scheduler_cost_us = 21;
+  string scheduler_cost_source = 22;
 }
 message ExecutionProfile {
   bool compilation_cache_hit = 1;
@@ -319,12 +321,16 @@ message SparsityConfig {
   .xla.SparsityConfig.TensorSparsityConfig rhs = 2;
 }
 message BlockScalingConfig {
+  message ScaleSubdimensions {
+    repeated int64 dimensions = 1;
+  }
   message TensorBlockScalingConfig {
     int32 scale_idx = 1;
     optional int32 zero_idx = 2;
     repeated int64 strides = 3;
     repeated int64 steps = 4;
     repeated int64 block_sizes = 5;
+    repeated .xla.BlockScalingConfig.ScaleSubdimensions scale_subdimensions = 6;
   }
   .xla.BlockScalingConfig.TensorBlockScalingConfig lhs = 1;
   .xla.BlockScalingConfig.TensorBlockScalingConfig rhs = 2;

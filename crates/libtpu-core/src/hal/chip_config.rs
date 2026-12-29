@@ -1,8 +1,8 @@
 //! Authentic `TpuChipConfigProto` and 8-generation `DeepSea` GCSR layout loader.
 //!
 //! Decodes all `30` `*_chip_configs_*.binarypb` descriptors, all `8` `*_chip_parts.binarypb`
-//! descriptors, and `current_tpu_runtime_abi.binarypb` (`base_abi_version == 167`) carved from
-//! official `libtpu.so` (`v0.0.54`) `filewrapper_toc` directly into generated `prost` structs
+//! descriptors, and `current_tpu_runtime_abi.binarypb` (`base_abi_version == 168`) carved from
+//! official `libtpu.so` (`v0.0.55`) `filewrapper_toc` directly into generated `prost` structs
 //! (`1:1` `.proto` sync), and maps every physical BAR0/BAR2 GCSR base address across `jxc`
 //! (`v2`/`v3`), `pxc` (`v4`/`v4lite`), `vxc` (`v5e`/`v5p`), `glc` (`v6e`), and `gfc` (`v7x`) into
 //! strongly-typed [`GenerationGcsrLayout`] tables.
@@ -22,8 +22,8 @@ use crate::types::{
     PhysicalHbmAddr, ReservedHbmWordOffset, TpuGeneration,
 };
 
-/// Canonical runtime ABI version enforced by `libtpu==0.0.54` (`current_tpu_runtime_abi.binarypb`).
-pub const OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION: i64 = 167;
+/// Canonical runtime ABI version enforced by `libtpu==0.0.55` (`current_tpu_runtime_abi.binarypb`).
+pub const OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION: i64 = 168;
 
 /// Brotli-compressed archive containing `current_tpu_runtime_abi.binarypb`, all `30`
 /// `*_chip_configs_*.binarypb` descriptors, and all `8` `*_chip_parts.binarypb` descriptors.
@@ -134,7 +134,7 @@ pub fn decode_runtime_abi_bytes(raw_bytes: &[u8]) -> LibTpuResult<TpuRuntimeAbiP
     TpuRuntimeAbiProto::decode_proto(raw_bytes)
 }
 
-/// Decodes the embedded official `current_tpu_runtime_abi.binarypb` (`base_abi_version == 167`).
+/// Decodes the embedded official `current_tpu_runtime_abi.binarypb` (`base_abi_version == 168`).
 ///
 /// # Errors
 ///

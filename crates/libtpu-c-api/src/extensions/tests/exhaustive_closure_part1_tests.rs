@@ -625,17 +625,18 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
             fp.abi_version_out
         };
 
-        let rt_base = mk_rt_abi(b"0.119.0-0.0.54-v5e", 0);
-        let rt_diff_plat = mk_rt_abi(b"0.119.0-0.0.54-v5e", 77);
-        let rt_diff_maj = mk_rt_abi(b"1.119.0-0.0.54-v5e", 0);
-        let rt_diff_min = mk_rt_abi(b"0.117.1-0.0.53.1-v5e", 0);
-        let rt_diff_gen = mk_rt_abi(b"0.119.0-0.0.54-v4", 0);
+        let rt_base = mk_rt_abi(b"0.120.0-0.0.55-v5e", 0);
+        let rt_diff_plat = mk_rt_abi(b"0.120.0-0.0.55-v5e", 77);
+        let rt_diff_maj = mk_rt_abi(b"1.120.0-0.0.55-v5e", 0);
+        let rt_diff_min = mk_rt_abi(b"0.119.0-0.0.54-v5e", 0);
+        let rt_diff_gen = mk_rt_abi(b"0.120.0-0.0.55-v4", 0);
+        let ex_ok_055 = mk_ex_abi(b"0.120.0-0.0.55-v5e", 0);
         let ex_ok_054 = mk_ex_abi(b"0.119.0-0.0.54-v5e", 0);
         let ex_ok = mk_ex_abi(b"0.117.2-0.0.53.2-v5e", 0);
         let ex_newer_min = mk_ex_abi(b"0.125.0-v5e", 0);
-        let ex_diff_maj = mk_ex_abi(b"1.119.0-v5e", 0);
-        let ex_diff_plat = mk_ex_abi(b"0.119.0-v5e", 77);
-        let ex_diff_gen = mk_ex_abi(b"0.119.0-v4", 0);
+        let ex_diff_maj = mk_ex_abi(b"1.120.0-v5e", 0);
+        let ex_diff_plat = mk_ex_abi(b"0.120.0-v5e", 77);
+        let ex_diff_gen = mk_ex_abi(b"0.120.0-v4", 0);
 
         for peer in [rt_base, rt_diff_plat, rt_diff_maj, rt_diff_min, rt_diff_gen] {
             let mut cmp = PJRT_AbiVersion_IsCompatible_Args {
@@ -651,6 +652,7 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
             );
         }
         for (ex_peer, expected_compat) in [
+            (ex_ok_055, 1_usize),
             (ex_ok_054, 1_usize),
             (ex_ok, 1_usize),
             (ex_newer_min, 0_usize),

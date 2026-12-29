@@ -61,7 +61,7 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
     OssRepoPin(
         key="openxla_stablehlo",
         repo="openxla/stablehlo",
-        commit="9fe4a1e9cedbe466af2d620c2fcf87459df32eb6",
+        commit="1d03e52ca775b31c22a0720166780faa7039d5b3",
         files=(
             "stablehlo/dialect/VhloOps.td",
             "stablehlo/dialect/VhloBytecode.cpp",
@@ -77,13 +77,13 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
         files=(
             "shardy/dialect/sdy/ir/ops.td",
             "shardy/dialect/sdy/ir/attrs.td",
-            "shardy/dialect/sdy/ir/bytecode.cpp",
+            "shardy/dialect/sdy/ir/dialect.td",
         ),
     ),
     OssRepoPin(
         key="openxla_xla",
         repo="openxla/xla",
-        commit="3a5f9d0536db11ee28b20747c863ce7c93315b10",
+        commit="7569bb963f908ae63e616c4f6b3ff959b4b8190f",
         files=(
             "xla/pjrt/c/pjrt_c_api.h",
             "xla/pjrt/c/pjrt_c_api_phase_compile_extension.h",
@@ -91,14 +91,18 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
             "xla/pjrt/c/pjrt_c_api_memory_descriptions_extension.h",
             "xla/pjrt/c/pjrt_c_api_ffi_extension.h",
             "xla/pjrt/c/pjrt_c_api_profiler_extension.h",
-            "xla/pjrt/c/pjrt_c_api_triton_extension.h",
+            "xla/pjrt/c/pjrt_c_api_abi_version_extension.h",
+            "xla/pjrt/c/pjrt_c_api_megascale_extension.h",
+            "xla/pjrt/c/pjrt_c_api_tpu_executable_extension.h",
+            "xla/pjrt/c/pjrt_c_api_tpu_topology_extension.h",
+            "xla/pjrt/c/pjrt_c_api_xla_transform_extension.h",
             "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h",
             "xla/backends/profiler/plugin/profiler_c_api.h",
             "xla/ffi/api/c_api.h",
             "xla/service/hlo.proto",
             "xla/xla_data.proto",
             "xla/xla.proto",
-            "xla/service/memory_space_assignment/memory_space_assignment.proto",
+            "xla/service/memory_space_assignment/memory_space_assignment.h",
         ),
     ),
     OssRepoPin(
@@ -118,7 +122,7 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
     OssRepoPin(
         key="jax_mosaic",
         repo="jax-ml/jax",
-        commit="f89b64d60e936e8612f15d8d5dd0c0003d5007fb",
+        commit="bf35a677e6f51fbe7f7355c20dc35f86859a493c",
         files=(
             "jax/_src/pallas/mosaic/primitives.py",
             "jax/_src/pallas/mosaic/lowering.py",
@@ -140,7 +144,7 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
     OssRepoPin(
         key="linux_gasket",
         repo="torvalds/linux",
-        commit="v6.6",
+        commit="2c85ebc57b3e1817b6ce1a6b703928e113a90442",
         files=(
             "drivers/staging/gasket/gasket.h",
             "drivers/staging/gasket/apex.h",
@@ -149,7 +153,7 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
     OssRepoPin(
         key="linux_uapi",
         repo="torvalds/linux",
-        commit="v6.12",
+        commit="adc218676eef25575469234709c2d87185ca223a",
         files=(
             "include/uapi/linux/vfio.h",
             "include/uapi/linux/dma-buf.h",
@@ -474,7 +478,7 @@ def validate_pjrt_header_against_golden(
     parsed = parse_pjrt_c_api_header(header_text)
     errors: list[str] = []
 
-    expected_minor = golden_layouts.get("pjrt_api_minor", 119)
+    expected_minor = golden_layouts.get("pjrt_api_minor", 120)
     if parsed["pjrt_api_minor"] != expected_minor:
         errors.append(
             f"PJRT_API_MINOR mismatch: header={parsed['pjrt_api_minor']} vs golden={expected_minor}"

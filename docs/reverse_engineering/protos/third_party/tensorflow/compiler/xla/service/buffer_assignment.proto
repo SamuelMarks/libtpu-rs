@@ -16,7 +16,6 @@ message BufferAssignmentAlgorithmProto {
     TEMPORAL = 3;
     FAST_MERGE = 4;
     FAST_SPLIT = 5;
-    FAST_MERGE_WITH_FALLBACK = 6;
   }
   optional .xla.buffer_assignment.BufferAssignmentAlgorithmProto.Value fallback_algorithm = 1;
 }

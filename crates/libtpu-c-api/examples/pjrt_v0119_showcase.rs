@@ -1,9 +1,8 @@
-//! Pure-Rust strongly-typed `libtpu==0.0.54` (`PJRT_Api` `v0.119`) showcase example.
+//! Pure-Rust backward-compatible `PJRT_Api` `v0.119` showcase delegator over `0.0.55` (`v0.120`).
 //!
-//! Demonstrates `GetPjrtApi` `v0.119` (`1,144` B, `138` slots), `PJRT_AbiVersion_Extension`
-//! (`0.0.54`, `ext_type = 20`), `StableHLO` + Mosaic compilation, TPU buffer execution, and
-//! `GetLibtpuSdkApi` hardware telemetry using the unified [`libtpu_core::error::LibTpuError`]
-//! error enum with zero unwrap or panic macros.
+//! Preserves the `pjrt_v0119_showcase` binary target while delegating cleanly through
+//! [`tpu::rust_ergonomic_api::run_pjrt_v0119_showcase`] to the `libtpu==0.0.55` (`PJRT_Api` `v0.120`)
+//! runtime using the unified [`libtpu_core::error::LibTpuError`] error enum.
 
 use libtpu_core::error::LibTpuError;
 use tpu::rust_ergonomic_api::run_pjrt_v0119_showcase;

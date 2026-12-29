@@ -1,6 +1,7 @@
 syntax = "proto3";
 package xla.gpu;
 import "third_party/tensorflow/compiler/xla/autotuning.proto";
+import "third_party/tensorflow/compiler/xla/backends/gpu/runtime/collective_types.proto";
 import "third_party/tensorflow/compiler/xla/codegen/xtile/xtile_config.proto";
 import "third_party/tensorflow/compiler/xla/stream_executor/gpu/blas_lt_matmul_algorithm.proto";
 import "third_party/tensorflow/compiler/xla/tsl/protobuf/dnn.proto";
@@ -132,6 +133,9 @@ message DynamicSliceConfig {
   int64 byte_offset = 2;
   int64 byte_stride = 3;
 }
+message CollectivePeerOpsConfig {
+  .xla.gpu.SymmetricMemoryTypeProto symmetric_memory_type = 1;
+}
 message FusionBackendConfig {
   reserved 3;
   reserved 7;
@@ -142,6 +146,7 @@ message FusionBackendConfig {
   .xla.xtile.CustomFusionConfig custom_fusion_config = 4;
   .xla.gpu.CuDnnFusionConfig cudnn_fusion_config = 5;
   .xla.gpu.TensorIrFusionConfig tensor_ir_fusion_config = 8;
+  .xla.gpu.CollectivePeerOpsConfig collective_peer_ops_config = 9;
 }
 message TensorIrFusionConfig {
   repeated int32 tile_size = 1;

@@ -2687,10 +2687,132 @@ std::string_view version() noexcept {
 
 AbiVersionInfo query_abi_version_info() noexcept {
   const PJRT_Api *api = GetPjrtApi();
-  return AbiVersionInfo{
-      api->pjrt_api_version.major_version, api->pjrt_api_version.minor_version,
-      static_cast<uint32_t>(LIBTPU_VERSION_PATCH), api->struct_size, version()};
+  return AbiVersionInfo{api->pjrt_api_version.major_version,
+                        api->pjrt_api_version.minor_version,
+                        static_cast<uint32_t>(LIBTPU_VERSION_PATCH),
+                        static_cast<int64_t>(LIBTPU_RUNTIME_BASE_ABI_VERSION),
+                        api->struct_size,
+                        version()};
 }
+
+std::string_view
+stepwatch_attributed_cause_name(StepwatchAttributedCause cause) noexcept {
+  return std::string_view(
+      libtpu_c11_stepwatch_attributed_cause_name(static_cast<int32_t>(cause)));
+}
+
+Result<std::vector<uint8_t>>
+execute_strided_gather(const StridedGatherSpec &spec,
+                       std::span<const uint8_t> host_src) noexcept {
+  if (spec.counts.size() != spec.src_byte_strides.size()) {
+    return Result<std::vector<uint8_t>>(
+        Status(LibTpuCStatus{3, nullptr},
+               "StridedGatherSpec counts/strides mismatch"));
+  }
+  size_t total_elems = 1U;
+  for (size_t cnt : spec.counts) {
+    total_elems *= cnt;
+  }
+  std::vector<uint8_t> out(total_elems * spec.element_size);
+  const LibTpuStridedGatherSpec c_spec{
+      spec.element_size,    spec.counts.size(), spec.counts.data(),
+      spec.src_byte_offset, spec.src_byte_size, spec.src_byte_strides.data()};
+  const int32_t rc = libtpu_c11_strided_gather(
+      &c_spec, host_src.data(), host_src.size(), out.data(), out.size());
+  if (rc != 0) {
+    return Result<std::vector<uint8_t>>(
+        Status(LibTpuCStatus{rc, nullptr}, "StridedGatherSpec bounds invalid"));
+  }
+  return Result<std::vector<uint8_t>>(
+      static_cast<std::vector<uint8_t> &&>(out));
+}
+
+} // namespace libtpu
+
+extern "C" {
+
+const char *libtpu_c11_stepwatch_attributed_cause_name(int32_t cause) {
+  static constexpr const char *kNames[8] = {
+      "STEPWATCH_CAUSE_UNSPECIFIED",
+      "MXLA_HOST_COMPUTE",
+      "MXLA_D2H_DMA",
+      "MXLA_H2D_DMA",
+      "MXLA_DCN_TX",
+      "MXLA_DCN_RX",
+      "MXLA_ICI_COLLECTIVE",
+      "MXLA_SPARSECORE_STALL",
+  };
+  if (cause < 0 || cause > 7) {
+    return kNames[0];
+  }
+  return kNames[cause];
+}
+
+int32_t libtpu_c11_strided_gather(const LibTpuStridedGatherSpec *spec,
+                                  const uint8_t *host_src, size_t host_src_len,
+                                  uint8_t *out_dst, size_t out_dst_len) {
+  if (spec == nullptr || spec->element_size == 0U || spec->rank > 6U) {
+    return 3;
+  }
+  if (spec->rank > 0U &&
+      (spec->counts == nullptr || spec->src_byte_strides == nullptr)) {
+    return 3;
+  }
+  if (spec->src_byte_offset < 0 || spec->src_byte_size > host_src_len) {
+    return 3;
+  }
+  size_t total_elems = 1U;
+  ptrdiff_t min_delta = 0;
+  ptrdiff_t max_delta = 0;
+  for (size_t d = 0U; d < spec->rank; ++d) {
+    const size_t cnt = spec->counts[d];
+    total_elems *= cnt;
+    if (cnt > 1U) {
+      const ptrdiff_t span =
+          static_cast<ptrdiff_t>(cnt - 1U) * spec->src_byte_strides[d];
+      if (span < 0) {
+        min_delta += span;
+      } else {
+        max_delta += span;
+      }
+    }
+  }
+  const size_t needed_out = total_elems * spec->element_size;
+  if (needed_out == 0U) {
+    return 0;
+  }
+  if (host_src == nullptr || out_dst == nullptr || out_dst_len < needed_out) {
+    return 3;
+  }
+  const ptrdiff_t min_off = spec->src_byte_offset + min_delta;
+  const ptrdiff_t max_end = spec->src_byte_offset + max_delta +
+                            static_cast<ptrdiff_t>(spec->element_size);
+  if (min_off < 0 || static_cast<size_t>(max_end) > spec->src_byte_size) {
+    return 3;
+  }
+  size_t coord[6] = {0U, 0U, 0U, 0U, 0U, 0U};
+  for (size_t idx = 0U; idx < total_elems; ++idx) {
+    ptrdiff_t byte_pos = spec->src_byte_offset;
+    for (size_t d = 0U; d < spec->rank; ++d) {
+      byte_pos += static_cast<ptrdiff_t>(coord[d]) * spec->src_byte_strides[d];
+    }
+    std::memcpy(out_dst + idx * spec->element_size,
+                host_src + static_cast<size_t>(byte_pos), spec->element_size);
+    for (size_t rev = spec->rank; rev > 0U; --rev) {
+      const size_t axis = rev - 1U;
+      coord[axis] += 1U;
+      if (coord[axis] < spec->counts[axis]) {
+        break;
+      }
+      coord[axis] = 0U;
+    }
+  }
+  return 0;
+}
+
+} // extern "C"
+
+namespace libtpu {
 
 Result<std::string>
 build_megascale_error_digest_test_event(bool is_sparse) noexcept {

@@ -358,7 +358,75 @@ pub const DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54: &str = concat!(
     "}\n",
 );
 
-/// Parses and validates a `StepWatchConfig` textproto payload (`0.0.54` `stepwatch_config.textproto`).
+/// Embedded `stepwatch_config.textproto` (`1,174` bytes) from `libtpu==0.0.55` `filewrapper_toc`.
+pub const DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_55: &str = concat!(
+    "# proto-file: g3     /platforms/xla/tools/stepwatch/stepwatch.proto\n",
+    "# proto-message: xla.tools.stepwatch.StepWatchConfig\n\n",
+    "# Watched metrics ordered from highest to lowest causal priority.\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/compute/latency\"\n",
+    "  group_by_fields: [\"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  attributed_cause: MXLA_HOST_COMPUTE\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/host_command/d2h_transfer_latency\"\n",
+    "  group_by_fields: [\"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  attributed_cause: MXLA_D2H_DMA\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/host_command/h2d_transfer_latency\"\n",
+    "  group_by_fields: [\"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  attributed_cause: MXLA_H2D_DMA\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/network/transfer_latency\"\n",
+    "  group_by_fields: [\"type\", \"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  attributed_cause: MXLA_DCN_TX\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/network/inbound_transfer_latency\"\n",
+    "  group_by_fields: [\"type\", \"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  attributed_cause: MXLA_DCN_RX\n",
+    "}\n",
+);
+
+/// Normalizes legacy `0.0.54` `WatchedMetric` `cause:` field labels into `0.0.55` `attributed_cause:`.
+///
+/// # Arguments
+///
+/// * `textproto` - Input `StepWatchConfig` textproto string.
+fn normalize_legacy_stepwatch_textproto(textproto: &str) -> std::borrow::Cow<'_, str> {
+    if !textproto.contains("cause:") || textproto.contains("attributed_cause:") {
+        return std::borrow::Cow::Borrowed(textproto);
+    }
+    let mut normalized = String::with_capacity(textproto.len() + 64);
+    for (idx, line) in textproto.lines().enumerate() {
+        if idx > 0 {
+            normalized.push('\n');
+        }
+        let trimmed_start = line.trim_start();
+        if let Some(rest) = trimmed_start.strip_prefix("cause:") {
+            let indent_len = line.len() - trimmed_start.len();
+            normalized.push_str(line.get(..indent_len).unwrap_or(""));
+            normalized.push_str("attributed_cause:");
+            normalized.push_str(rest);
+        } else {
+            normalized.push_str(line);
+        }
+    }
+    if textproto.ends_with('\n') {
+        normalized.push('\n');
+    }
+    std::borrow::Cow::Owned(normalized)
+}
+
+/// Parses and validates a `StepWatchConfig` textproto payload (`0.0.55` `stepwatch_config.textproto`,
+/// with backward-compatible acceptance of legacy `0.0.54` `cause:` labels).
 ///
 /// # Arguments
 ///
@@ -372,8 +440,9 @@ pub fn parse_stepwatch_config_textproto(
     textproto: &str,
 ) -> LibTpuResult<crate::proto::StepwatchConfigProto> {
     use crate::proto::ProtoSchemaMessage as _;
+    let normalized = normalize_legacy_stepwatch_textproto(textproto);
     let mut parsed =
-        crate::proto::StepwatchConfigProto::from_proto_text(textproto).map_err(|err| {
+        crate::proto::StepwatchConfigProto::from_proto_text(&normalized).map_err(|err| {
             LibTpuError::StepwatchConfigError {
                 field: "textproto",
                 reason: err.to_string(),
@@ -393,11 +462,8 @@ pub fn parse_stepwatch_config_textproto(
         });
     }
     parsed.sampling_period_seconds = Some(sampling_s);
-    parsed.samples_to_keep.get_or_insert(2);
-    parsed.max_timeout_reports_per_minute.get_or_insert(2);
-    parsed.baseline_window_seconds.get_or_insert(60);
-    parsed.report_every_n_samples.get_or_insert(2);
     parsed.target_baseline_samples.get_or_insert(64);
+    parsed.max_timeout_reports_per_minute.get_or_insert(2);
     for metric in &mut parsed.metrics {
         if metric.metric_name.as_deref().unwrap_or("").is_empty() {
             return Err(LibTpuError::StepwatchConfigError {
@@ -405,23 +471,21 @@ pub fn parse_stepwatch_config_textproto(
                 reason: String::from("WatchedMetric.metric_name must be non-empty"),
             });
         }
+        metric.min_samples.get_or_insert(4);
         metric.ewma_ratio_threshold.get_or_insert(3.0);
-        metric.min_abs_value.get_or_insert(20_000.0);
-        metric.min_samples_for_percentile.get_or_insert(4);
         metric.job_median_multiplier.get_or_insert(4.0);
         metric.min_baseline_workers.get_or_insert(8);
-        metric.fallback_abs_ceiling.get_or_insert(25_000.0);
     }
     Ok(parsed)
 }
 
-/// Returns the parsed default `0.0.54` [`crate::proto::StepwatchConfigProto`] from [`DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54`].
+/// Returns the parsed default `0.0.55` [`crate::proto::StepwatchConfigProto`] from [`DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_55`].
 ///
 /// # Errors
 ///
 /// Returns [`LibTpuError::StepwatchConfigError`] if the embedded textproto fails validation.
 pub fn default_stepwatch_config() -> LibTpuResult<crate::proto::StepwatchConfigProto> {
-    parse_stepwatch_config_textproto(DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54)
+    parse_stepwatch_config_textproto(DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_55)
 }
 
 /// Constructs a synthetic `0.0.54` [`crate::proto::DeviceDebugEventProto`] carrying a [`crate::proto::MegascaleErrorDigestEventProto`] matching `sdk.so`'s

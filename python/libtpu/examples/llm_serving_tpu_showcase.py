@@ -1,4 +1,4 @@
-"""First-class LLM Serving Engine TPU showcase (`SGLang-JAX` / `vLLM-TPU` pipeline, `0.0.54`).
+"""First-class LLM Serving Engine TPU showcase (`SGLang-JAX` / `vLLM-TPU` pipeline, `0.0.55`).
 
 Models and validates the production TPU LLM serving pipeline across physical Cloud TPUs
 and CPU / Apple Silicon emulated TPUs:
@@ -462,7 +462,7 @@ class LiveJaxLlmServingBackend:
 
 
 class NativePjrtLlmServingBackend:
-    """Offline `libtpu.TpuClient` PJRT C-ABI (`v0.119`) LLM serving pipeline adapter."""
+    """Offline `libtpu.TpuClient` PJRT C-ABI (`v0.120`) LLM serving pipeline adapter."""
 
     def execute_showcase(self, config: ExampleRunConfig, trace_dir: Path) -> LlmServingOutcome:
         """Executes 4-chip TP `BF16`/`FP8` prefill + `pallas_ragged_paged_attention` decode on PJRT.

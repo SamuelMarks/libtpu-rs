@@ -1,7 +1,7 @@
 """Drop-in `libtpu.sdk.diagnostics` module providing offline parsers for TPU diagnostic artifacts.
 
 Replicates the exact functions (`read_compiler_metadata`, `read_stall_summaries`,
-`read_core_dump`) and protobuf wire schemas of `libtpu.sdk.diagnostics` in `sdk.so` (`v0.0.54`).
+`read_core_dump`) and protobuf wire schemas of `libtpu.sdk.diagnostics` in `sdk.so` (`v0.0.55`).
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ from typing import TypedDict
 from libtpu.sdk.tpumonitoring import PmuTelemetrySnapshot, get_pmu_telemetry_snapshot
 
 
-class CompilerMetadataReport(TypedDict):
-    """Sanitized compiler metadata dictionary returned by `read_compiler_metadata`."""
+class _CompilerMetadataRequired(TypedDict):
+    """Required fields of `CompilerMetadataReport`."""
 
     program_id: int
     replica_count: int
@@ -25,6 +25,20 @@ class CompilerMetadataReport(TypedDict):
     optimized_hlo_instruction_count: int
     module_name: str
     executable_fingerprint: str
+
+
+class CompilerMetadataReport(_CompilerMetadataRequired, total=False):
+    """Sanitized compiler metadata dictionary returned by `read_compiler_metadata` (`0.0.55`)."""
+
+    linker_fixup_kind: str
+
+
+_LINKER_FIXUP_KIND_NAMES: dict[int, str] = {
+    0: "NO_REWRITE",
+    1: "HLO_STRING",
+    2: "HLO_INSTRUCTION_PROTO",
+    3: "HLO_MODULE_ID",
+}
 
 
 class CoreIdentifierDict(TypedDict):
@@ -466,6 +480,23 @@ def _iter_proto_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
     return fields
 
 
+def decode_linker_fixup_options(data: bytes) -> str:
+    """Decodes a `0.0.55` `LinkerFixupOptions` (`compiler_metadata_options.proto`) submessage.
+
+    Args:
+        data: Wire-encoded `platforms_deepsea.jellyfish.xdb.LinkerFixupOptions` bytes.
+
+    Returns:
+        Canonical `LinkerFixupOptions.FixupKind` enum name (`"NO_REWRITE"`, `"HLO_STRING"`,
+        `"HLO_INSTRUCTION_PROTO"`, `"HLO_MODULE_ID"`, or `"UNKNOWN"`).
+    """
+    fixup_kind_num = 0
+    for fnum, _, val in _iter_proto_fields(data):
+        if fnum == 1 and isinstance(val, int):
+            fixup_kind_num = _to_signed(val, 32)
+    return _LINKER_FIXUP_KIND_NAMES.get(fixup_kind_num, "UNKNOWN")
+
+
 def read_compiler_metadata(path: str | os.PathLike[str]) -> CompilerMetadataReport:
     """Read a `CompilerMetadata` binary proto and extract sanitized fields.
 
@@ -473,7 +504,8 @@ def read_compiler_metadata(path: str | os.PathLike[str]) -> CompilerMetadataRepo
         path: Path to the `tpu_compiler_metadata_*.pb` file.
 
     Returns:
-        A dict with program identity, topology, and compilation stats.
+        A dict with program identity, topology, compilation stats, and optional `0.0.55`
+        `linker_fixup_kind` when `LinkerFixupOptions` (`tag 525000295`) is present.
 
     Raises:
         FileNotFoundError: If `path` does not exist.
@@ -496,6 +528,7 @@ def read_compiler_metadata(path: str | os.PathLike[str]) -> CompilerMetadataRepo
     optimized_hlo_instruction_count: int = 0
     module_name: str = ""
     executable_fingerprint: str = ""
+    linker_fixup_kind: str | None = None
 
     for fnum, wtype, val in fields:
         if fnum == 9 and isinstance(val, int):
@@ -514,8 +547,10 @@ def read_compiler_metadata(path: str | os.PathLike[str]) -> CompilerMetadataRepo
             module_name = val.decode("utf-8")
         elif fnum == 26 and wtype == 2 and isinstance(val, bytes):
             executable_fingerprint = val.decode("utf-8", errors="replace")
+        elif fnum == 525_000_295 and wtype == 2 and isinstance(val, bytes):
+            linker_fixup_kind = decode_linker_fixup_options(val)
 
-    return {
+    report: CompilerMetadataReport = {
         "program_id": program_id,
         "replica_count": replica_count,
         "num_cores_per_replica": num_cores_per_replica,
@@ -525,6 +560,9 @@ def read_compiler_metadata(path: str | os.PathLike[str]) -> CompilerMetadataRepo
         "module_name": module_name,
         "executable_fingerprint": executable_fingerprint,
     }
+    if linker_fixup_kind is not None:
+        report["linker_fixup_kind"] = linker_fixup_kind
+    return report
 
 
 def _parse_core_identifier(data: bytes) -> CoreIdentifierDict:
@@ -930,7 +968,7 @@ def read_stall_summaries(
                     "local_host_id": 0,
                     "host_count": 1,
                     "chips_per_host": 4,
-                    "libtpu_build": "0.0.54",
+                    "libtpu_build": "0.0.55",
                     "triggers": list(pmu_triggers),
                 }
             else:
@@ -1600,6 +1638,7 @@ __all__: list[str] = [
     "StallSummaryReportDict",
     "StallTriggerInfoDict",
     "compute_torus_route_hops",
+    "decode_linker_fixup_options",
     "emit_proto_schema",
     "evaluate_stepwatch_pmu_stall_triggers",
     "get_host_simd_capabilities",

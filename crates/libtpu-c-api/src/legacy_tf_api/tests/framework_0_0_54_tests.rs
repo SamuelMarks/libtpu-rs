@@ -51,7 +51,7 @@ fn test_phase5_jax_torchtpu_and_tensorflow_0_0_54_lifecycles() {
         let shlo_cur_ptr = attr_slice
             .get(1)
             .map_or(ptr::null(), |a| a.value_payload as *const i64);
-        assert_eq!(std::slice::from_raw_parts(shlo_cur_ptr, 3), &[1, 27, 1]);
+        assert_eq!(std::slice::from_raw_parts(shlo_cur_ptr, 3), &[1, 27, 4]);
         let shlo_min_ptr = attr_slice
             .get(2)
             .map_or(ptr::null(), |a| a.value_payload as *const i64);
@@ -241,8 +241,30 @@ fn test_phase5_jax_torchtpu_and_tensorflow_0_0_54_lifecycles() {
         assert!(!err_mismatch.is_null());
         drop(Box::from_raw(err_mismatch));
 
-        let neg_strides = [-4_i64, 4];
-        h2d_args.byte_strides = neg_strides.as_ptr();
+        // 0.0.55 StridedGatherProto negative-stride view (`data` at row 1 `&src_f32[3]`, `strides = [-12, 4]`)
+        let neg_view_strides = [-12_i64, 4];
+        h2d_args.data = src_f32.as_ptr().add(3).cast();
+        h2d_args.byte_strides = neg_view_strides.as_ptr();
+        h2d_args.num_byte_strides = 2;
+        assert!(
+            crate::pjrt_client_api::PJRT_Client_BufferFromHostBuffer(
+                ptr::addr_of_mut!(h2d_args).cast()
+            )
+            .is_null()
+        );
+        d2h_args.src = h2d_args.out_buffer;
+        dst_f32 = [0.0; 6];
+        assert!(
+            crate::pjrt_buffer_api::PJRT_Buffer_ToHostBuffer(ptr::addr_of_mut!(d2h_args).cast())
+                .is_null()
+        );
+        assert_eq!(dst_f32, [4.0, 5.0, 6.0, 1.0, 2.0, 3.0]);
+        crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(h2d_args.out_buffer);
+        h2d_args.data = src_f32.as_ptr().cast();
+
+        // Overflowing negative stride (`i64::MIN`) must fail with `StridedGatherPlanInvalid`
+        let neg_ovf_strides = [i64::MIN, 4];
+        h2d_args.byte_strides = neg_ovf_strides.as_ptr();
         h2d_args.num_byte_strides = 2;
         let err_neg = crate::pjrt_client_api::PJRT_Client_BufferFromHostBuffer(
             ptr::addr_of_mut!(h2d_args).cast(),

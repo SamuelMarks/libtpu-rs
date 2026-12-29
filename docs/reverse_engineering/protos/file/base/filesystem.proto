@@ -1,6 +1,6 @@
 syntax = "proto2";
 package file;
-import "n2a/p4r2d3/bridge/proto/message_set.proto";
+import "net/proto2/bridge/proto/message_set.proto";
 message CreateDirRecursed {
   extend .proto2.bridge.MessageSet {
     optional .file.CreateDirRecursed message_set_extension = 55478377;

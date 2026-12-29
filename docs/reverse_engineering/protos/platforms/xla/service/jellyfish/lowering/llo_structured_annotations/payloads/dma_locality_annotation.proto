@@ -1,0 +1,6 @@
+syntax = "proto3";
+package xla.jellyfish.annotations;
+message DmaLocalityAnnotationProto {
+  bool is_chip_local = 1;
+  bool is_device_local = 2;
+}

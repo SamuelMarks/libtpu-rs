@@ -17,18 +17,20 @@
 extern "C" {
 #endif
 
-/** @brief Semantic version string for `libtpu-rs` (`"0.0.54"`). */
-#define LIBTPU_VERSION_STRING "0.0.54"
+/** @brief Semantic version string for `libtpu-rs` (`"0.0.55"`). */
+#define LIBTPU_VERSION_STRING "0.0.55"
 /** @brief Major release version component (`0`). */
 #define LIBTPU_VERSION_MAJOR 0
 /** @brief Minor release version component (`0`). */
 #define LIBTPU_VERSION_MINOR 0
-/** @brief Patch release version component (`54`). */
-#define LIBTPU_VERSION_PATCH 54
+/** @brief Patch release version component (`55`). */
+#define LIBTPU_VERSION_PATCH 55
 /** @brief Exported `PJRT_Api` major version (`0`). */
 #define LIBTPU_PJRT_API_MAJOR 0
-/** @brief Exported `PJRT_Api` minor version (`119`). */
-#define LIBTPU_PJRT_API_MINOR 119
+/** @brief Exported `PJRT_Api` minor version (`120`). */
+#define LIBTPU_PJRT_API_MINOR 120
+/** @brief Exported `TpuRuntimeAbi` base ABI version (`168` in `0.0.55`). */
+#define LIBTPU_RUNTIME_BASE_ABI_VERSION 168
 
 /** @brief Opaque PJRT error handle (`PJRT_Error`). */
 typedef struct PJRT_Error PJRT_Error;
@@ -165,7 +167,7 @@ typedef struct PJRT_Api_Version {
   const PJRT_Extension_Base *extension_start;
   /** @brief Major PJRT version (`0`). */
   int32_t major_version;
-  /** @brief Minor PJRT version (`119`). */
+  /** @brief Minor PJRT version (`120`). */
   int32_t minor_version;
 } PJRT_Api_Version;
 
@@ -178,7 +180,7 @@ typedef struct PJRT_Api {
   /** @brief Pointer to the first `PJRT_Extension_Base` in the 18-node TPU
    * extension chain. */
   const PJRT_Extension_Base *extension_start;
-  /** @brief Embedded 24-byte `PJRT_Api_Version` (`0.119`). */
+  /** @brief Embedded 24-byte `PJRT_Api_Version` (`0.120`). */
   PJRT_Api_Version pjrt_api_version;
   /** @brief Slot 1 (`0x028`): `PJRT_Error_Destroy`. */
   PjrtVoidFn pjrt_error_destroy;
@@ -1442,7 +1444,7 @@ typedef struct TFNPD_PluginParams {
   const char *compilation_device_name;
   /** @brief Output priority (`55`). */
   int32_t priority;
-  /** @brief Output pluggable device flag (`false` in `0.0.54`). */
+  /** @brief Output pluggable device flag (`false` in `0.0.55`). */
   bool is_pluggable_device;
   /** @brief Output on-demand PJRT compile flag (`true`). */
   bool use_pjrt_on_demand_compile;
@@ -1463,7 +1465,7 @@ struct XLA_Shape;
 
 /**
  * @brief `176`-byte (`0xb0`) `TFNPD_Api` vtable returned by `TFNPD_InitPlugin`
- * in `libtpu==0.0.54`.
+ * in `libtpu==0.0.55`.
  */
 typedef struct TFNPD_Api {
   /** @brief Size of this struct (`176`). */
@@ -2282,9 +2284,9 @@ void TpuDriver_FreeEvent(TpuEvent *event);
 TpuStatus *TpuDriver_Reset(TpuDriver *driver);
 
 /**
- * @brief Returns the `TpuDriver` API version string (`"0.0.54"`)
+ * @brief Returns the `TpuDriver` API version string (`"0.0.55"`)
  * (`TpuDriver_Version`).
- * @return Non-null static C string `"0.0.54"`.
+ * @return Non-null static C string `"0.0.55"`.
  */
 const char *TpuDriver_Version(void);
 
@@ -5087,9 +5089,9 @@ typedef struct PJRT_Client_CreateViewOfDeviceBuffer_Args {
 } PJRT_Client_CreateViewOfDeviceBuffer_Args;
 
 /**
- * @brief Returns the null-terminated semantic version string (`"0.0.54"`) of
+ * @brief Returns the null-terminated semantic version string (`"0.0.55"`) of
  * the linked `libtpu-rs` runtime (`libtpu_rs_version`).
- * @return Non-null static C string `"0.0.54"`.
+ * @return Non-null static C string `"0.0.55"`.
  */
 const char *libtpu_rs_version(void);
 
@@ -5777,6 +5779,73 @@ typedef struct LibTpuLowerWgslBundleArgs {
  */
 LibTpuCStatus
 libtpu_rs_lower_hlo_to_wgsl_bundle_proto(LibTpuLowerWgslBundleArgs *args);
+
+/**
+ * @brief Strongly-typed C11 `libtpu==0.0.55` `stepwatch.proto`
+ * `attributed_cause` discriminant (`LibTpuStepwatchAttributedCause`).
+ */
+typedef enum LibTpuStepwatchAttributedCause {
+  /** @brief Unspecified StepWatch cause (`0`). */
+  LIBTPU_STEPWATCH_CAUSE_UNSPECIFIED = 0,
+  /** @brief Host compute stall (`MXLA_HOST_COMPUTE`, `1`). */
+  LIBTPU_STEPWATCH_CAUSE_MXLA_HOST_COMPUTE = 1,
+  /** @brief Device-to-host DMA stall (`MXLA_D2H_DMA`, `2`). */
+  LIBTPU_STEPWATCH_CAUSE_MXLA_D2H_DMA = 2,
+  /** @brief Host-to-device DMA stall (`MXLA_H2D_DMA`, `3`). */
+  LIBTPU_STEPWATCH_CAUSE_MXLA_H2D_DMA = 3,
+  /** @brief DCN transmit stall (`MXLA_DCN_TX`, `4`). */
+  LIBTPU_STEPWATCH_CAUSE_MXLA_DCN_TX = 4,
+  /** @brief DCN receive stall (`MXLA_DCN_RX`, `5`). */
+  LIBTPU_STEPWATCH_CAUSE_MXLA_DCN_RX = 5,
+  /** @brief ICI collective stall (`MXLA_ICI_COLLECTIVE`, `6`). */
+  LIBTPU_STEPWATCH_CAUSE_MXLA_ICI_COLLECTIVE = 6,
+  /** @brief SparseCore stall (`MXLA_SPARSECORE_STALL`, `7`). */
+  LIBTPU_STEPWATCH_CAUSE_MXLA_SPARSECORE_STALL = 7
+} LibTpuStepwatchAttributedCause;
+
+/**
+ * @brief Strongly-typed C11 `libtpu==0.0.55` `xla.StridedGatherProto`
+ * host-buffer gather plan (`LibTpuStridedGatherSpec`, `48` bytes on 64-bit).
+ */
+typedef struct LibTpuStridedGatherSpec {
+  /** @brief Non-zero element byte width (`element_size`). */
+  size_t element_size;
+  /** @brief Number of logical axes (`0..=6`). */
+  size_t rank;
+  /** @brief Axis extent array of length `rank` (`counts`). */
+  const size_t *counts;
+  /** @brief Starting byte offset inside `host_src` (`src_byte_offset`). */
+  ptrdiff_t src_byte_offset;
+  /** @brief Accessible window byte span inside `host_src` (`src_byte_size`). */
+  size_t src_byte_size;
+  /** @brief Signed byte stride array of length `rank` (`src_byte_strides`). */
+  const ptrdiff_t *src_byte_strides;
+} LibTpuStridedGatherSpec;
+
+/**
+ * @brief Returns the canonical `0.0.55` `stepwatch.proto` `attributed_cause`
+ * name string for `cause` (`libtpu_c11_stepwatch_attributed_cause_name`).
+ * @param cause Numeric `LibTpuStepwatchAttributedCause` discriminant.
+ * @return Non-null static C string name (`"STEPWATCH_CAUSE_UNSPECIFIED"` when
+ * outside `0..=7`).
+ */
+const char *libtpu_c11_stepwatch_attributed_cause_name(int32_t cause);
+
+/**
+ * @brief Executes a checked `0.0.55` `StridedGatherSpec` host-buffer gather
+ * (`libtpu_c11_strided_gather`), supporting arbitrary positive and negative
+ * strides without panic or out-of-bounds reads.
+ * @param spec Non-null pointer to `LibTpuStridedGatherSpec`.
+ * @param host_src Source host allocation byte pointer.
+ * @param host_src_len Total readable byte length of `host_src`.
+ * @param out_dst Contiguous destination byte buffer.
+ * @param out_dst_len Capacity of `out_dst` in bytes.
+ * @return `0` (`OK`) on success or `3` (`INVALID_ARGUMENT`) on malformed or
+ * out-of-bounds gather bounds.
+ */
+int32_t libtpu_c11_strided_gather(const LibTpuStridedGatherSpec *spec,
+                                  const uint8_t *host_src, size_t host_src_len,
+                                  uint8_t *out_dst, size_t out_dst_len);
 
 /** @cond INTERNAL */
 #if defined(__cplusplus)

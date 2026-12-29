@@ -846,6 +846,10 @@ pub use self::dcn_wire_transport::*;
 ///
 mod torus_collective_engine;
 pub use self::torus_collective_engine::*;
+/// `libtpu==0.0.55` Superpod `TopologyShape`, `TpuGenerationProto`, and `MegaScale` extensions.
+///
+pub mod v055_topology_megascale;
+pub use self::v055_topology_megascale::*;
 
 /// Unit tests for `DistributedCoordinator`, DCN TCP transport, and `TorusIciRouter`.
 ///

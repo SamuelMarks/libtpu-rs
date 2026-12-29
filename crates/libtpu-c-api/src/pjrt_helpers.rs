@@ -1042,7 +1042,7 @@ pub(crate) static GLOBAL_PLUGIN_ATTRIBUTES: [crate::pjrt_types::PJRT_NamedValue;
         name: c"xla_tpu_version".as_ptr(),
         name_size: 15,
         value_type_and_pad: 1,
-        value_payload: 54,
+        value_payload: 55,
         value_size: 1,
     },
     crate::pjrt_types::PJRT_NamedValue {
@@ -1065,19 +1065,19 @@ pub(crate) static GLOBAL_PLUGIN_ATTRIBUTES: [crate::pjrt_types::PJRT_NamedValue;
     },
 ];
 
-/// Upstream `libtpu==0.0.54` (`PJRT_Api` `v0.119`) `stablehlo_current_version` triple (`[1, 27, 1]`).
-pub(crate) static STABLEHLO_CURRENT_VERSION_TRIPLE: [i64; 3] = [1, 27, 1];
+/// Upstream `libtpu==0.0.55` (`PJRT_Api` `v0.120`) `stablehlo_current_version` triple (`[1, 27, 4]`).
+pub(crate) static STABLEHLO_CURRENT_VERSION_TRIPLE: [i64; 3] = [1, 27, 4];
 
-/// Upstream `libtpu==0.0.54` (`PJRT_Api` `v0.119`) `stablehlo_minimum_version` triple (`[0, 9, 0]`).
+/// Upstream `libtpu==0.0.55` (`PJRT_Api` `v0.120`) `stablehlo_minimum_version` triple (`[0, 9, 0]`).
 pub(crate) static STABLEHLO_MINIMUM_VERSION_TRIPLE: [i64; 3] = [0, 9, 0];
 
 /// Process-lifetime XLA plugin attributes returned by [`crate::PJRT_Plugin_Attributes`].
 static XLA_PLUGIN_ATTRIBUTES: std::sync::OnceLock<[crate::pjrt_types::PJRT_NamedValue; 3]> =
     std::sync::OnceLock::new();
 
-/// Returns the canonical 3-element XLA plugin attributes array matching `GetXlaPluginCAttributes()` in `0.0.54` `libtpu.so`:
+/// Returns the canonical 3-element XLA plugin attributes array matching `GetXlaPluginCAttributes()` in `0.0.55` `libtpu.so`:
 ///
-/// `xla_version = 2`, `stablehlo_current_version = [1, 27, 1]`, and `stablehlo_minimum_version = [0, 9, 0]`.
+/// `xla_version = 2`, `stablehlo_current_version = [1, 27, 4]`, and `stablehlo_minimum_version = [0, 9, 0]`.
 #[must_use]
 pub(crate) fn global_xla_plugin_attributes() -> &'static [crate::pjrt_types::PJRT_NamedValue; 3] {
     XLA_PLUGIN_ATTRIBUTES.get_or_init(|| {

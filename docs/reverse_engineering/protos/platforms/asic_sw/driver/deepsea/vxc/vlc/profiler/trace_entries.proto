@@ -360,6 +360,8 @@ message ThrottleEvent {
     POWER_RAIL_UNSPECIFIED = 0;
     POWER_RAIL_VDD_CORE = 1;
     POWER_RAIL_HBM = 2;
+    POWER_RAIL_VDD_UNCORE = 3;
+    POWER_RAIL_VDD_CH = 4;
   }
   enum CoreTypeValues {
     CORE_TYPE_UNSPECIFIED = 0;
@@ -382,6 +384,8 @@ message PowerLevelEvent {
     POWER_RAIL_UNSPECIFIED = 0;
     POWER_RAIL_VDD_CORE = 1;
     POWER_RAIL_HBM = 2;
+    POWER_RAIL_VDD_UNCORE = 3;
+    POWER_RAIL_VDD_CH = 4;
   }
   optional .asic_sw.driver.deepsea.vxc.vlc.profiler.PowerLevelEvent.PowerRailValues power_rail = 1;
   optional uint32 die_index = 2;

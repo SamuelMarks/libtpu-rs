@@ -1,7 +1,7 @@
 syntax = "proto2";
 package wireless.android.privacy;
 import "logs/proto/logs_annotations/logs_annotations.proto";
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 import "storage/datapol/annotations/proto/semantic_annotations.proto";
 import "wireless/android/privacy/annotations/proto/collection_basis_annotations_enums.proto";
 message CollectionUseCaseWrapped {

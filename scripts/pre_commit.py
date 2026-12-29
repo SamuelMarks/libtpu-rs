@@ -9,8 +9,8 @@ Performs:
 3. Single-pass strict linting, static analysis, and doc-coverage generation across Rust
    (`cargo clippy`, `cargo +nightly doc --coverage`), Python (`ruff check`, `mypy --strict`),
    and C/C++ (`doxygen`).
-4. Official Google `libtpu` (`libtpu.so` v0.0.54) binary ABI & Python wheel API compatibility
-   verification (`PJRT_Api` v0.119 1,144-byte vtable, `LibtpuSdk_Api` v0.1 144-byte vtable,
+4. Official Google `libtpu` (`libtpu.so` v0.0.55) binary ABI & Python wheel API compatibility
+   verification (`PJRT_Api` v0.120 1,144-byte vtable, `LibtpuSdk_Api` v0.1 144-byte vtable,
    18-node PJRT extension linked list, 79 exported dynamic C symbols, `#[repr(C)]` struct sizes).
 5. Sub-second 1:1 bidirectional `.proto` <-> Rust `prost` schema parity verification via
    SHA-256 verified `generated_proto_sync_manifest.json` (with full `.rs` parser fallback).
@@ -3037,7 +3037,7 @@ def verify_binary_vtable_abi(cdylib_path: Path) -> list[str]:
     ver_major = ctypes.c_int32.from_address(pjrt_api_addr + 0x20).value
     ver_minor = ctypes.c_int32.from_address(pjrt_api_addr + 0x24).value
     null_pjrt_slots = [idx for idx in range(5, 143) if int(qwords[idx]) == 0]
-    if (struct_size, ver_size, ver_major, ver_minor) != (1144, 24, 0, 119) or null_pjrt_slots:
+    if (struct_size, ver_size, ver_major, ver_minor) != (1144, 24, 0, 120) or null_pjrt_slots:
         errors.append(
             f"PJRT_Api header/slots mismatch: size={struct_size}, "
             f"ver=({ver_size},{ver_major},{ver_minor}), null_slots={null_pjrt_slots}"
@@ -3106,7 +3106,7 @@ def hook_abi(
     json_out: Path | None = None,
     snapshot: WorkspaceSourceSnapshot | None = None,
 ) -> int:
-    """Verifies 100% binary C ABI and Python SDK parity with official Google `libtpu` (`v0.0.54`).
+    """Verifies 100% binary C ABI and Python SDK parity with official Google `libtpu` (`v0.0.55`).
 
     Args:
         repo_root: Path to the workspace root directory.
@@ -3118,7 +3118,7 @@ def hook_abi(
         Zero on success, or non-zero if any ABI compatibility check fails.
     """
     _ = check_only
-    print("==> [abi] Verifying Google libtpu (v0.0.54) C ABI & vtable compatibility...")
+    print("==> [abi] Verifying Google libtpu (v0.0.55) C ABI & vtable compatibility...")
     src_errors = verify_rust_and_c_abi_sources(repo_root, snapshot=snapshot)
     if src_errors:
         for err_msg in src_errors:
@@ -3190,7 +3190,7 @@ def hook_abi(
 
     print(
         f"==> [abi] Verified {len(GOOGLE_LIBTPU_EXPORTED_SYMBOLS)} exported symbols, "
-        "PJRT_Api v0.119 (1144B, 138 slots), 18 PJRT extensions, LibtpuSdk_Api v0.1 (144B), "
+        "PJRT_Api v0.120 (1144B, 138 slots), 18 PJRT extensions, LibtpuSdk_Api v0.1 (144B), "
         "and TpuDriverFn (224B, 28 slots)."
     )
     return 0

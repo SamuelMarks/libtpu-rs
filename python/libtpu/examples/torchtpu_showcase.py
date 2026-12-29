@@ -1,4 +1,4 @@
-"""First-class PyTorch (`2.15.0` + `TorchTPU` `0.3.0`) TPU showcase for `libtpu` (`0.0.54`).
+"""First-class PyTorch (`2.15.0` + `TorchTPU` `0.3.0`) TPU showcase for `libtpu` (`0.0.55`).
 
 Demonstrates and validates:
 1. Pre-import `libtpu.configure_library_path(for_torchtpu=True)` prior to
@@ -850,7 +850,7 @@ class LiveTorchTpuBackend:
 
 
 class NativePjrtTorchTpuBackend:
-    """Deterministic `libtpu.TpuClient` PJRT C-ABI (`v0.119`) TorchTPU adapter."""
+    """Deterministic `libtpu.TpuClient` PJRT C-ABI (`v0.120`) TorchTPU adapter."""
 
     def execute_showcase(self, config: ExampleRunConfig) -> TorchTpuWorkloadOutcome:
         """Executes strided H2D, StableHLO SDPA/RMSNorm, multi-chip reduction, and DLPack.
@@ -1131,7 +1131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     cfg, emit_json = parse_example_cli_args(
         argv,
-        description="Run the libtpu 0.0.54 PyTorch (2.15.0 + TorchTPU 0.3.0) TPU showcase.",
+        description="Run the libtpu 0.0.55 PyTorch (2.15.0 + TorchTPU 0.3.0) TPU showcase.",
     )
     metrics = run_torchtpu_showcase(cfg)
     return emit_example_result(metrics, emit_json=emit_json)

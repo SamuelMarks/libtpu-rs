@@ -1,6 +1,7 @@
 syntax = "proto3";
 package xla.jellyfish;
 import "perftools/accelerators/xprof/contrib/llo_debug/source_map.proto";
+import "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto";
 import "platforms/xla/service/jellyfish/proto/llo_instruction.proto";
 import "platforms/xla/service/jellyfish/proto/llo_opcode.proto";
 import "platforms/xla/service/jellyfish/proto/memory_space.proto";

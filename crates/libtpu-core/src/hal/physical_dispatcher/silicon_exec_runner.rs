@@ -283,7 +283,7 @@ impl PhysicalTrapAndCoronerEngine {
                 harvest_start_time_unix_micros: Some(1_735_000_000_000_000),
                 harvest_end_time_unix_micros: Some(1_735_000_000_000_500),
                 hostname: Some(format!("tpu-chip-{device_id}")),
-                libtpu_build: Some(String::from("libtpu-rs-0.0.54")),
+                libtpu_build: Some(String::from("libtpu-rs-0.0.55")),
                 ..StallArtifactMetadataProto::default()
             }),
         };

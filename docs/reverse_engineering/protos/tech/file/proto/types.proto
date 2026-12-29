@@ -40,6 +40,7 @@ enum StatMask {
   STAT_ALREADY_ENCRYPTED = 16777216;
   STAT_EXPIRATION_TIME = 33554432;
   STAT_QUOTA_ACCOUNTING = 67108864;
+  STAT_COMMIT_GRANULARITY_LENGTH = 134217728;
   STAT_ALL = 2147483647;
 }
 enum AccessPattern {
@@ -157,6 +158,7 @@ message StatProto {
   optional string encoding = 13;
   optional string target_encoding = 14;
   optional int64 write_quantum = 15;
+  optional int64 commit_granularity_length = 32;
   optional int64 mtime_nsecs = 16;
   optional int64 fuzzy_atime_nsecs = 17;
   optional int32 ttl_secs = 18;

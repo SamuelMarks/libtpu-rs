@@ -1,15 +1,15 @@
-# `PJRT_Api` & `LibtpuSdk_Api` Binary Layout Specification (`libtpu-0.0.54`)
+# `PJRT_Api` & `LibtpuSdk_Api` Binary Layout Specification (`libtpu-0.0.55`)
 
 ## 1. `PJRT_Api` Header, Version Layout & `PJRT_TPU_LIBRARY_PATH` Delegation
-Disassembly of `pjrt::CreatePjrtApi` (`0x07093290`) and `pjrt::tpu_plugin::GetTpuPjrtApi` (`0x06106930`) in `libtpu.so` (`0.0.54`) reveals the exact binary header of the static `PJRT_Api` structure (`GetCApiForTPU()::pjrt_api` at `0x153f3e80`), plus optional external plugin delegation via `getenv("PJRT_TPU_LIBRARY_PATH")` -> `DlopenExternalPjrtApi`:
+Disassembly of `pjrt::CreatePjrtApi` (`0x07093290`) and `pjrt::tpu_plugin::GetTpuPjrtApi` (`0x06106930`) in `libtpu.so` (`0.0.55`) reveals the exact binary header of the static `PJRT_Api` structure (`GetCApiForTPU()::pjrt_api` at `0x153f3e80`), plus optional external plugin delegation via `getenv("PJRT_TPU_LIBRARY_PATH")` -> `DlopenExternalPjrtApi`:
 
 - **Total `PJRT_Api` Size (`struct_size`)**: `0x478` = **1,144 bytes** (143 64-bit words)
 - **`PJRT_Api_Version`**:
   - `struct_size` (offset `0x10`): `0x18` = **24 bytes**
   - `extension_start` (offset `0x18`): `NULL` (`0x0`)
   - `major_version` (offset `0x20`, `int32_t`): **`0`**
-  - `minor_version` (offset `0x24`, `int32_t`): **`119`** (`0x77`)
-- **OpenXLA `v0.118`–`v0.119` Header Additions**:
+  - `minor_version` (offset `0x24`, `int32_t`): **`120`** (`0x78`)
+- **OpenXLA `v0.118`–`v0.120` Header & `StridedGatherProto` Additions**:
   - `struct PJRT_Memory` (`16` bytes): `const PJRT_Memory_FunctionTable* vtable` (`+0x00`), `int32_t local_device_id` (`+0x08`), `int32_t memory_kind_id` (`+0x0c`).
   - `PJRT_Client_CreateViewOfDeviceBuffer_Args`: appends trailing `bool is_mutable` (`false` when omitted by older `<= v0.118` `struct_size` callers).
 
@@ -18,145 +18,145 @@ Disassembly of `pjrt::CreatePjrtApi` (`0x07093290`) and `pjrt::tpu_plugin::GetTp
 | :--- | ---: | :--- | :--- | ---: |
 | `0x000` | 0 | `struct_size` | `1144` (`0x478`) | — |
 | `0x008` | 1 | `extension_start` | Pointer to `ffi_extension` (head of 18-node linked list) | — |
-| `0x010` | 2..4 | `pjrt_api_version` | `{ struct_size: 24, extension_start: NULL, major: 0, minor: 119 }` | 24 |
-| `0x028` | 5 | `PJRT_Error_Destroy` | `pjrt::PJRT_Error_Destroy` (`0x06f5e950`) | 24 |
-| `0x030` | 6 | `PJRT_Error_Message` | `pjrt::PJRT_Error_Message` (`0x06f5ea30`) | 40 |
-| `0x038` | 7 | `PJRT_Error_GetCode` | `pjrt::PJRT_Error_GetCode` (`0x06f5eb20`) | 32 |
-| `0x040` | 8 | `PJRT_Plugin_Initialize` | `pjrt::tpu_plugin::PJRT_Plugin_Initialize` (`0x06078ff0`) | 16 |
-| `0x048` | 9 | `PJRT_Plugin_Attributes` | `pjrt::PJRT_Plugin_Attributes_Xla` (`0x06f5ebf0`) | 32 |
-| `0x050` | 10 | `PJRT_Event_Destroy` | `pjrt::PJRT_Event_Destroy` (`0x06f6e880`) | 24 |
-| `0x058` | 11 | `PJRT_Event_IsReady` | `pjrt::PJRT_Event_IsReady` (`0x06f6e930`) | 32 |
-| `0x060` | 12 | `PJRT_Event_Error` | `pjrt::PJRT_Event_Error` (`0x06f6eaf0`) | 24 |
-| `0x068` | 13 | `PJRT_Event_Await` | `pjrt::PJRT_Event_Await` (`0x06f6e9c0`) | 24 |
-| `0x070` | 14 | `PJRT_Event_OnReady` | `pjrt::PJRT_Event_OnReady` (`0x06f6ebb0`) | 40 |
-| `0x078` | 15 | `PJRT_Client_Create` | `pjrt::tpu_plugin::PJRT_Client_Create` (`0x060779c0`) | 88 |
-| `0x080` | 16 | `PJRT_Client_Destroy` | `pjrt::PJRT_Client_Destroy` (`0x06f5ec50`) | 24 |
-| `0x088` | 17 | `PJRT_Client_PlatformName` | `pjrt::PJRT_Client_PlatformName` (`0x06f5eea0`) | 40 |
-| `0x090` | 18 | `PJRT_Client_ProcessIndex` | `pjrt::PJRT_Client_ProcessIndex` (`0x06f5ee50`) | 32 |
-| `0x098` | 19 | `PJRT_Client_PlatformVersion` | `pjrt::PJRT_Client_PlatformVersion` (`0x06f5ef00`) | 40 |
-| `0x0a0` | 20 | `PJRT_Client_Devices` | `pjrt::PJRT_Client_Devices` (`0x06f5efe0`) | 40 |
-| `0x0a8` | 21 | `PJRT_Client_AddressableDevices` | `pjrt::PJRT_Client_AddressableDevices` (`0x06f5f040`) | 40 |
-| `0x0b0` | 22 | `PJRT_Client_LookupDevice` | `pjrt::PJRT_Client_LookupDevice` (`0x06f5f0a0`) | 40 |
-| `0x0b8` | 23 | `PJRT_Client_LookupAddressableDevice` | `pjrt::PJRT_Client_LookupAddressableDevice` (`0x06f5f2b0`) | 40 |
-| `0x0c0` | 24 | `PJRT_Client_AddressableMemories` | `pjrt::PJRT_Client_AddressableMemories` (`0x06f5f660`) | 40 |
-| `0x0c8` | 25 | `PJRT_Client_Compile` | `pjrt::PJRT_Client_Compile` (`0x06f60fc0`) | 56 |
-| `0x0d0` | 26 | `PJRT_Client_DefaultDeviceAssignment` | `pjrt::PJRT_Client_DefaultDeviceAssignment` (`0x06f62790`) | 56 |
-| `0x0d8` | 27 | `PJRT_Client_BufferFromHostBuffer` | `pjrt::PJRT_Client_BufferFromHostBuffer` (`0x06f63db0`) | 112 |
-| `0x0e0` | 28 | `PJRT_DeviceDescription_Id` | `pjrt::PJRT_DeviceDescription_Id` (`0x06f64b40`) | 32 |
-| `0x0e8` | 29 | `PJRT_DeviceDescription_ProcessIndex` | `pjrt::PJRT_DeviceDescription_ProcessIndex` (`0x06f64b90`) | 32 |
-| `0x0f0` | 30 | `PJRT_DeviceDescription_Attributes` | `pjrt::PJRT_DeviceDescription_Attributes` (`0x06f64be0`) | 40 |
-| `0x0f8` | 31 | `PJRT_DeviceDescription_Kind` | `pjrt::PJRT_DeviceDescription_Kind` (`0x06f64c40`) | 40 |
-| `0x100` | 32 | `PJRT_DeviceDescription_DebugString` | `pjrt::PJRT_DeviceDescription_DebugString` (`0x06f64cb0`) | 40 |
-| `0x108` | 33 | `PJRT_DeviceDescription_ToString` | `pjrt::PJRT_DeviceDescription_ToString` (`0x06f65040`) | 40 |
-| `0x110` | 34 | `PJRT_Device_GetDescription` | `pjrt::PJRT_Device_GetDescription` (`0x06f65120`) | 32 |
-| `0x118` | 35 | `PJRT_Device_IsAddressable` | `pjrt::PJRT_Device_IsAddressable` (`0x06f65170`) | 32 |
-| `0x120` | 36 | `PJRT_Device_LocalHardwareId` | `pjrt::PJRT_Device_LocalHardwareId` (`0x06f651c0`) | 32 |
-| `0x128` | 37 | `PJRT_Device_AddressableMemories` | `pjrt::PJRT_Device_AddressableMemories` (`0x06f65210`) | 40 |
-| `0x130` | 38 | `PJRT_Device_DefaultMemory` | `pjrt::PJRT_Device_DefaultMemory` (`0x06f65270`) | 32 |
-| `0x138` | 39 | `PJRT_Device_MemoryStats` | `pjrt::PJRT_Device_MemoryStats` (`0x06f65310`) | 192 |
-| `0x140` | 40 | `PJRT_Memory_Id` | `pjrt::PJRT_Memory_Id` (`0x06f654e0`) | 32 |
-| `0x148` | 41 | `PJRT_Memory_Kind` | `pjrt::PJRT_Memory_Kind` (`0x06f65540`) | 40 |
-| `0x150` | 42 | `PJRT_Memory_DebugString` | `pjrt::PJRT_Memory_DebugString` (`0x06f65610`) | 40 |
-| `0x158` | 43 | `PJRT_Memory_ToString` | `pjrt::PJRT_Memory_ToString` (`0x06f65680`) | 40 |
-| `0x160` | 44 | `PJRT_Memory_AddressableByDevices` | `pjrt::PJRT_Memory_AddressableByDevices` (`0x06f656f0`) | 40 |
-| `0x168` | 45 | `PJRT_Executable_Destroy` | `pjrt::PJRT_Executable_Destroy` (`0x06f657e0`) | 24 |
-| `0x170` | 46 | `PJRT_Executable_Name` | `pjrt::PJRT_Executable_Name` (`0x06f65e50`) | 40 |
-| `0x178` | 47 | `PJRT_Executable_NumReplicas` | `pjrt::PJRT_Executable_NumReplicas` (`0x06f65eb0`) | 32 |
-| `0x180` | 48 | `PJRT_Executable_NumPartitions` | `pjrt::PJRT_Executable_NumPartitions` (`0x06f65f10`) | 32 |
-| `0x188` | 49 | `PJRT_Executable_NumOutputs` | `pjrt::PJRT_Executable_NumOutputs` (`0x06f66060`) | 32 |
-| `0x190` | 50 | `PJRT_Executable_SizeOfGeneratedCodeInBytes` | `pjrt::PJRT_Executable_SizeOfGeneratedCodeInBytes` (`0x06f66800`) | 32 |
-| `0x198` | 51 | `PJRT_Executable_GetCostAnalysis` | `pjrt::PJRT_Executable_GetCostAnalysis` (`0x06f67040`) | 40 |
-| `0x1a0` | 52 | `PJRT_Executable_OutputMemoryKinds` | `pjrt::PJRT_Executable_OutputMemoryKinds` (`0x06f68950`) | 48 |
-| `0x1a8` | 53 | `PJRT_Executable_OptimizedProgram` | `pjrt::PJRT_Executable_OptimizedProgram` (`0x06f66860`) | 32 |
-| `0x1b0` | 54 | `PJRT_Executable_Serialize` | `pjrt::PJRT_Executable_Serialize` (`0x06f6b670`) | 48 |
-| `0x1b8` | 55 | `PJRT_LoadedExecutable_Destroy` | `pjrt::PJRT_LoadedExecutable_Destroy` (`0x06f65d70`) | 24 |
-| `0x1c0` | 56 | `PJRT_LoadedExecutable_GetExecutable` | `pjrt::PJRT_LoadedExecutable_GetExecutable` (`0x06f6c2f0`) | 32 |
-| `0x1c8` | 57 | `PJRT_LoadedExecutable_AddressableDevices` | `pjrt::PJRT_LoadedExecutable_AddressableDevices` (`0x06f65f70`) | 40 |
-| `0x1d0` | 58 | `PJRT_LoadedExecutable_Delete` | `pjrt::PJRT_LoadedExecutable_Delete` (`0x06f68e70`) | 24 |
-| `0x1d8` | 59 | `PJRT_LoadedExecutable_IsDeleted` | `pjrt::PJRT_LoadedExecutable_IsDeleted` (`0x06f68ec0`) | 32 |
-| `0x1e0` | 60 | `PJRT_LoadedExecutable_Execute` | `pjrt::PJRT_LoadedExecutable_Execute` (`0x06f68f10`) | 56 |
-| `0x1e8` | 61 | `PJRT_Executable_DeserializeAndLoad` | `pjrt::PJRT_Executable_DeserializeAndLoad` (`0x06f6bf30`) | 56 |
-| `0x1f0` | 62 | `PJRT_LoadedExecutable_Fingerprint` | `pjrt::PJRT_LoadedExecutable_Fingerprint` (`0x06f5f5e0`) | 40 |
-| `0x1f8` | 63 | `PJRT_Buffer_Destroy` | `pjrt::PJRT_Buffer_Destroy` (`0x06f6c360`) | 24 |
-| `0x200` | 64 | `PJRT_Buffer_ElementType` | `pjrt::PJRT_Buffer_ElementType` (`0x06f6c540`) | 32 |
-| `0x208` | 65 | `PJRT_Buffer_Dimensions` | `pjrt::PJRT_Buffer_Dimensions` (`0x06f6c5a0`) | 40 |
-| `0x210` | 66 | `PJRT_Buffer_UnpaddedDimensions` | `pjrt::PJRT_Buffer_UnpaddedDimensions` (`0x06f6c610`) | 40 |
-| `0x218` | 67 | `PJRT_Buffer_DynamicDimensionIndices` | `pjrt::PJRT_Buffer_DynamicDimensionIndices` (`0x06f6c7c0`) | 40 |
-| `0x220` | 68 | `PJRT_Buffer_GetMemoryLayout` | `pjrt::PJRT_Buffer_GetMemoryLayout` (`0x06f6c8e0`) | 64 |
-| `0x228` | 69 | `PJRT_Buffer_OnDeviceSizeInBytes` | `pjrt::PJRT_Buffer_OnDeviceSizeInBytes` (`0x06f6cd50`) | 32 |
-| `0x230` | 70 | `PJRT_Buffer_Device` | `pjrt::PJRT_Buffer_Device` (`0x06f6ce00`) | 32 |
-| `0x238` | 71 | `PJRT_Buffer_Memory` | `pjrt::PJRT_Buffer_Memory` (`0x06f6cf10`) | 32 |
-| `0x240` | 72 | `PJRT_Buffer_Delete` | `pjrt::PJRT_Buffer_Delete` (`0x06f6d120`) | 24 |
-| `0x248` | 73 | `PJRT_Buffer_IsDeleted` | `pjrt::PJRT_Buffer_IsDeleted` (`0x06f6d170`) | 32 |
-| `0x250` | 74 | `PJRT_Buffer_CopyToDevice` | `pjrt::PJRT_Buffer_CopyToDevice` (`0x06f6d570`) | 40 |
-| `0x258` | 75 | `PJRT_Buffer_ToHostBuffer` | `pjrt::PJRT_Buffer_ToHostBuffer` (`0x06f6d820`) | 56 |
-| `0x260` | 76 | `PJRT_Buffer_IsOnCpu` | `pjrt::PJRT_Buffer_IsOnCpu` (`0x06f6de10`) | 32 |
-| `0x268` | 77 | `PJRT_Buffer_ReadyEvent` | `pjrt::PJRT_Buffer_ReadyEvent` (`0x06f6de70`) | 32 |
-| `0x270` | 78 | `PJRT_Buffer_UnsafePointer` | `pjrt::PJRT_Buffer_UnsafePointer` (`0x06f6def0`) | 32 |
-| `0x278` | 79 | `PJRT_Buffer_IncreaseExternalReferenceCount` | `pjrt::PJRT_Buffer_IncreaseExternalReferenceCount` (`0x06f6dfa0`) | 24 |
-| `0x280` | 80 | `PJRT_Buffer_DecreaseExternalReferenceCount` | `pjrt::PJRT_Buffer_DecreaseExternalReferenceCount` (`0x06f6e1a0`) | 24 |
-| `0x288` | 81 | `PJRT_Buffer_OpaqueDeviceMemoryDataPointer` | `pjrt::PJRT_Buffer_OpaqueDeviceMemoryDataPointer` (`0x06f6e300`) | 32 |
-| `0x290` | 82 | `PJRT_CopyToDeviceStream_Destroy` | `pjrt::PJRT_CopyToDeviceStream_Destroy` (`0x06f6e640`) | 24 |
-| `0x298` | 83 | `PJRT_CopyToDeviceStream_AddChunk` | `pjrt::PJRT_CopyToDeviceStream_AddChunk` (`0x06f6e6b0`) | 40 |
-| `0x2a0` | 84 | `PJRT_CopyToDeviceStream_TotalBytes` | `pjrt::PJRT_CopyToDeviceStream_TotalBytes` (`0x06f6e770`) | 32 |
-| `0x2a8` | 85 | `PJRT_CopyToDeviceStream_GranuleSize` | `pjrt::PJRT_CopyToDeviceStream_GranuleSize` (`0x06f6e7c0`) | 32 |
-| `0x2b0` | 86 | `PJRT_CopyToDeviceStream_CurrentBytes` | `pjrt::PJRT_CopyToDeviceStream_CurrentBytes` (`0x06f6e810`) | 32 |
-| `0x2b8` | 87 | `PJRT_TopologyDescription_Create` | `pjrt::tpu_plugin::PJRT_TopologyDescription_Create` (`0x06078e40`) | 48 |
-| `0x2c0` | 88 | `PJRT_TopologyDescription_Destroy` | `pjrt::PJRT_TopologyDescription_Destroy` (`0x06f6eee0`) | 24 |
-| `0x2c8` | 89 | `PJRT_TopologyDescription_PlatformName` | `pjrt::PJRT_TopologyDescription_PlatformName` (`0x06f6f080`) | 40 |
-| `0x2d0` | 90 | `PJRT_TopologyDescription_PlatformVersion` | `pjrt::PJRT_TopologyDescription_PlatformVersion` (`0x06f6f0e0`) | 40 |
-| `0x2d8` | 91 | `PJRT_TopologyDescription_GetDeviceDescriptions` | `pjrt::PJRT_TopologyDescription_GetDeviceDescriptions` (`0x06f6f140`) | 40 |
-| `0x2e0` | 92 | `PJRT_TopologyDescription_Serialize` | `pjrt::PJRT_TopologyDescription_Serialize` (`0x06f6f1a0`) | 48 |
-| `0x2e8` | 93 | `PJRT_TopologyDescription_Attributes` | `pjrt::PJRT_TopologyDescription_Attributes` (`0x06f6f430`) | 40 |
-| `0x2f0` | 94 | `PJRT_Compile` | `pjrt::PJRT_Compile` (`0x06f6f8a0`) | 56 |
-| `0x2f8` | 95 | `PJRT_Executable_OutputElementTypes` | `pjrt::PJRT_Executable_OutputElementTypes` (`0x06f67a00`) | 40 |
-| `0x300` | 96 | `PJRT_Executable_OutputDimensions` | `pjrt::PJRT_Executable_OutputDimensions` (`0x06f67e40`) | 48 |
-| `0x308` | 97 | `PJRT_Buffer_CopyToMemory` | `pjrt::PJRT_Buffer_CopyToMemory` (`0x06f6d6d0`) | 40 |
-| `0x310` | 98 | `PJRT_Client_CreateViewOfDeviceBuffer` | `pjrt::PJRT_Client_CreateViewOfDeviceBuffer` (`0x06f64850`) | 88 |
-| `0x318` | 99 | `PJRT_Executable_Fingerprint` | `pjrt::PJRT_Executable_Fingerprint` (`0x06f66f90`) | 40 |
-| `0x320` | 100 | `PJRT_Client_TopologyDescription` | `pjrt::PJRT_Client_TopologyDescription` (`0x06f5ef60`) | 32 |
-| `0x328` | 101 | `PJRT_Executable_GetCompiledMemoryStats` | `pjrt::PJRT_Executable_GetCompiledMemoryStats` (`0x06f6bb20`) | 64 |
-| `0x330` | 102 | `PJRT_Memory_Kind_Id` | `pjrt::PJRT_Memory_Kind_Id` (`0x06f655b0`) | 32 |
-| `0x338` | 103 | `PJRT_ExecuteContext_Create` | `pjrt::tpu_plugin::PJRT_ExecuteContext_Create` (`0x06078e10`) | 24 |
-| `0x340` | 104 | `PJRT_ExecuteContext_Destroy` | `pjrt::PJRT_ExecuteContext_Destroy` (`0x06f65750`) | 24 |
-| `0x348` | 105 | `PJRT_Buffer_CopyRawToHost` | `pjrt::PJRT_Buffer_CopyRawToHost` (`0x06f6d1d0`) | 56 |
-| `0x350` | 106 | `PJRT_AsyncHostToDeviceTransferManager_Destroy` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_Destroy` (`0x06f5fff0`) | 24 |
-| `0x358` | 107 | `PJRT_AsyncHostToDeviceTransferManager_TransferData` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_TransferData` (`0x06f60060`) | 64 |
-| `0x360` | 108 | `PJRT_Client_CreateBuffersForAsyncHostToDevice` | `pjrt::PJRT_Client_CreateBuffersForAsyncHostToDevice` (`0x06f5f6c0`) | 48 |
-| `0x368` | 109 | `PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer` (`0x06f60a90`) | 40 |
-| `0x370` | 110 | `PJRT_AsyncHostToDeviceTransferManager_Device` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_Device` (`0x06f60b40`) | 32 |
-| `0x378` | 111 | `PJRT_AsyncHostToDeviceTransferManager_BufferCount` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_BufferCount` (`0x06f60c50`) | 32 |
-| `0x380` | 112 | `PJRT_AsyncHostToDeviceTransferManager_BufferSize` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_BufferSize` (`0x06f60ca0`) | 40 |
-| `0x388` | 113 | `PJRT_AsyncHostToDeviceTransferManager_SetBufferError` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_SetBufferError` (`0x06f60d00`) | 48 |
-| `0x390` | 114 | `PJRT_AsyncHostToDeviceTransferManager_AddMetadata` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_AddMetadata` (`0x06f60dc0`) | 40 |
-| `0x398` | 115 | `PJRT_Client_DmaMap` | `pjrt::PJRT_Client_DmaMap` (`0x06f5ff30`) | 40 |
-| `0x3a0` | 116 | `PJRT_Client_DmaUnmap` | `pjrt::PJRT_Client_DmaUnmap` (`0x06f5ff90`) | 32 |
-| `0x3a8` | 117 | `PJRT_Client_CreateUninitializedBuffer` | `pjrt::PJRT_Client_CreateUninitializedBuffer` (`0x06f62e70`) | 72 |
-| `0x3b0` | 118 | `PJRT_Client_UpdateGlobalProcessInfo` | `pjrt::PJRT_Client_UpdateGlobalProcessInfo` (`0x06f5f360`) | 32 |
-| `0x3b8` | 119 | `PJRT_TopologyDescription_Deserialize` | `pjrt::PJRT_TopologyDescription_Deserialize` (`0x06f6ff80`) | 48 |
-| `0x3c0` | 120 | `PJRT_Client_CreateAliasBuffer` | `pjrt::PJRT_Client_CreateAliasBuffer` (`0x06f636b0`) | 72 |
-| `0x3c8` | 121 | `PJRT_Client_FulfillAliasBuffer` | `pjrt::PJRT_Client_FulfillAliasBuffer` (`0x06f63ae0`) | 40 |
-| `0x3d0` | 122 | `PJRT_LoadedExecutable_GetDeviceAssignment` | `pjrt::PJRT_LoadedExecutable_GetDeviceAssignment` (`0x06f70250`) | 48 |
-| `0x3d8` | 123 | `PJRT_Client_CreateErrorBuffer` | `pjrt::PJRT_Client_CreateErrorBuffer` (`0x06f63080`) | 64 |
-| `0x3e0` | 124 | `PJRT_AsyncHostToDeviceTransferManager_TransferLiteral` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_TransferLiteral` (`0x06f602b0`) | 64 |
-| `0x3e8` | 125 | `PJRT_Buffer_CopyRawToHostFuture` | `pjrt::PJRT_Buffer_CopyRawToHostFuture` (`0x06f6d2d0`) | 64 |
-| `0x3f0` | 126 | `PJRT_Device_PoisonExecution` | `pjrt::PJRT_Device_PoisonExecution` (`0x06f60650`) | 48 |
-| `0x3f8` | 127 | `PJRT_Device_CreateAsyncTrackingEvent` | `pjrt::PJRT_Device_CreateAsyncTrackingEvent` (`0x06f609a0`) | 48 |
-| `0x400` | 128 | `PJRT_AsyncTrackingEvent_Destroy` | `pjrt::PJRT_AsyncTrackingEvent_Destroy` (`0x06f60a20`) | 24 |
-| `0x408` | 129 | `PJRT_Executable_GetCompileOptions` | `pjrt::PJRT_Executable_GetCompileOptions` (`0x06f6b790`) | 48 |
-| `0x410` | 130 | `PJRT_Buffer_DonateWithControlDependency` | `pjrt::PJRT_Buffer_DonateWithControlDependency` (`0x06f6e3d0`) | 48 |
-| `0x418` | 131 | `PJRT_Event_Create` | `pjrt::PJRT_Event_Create` (`0x06f6ed50`) | 24 |
-| `0x420` | 132 | `PJRT_Event_Set` | `pjrt::PJRT_Event_Set` (`0x06f6ee40`) | 40 |
-| `0x428` | 133 | `PJRT_Device_GetAttributes` | `pjrt::PJRT_Device_GetAttributes` (`0x06f726b0`) | 40 |
-| `0x430` | 134 | `PJRT_Client_Load` | `pjrt::PJRT_Client_Load` (`0x07080620`) | 56 |
-| `0x438` | 135 | `PJRT_LoadedExecutable_AddressableDeviceLogicalIds` | `pjrt::PJRT_LoadedExecutable_AddressableDeviceLogicalIds` (`0x06f65fd0`) | 40 |
-| `0x440` | 136 | `PJRT_Buffer_Bitcast` | `pjrt::PJRT_Buffer_Bitcast` (`0x06f62400`) | 64 |
-| `0x448` | 137 | `PJRT_Error_ForEachPayload` | `pjrt::PJRT_Error_ForEachPayload` (`0x06f5eb70`) | 40 |
-| `0x450` | 138 | `PJRT_TopologyDescription_Fingerprint` | `pjrt::PJRT_TopologyDescription_Fingerprint` (`0x06f6f380`) | 32 |
-| `0x458` | 139 | `PJRT_Executable_ParameterMemoryKinds` | `pjrt::PJRT_Executable_ParameterMemoryKinds` (`0x06f68430`) | 48 |
-| `0x460` | 140 | `PJRT_Device_ClearMemoryStats` | `pjrt::PJRT_Device_ClearMemoryStats` (`0x06f605f0`) | 24 |
-| `0x468` | 141 | `PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace` | `pjrt::PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace` (`0x06f6f490`) | 64 |
-| `0x470` | 142 | `PJRT_TopologyDescription_GetMemorySpaceKindIds` | `pjrt::PJRT_TopologyDescription_GetMemorySpaceKindIds` (`0x06f6f840`) | 40 |
+| `0x010` | 2..4 | `pjrt_api_version` | `{ struct_size: 24, extension_start: NULL, major: 0, minor: 120 }` | 24 |
+| `0x028` | 5 | `PJRT_Error_Destroy` | `pjrt::PJRT_Error_Destroy` (`0x06f5d4f0`) | 24 |
+| `0x030` | 6 | `PJRT_Error_Message` | `pjrt::PJRT_Error_Message` (`0x06f5d5f0`) | 40 |
+| `0x038` | 7 | `PJRT_Error_GetCode` | `pjrt::PJRT_Error_GetCode` (`0x06f5d700`) | 32 |
+| `0x040` | 8 | `PJRT_Plugin_Initialize` | `pjrt::tpu_plugin::PJRT_Plugin_Initialize` (`0x060a8290`) | 16 |
+| `0x048` | 9 | `PJRT_Plugin_Attributes` | `pjrt::PJRT_Plugin_Attributes_Xla` (`0x06f5d820`) | 32 |
+| `0x050` | 10 | `PJRT_Event_Destroy` | `pjrt::PJRT_Event_Destroy` (`0x06f6f660`) | 24 |
+| `0x058` | 11 | `PJRT_Event_IsReady` | `pjrt::PJRT_Event_IsReady` (`0x06f6f730`) | 32 |
+| `0x060` | 12 | `PJRT_Event_Error` | `pjrt::PJRT_Event_Error` (`0x06f6f940`) | 24 |
+| `0x068` | 13 | `PJRT_Event_Await` | `pjrt::PJRT_Event_Await` (`0x06f6f7d0`) | 24 |
+| `0x070` | 14 | `PJRT_Event_OnReady` | `pjrt::PJRT_Event_OnReady` (`0x06f6fa00`) | 40 |
+| `0x078` | 15 | `PJRT_Client_Create` | `pjrt::tpu_plugin::PJRT_Client_Create` (`0x060a6a70`) | 88 |
+| `0x080` | 16 | `PJRT_Client_Destroy` | `pjrt::PJRT_Client_Destroy` (`0x06f5d890`) | 24 |
+| `0x088` | 17 | `PJRT_Client_PlatformName` | `pjrt::PJRT_Client_PlatformName` (`0x06f5db40`) | 40 |
+| `0x090` | 18 | `PJRT_Client_ProcessIndex` | `pjrt::PJRT_Client_ProcessIndex` (`0x06f5dac0`) | 32 |
+| `0x098` | 19 | `PJRT_Client_PlatformVersion` | `pjrt::PJRT_Client_PlatformVersion` (`0x06f5dbc0`) | 40 |
+| `0x0a0` | 20 | `PJRT_Client_Devices` | `pjrt::PJRT_Client_Devices` (`0x06f5dcd0`) | 40 |
+| `0x0a8` | 21 | `PJRT_Client_AddressableDevices` | `pjrt::PJRT_Client_AddressableDevices` (`0x06f5dd40`) | 40 |
+| `0x0b0` | 22 | `PJRT_Client_LookupDevice` | `pjrt::PJRT_Client_LookupDevice` (`0x06f5ddb0`) | 40 |
+| `0x0b8` | 23 | `PJRT_Client_LookupAddressableDevice` | `pjrt::PJRT_Client_LookupAddressableDevice` (`0x06f5e020`) | 40 |
+| `0x0c0` | 24 | `PJRT_Client_AddressableMemories` | `pjrt::PJRT_Client_AddressableMemories` (`0x06f5e3e0`) | 40 |
+| `0x0c8` | 25 | `PJRT_Client_Compile` | `pjrt::PJRT_Client_Compile` (`0x06f600a0`) | 56 |
+| `0x0d0` | 26 | `PJRT_Client_DefaultDeviceAssignment` | `pjrt::PJRT_Client_DefaultDeviceAssignment` (`0x06f61a10`) | 56 |
+| `0x0d8` | 27 | `PJRT_Client_BufferFromHostBuffer` | `pjrt::PJRT_Client_BufferFromHostBuffer` (`0x06f63170`) | 112 |
+| `0x0e0` | 28 | `PJRT_DeviceDescription_Id` | `pjrt::PJRT_DeviceDescription_Id` (`0x06f64390`) | 32 |
+| `0x0e8` | 29 | `PJRT_DeviceDescription_ProcessIndex` | `pjrt::PJRT_DeviceDescription_ProcessIndex` (`0x06f64410`) | 32 |
+| `0x0f0` | 30 | `PJRT_DeviceDescription_Attributes` | `pjrt::PJRT_DeviceDescription_Attributes` (`0x06f64490`) | 40 |
+| `0x0f8` | 31 | `PJRT_DeviceDescription_Kind` | `pjrt::PJRT_DeviceDescription_Kind` (`0x06f64500`) | 40 |
+| `0x100` | 32 | `PJRT_DeviceDescription_DebugString` | `pjrt::PJRT_DeviceDescription_DebugString` (`0x06f645a0`) | 40 |
+| `0x108` | 33 | `PJRT_DeviceDescription_ToString` | `pjrt::PJRT_DeviceDescription_ToString` (`0x06f64990`) | 40 |
+| `0x110` | 34 | `PJRT_Device_GetDescription` | `pjrt::PJRT_Device_GetDescription` (`0x06f64ab0`) | 32 |
+| `0x118` | 35 | `PJRT_Device_IsAddressable` | `pjrt::PJRT_Device_IsAddressable` (`0x06f64b10`) | 32 |
+| `0x120` | 36 | `PJRT_Device_LocalHardwareId` | `pjrt::PJRT_Device_LocalHardwareId` (`0x06f64b90`) | 32 |
+| `0x128` | 37 | `PJRT_Device_AddressableMemories` | `pjrt::PJRT_Device_AddressableMemories` (`0x06f64c10`) | 40 |
+| `0x130` | 38 | `PJRT_Device_DefaultMemory` | `pjrt::PJRT_Device_DefaultMemory` (`0x06f64c80`) | 32 |
+| `0x138` | 39 | `PJRT_Device_MemoryStats` | `pjrt::PJRT_Device_MemoryStats` (`0x06f64d60`) | 192 |
+| `0x140` | 40 | `PJRT_Memory_Id` | `pjrt::PJRT_Memory_Id` (`0x06f64e80`) | 32 |
+| `0x148` | 41 | `PJRT_Memory_Kind` | `pjrt::PJRT_Memory_Kind` (`0x06f64f00`) | 40 |
+| `0x150` | 42 | `PJRT_Memory_DebugString` | `pjrt::PJRT_Memory_DebugString` (`0x06f65020`) | 40 |
+| `0x158` | 43 | `PJRT_Memory_ToString` | `pjrt::PJRT_Memory_ToString` (`0x06f650c0`) | 40 |
+| `0x160` | 44 | `PJRT_Memory_AddressableByDevices` | `pjrt::PJRT_Memory_AddressableByDevices` (`0x06f65160`) | 40 |
+| `0x168` | 45 | `PJRT_Executable_Destroy` | `pjrt::PJRT_Executable_Destroy` (`0x06f652a0`) | 24 |
+| `0x170` | 46 | `PJRT_Executable_Name` | `pjrt::PJRT_Executable_Name` (`0x06f65980`) | 40 |
+| `0x178` | 47 | `PJRT_Executable_NumReplicas` | `pjrt::PJRT_Executable_NumReplicas` (`0x06f65a00`) | 32 |
+| `0x180` | 48 | `PJRT_Executable_NumPartitions` | `pjrt::PJRT_Executable_NumPartitions` (`0x06f65a80`) | 32 |
+| `0x188` | 49 | `PJRT_Executable_NumOutputs` | `pjrt::PJRT_Executable_NumOutputs` (`0x06f65c10`) | 32 |
+| `0x190` | 50 | `PJRT_Executable_SizeOfGeneratedCodeInBytes` | `pjrt::PJRT_Executable_SizeOfGeneratedCodeInBytes` (`0x06f66400`) | 32 |
+| `0x198` | 51 | `PJRT_Executable_GetCostAnalysis` | `pjrt::PJRT_Executable_GetCostAnalysis` (`0x06f66d60`) | 40 |
+| `0x1a0` | 52 | `PJRT_Executable_OutputMemoryKinds` | `pjrt::PJRT_Executable_OutputMemoryKinds` (`0x06f68860`) | 48 |
+| `0x1a8` | 53 | `PJRT_Executable_OptimizedProgram` | `pjrt::PJRT_Executable_OptimizedProgram` (`0x06f66480`) | 32 |
+| `0x1b0` | 54 | `PJRT_Executable_Serialize` | `pjrt::PJRT_Executable_Serialize` (`0x06f6bd20`) | 48 |
+| `0x1b8` | 55 | `PJRT_LoadedExecutable_Destroy` | `pjrt::PJRT_LoadedExecutable_Destroy` (`0x06f65880`) | 24 |
+| `0x1c0` | 56 | `PJRT_LoadedExecutable_GetExecutable` | `pjrt::PJRT_LoadedExecutable_GetExecutable` (`0x06f6ca50`) | 32 |
+| `0x1c8` | 57 | `PJRT_LoadedExecutable_AddressableDevices` | `pjrt::PJRT_LoadedExecutable_AddressableDevices` (`0x06f65b00`) | 40 |
+| `0x1d0` | 58 | `PJRT_LoadedExecutable_Delete` | `pjrt::PJRT_LoadedExecutable_Delete` (`0x06f68dd0`) | 24 |
+| `0x1d8` | 59 | `PJRT_LoadedExecutable_IsDeleted` | `pjrt::PJRT_LoadedExecutable_IsDeleted` (`0x06f68e50`) | 32 |
+| `0x1e0` | 60 | `PJRT_LoadedExecutable_Execute` | `pjrt::PJRT_LoadedExecutable_Execute` (`0x06f68ed0`) | 56 |
+| `0x1e8` | 61 | `PJRT_Executable_DeserializeAndLoad` | `pjrt::PJRT_Executable_DeserializeAndLoad` (`0x06f6c650`) | 56 |
+| `0x1f0` | 62 | `PJRT_LoadedExecutable_Fingerprint` | `pjrt::PJRT_LoadedExecutable_Fingerprint` (`0x06f5e350`) | 40 |
+| `0x1f8` | 63 | `PJRT_Buffer_Destroy` | `pjrt::PJRT_Buffer_Destroy` (`0x06f6cae0`) | 24 |
+| `0x200` | 64 | `PJRT_Buffer_ElementType` | `pjrt::PJRT_Buffer_ElementType` (`0x06f6cce0`) | 32 |
+| `0x208` | 65 | `PJRT_Buffer_Dimensions` | `pjrt::PJRT_Buffer_Dimensions` (`0x06f6cd60`) | 40 |
+| `0x210` | 66 | `PJRT_Buffer_UnpaddedDimensions` | `pjrt::PJRT_Buffer_UnpaddedDimensions` (`0x06f6ce00`) | 40 |
+| `0x218` | 67 | `PJRT_Buffer_DynamicDimensionIndices` | `pjrt::PJRT_Buffer_DynamicDimensionIndices` (`0x06f6cfe0`) | 40 |
+| `0x220` | 68 | `PJRT_Buffer_GetMemoryLayout` | `pjrt::PJRT_Buffer_GetMemoryLayout` (`0x06f6d120`) | 64 |
+| `0x228` | 69 | `PJRT_Buffer_OnDeviceSizeInBytes` | `pjrt::PJRT_Buffer_OnDeviceSizeInBytes` (`0x06f6d5e0`) | 32 |
+| `0x230` | 70 | `PJRT_Buffer_Device` | `pjrt::PJRT_Buffer_Device` (`0x06f6d6b0`) | 32 |
+| `0x238` | 71 | `PJRT_Buffer_Memory` | `pjrt::PJRT_Buffer_Memory` (`0x06f6d800`) | 32 |
+| `0x240` | 72 | `PJRT_Buffer_Delete` | `pjrt::PJRT_Buffer_Delete` (`0x06f6da60`) | 24 |
+| `0x248` | 73 | `PJRT_Buffer_IsDeleted` | `pjrt::PJRT_Buffer_IsDeleted` (`0x06f6dae0`) | 32 |
+| `0x250` | 74 | `PJRT_Buffer_CopyToDevice` | `pjrt::PJRT_Buffer_CopyToDevice` (`0x06f6dff0`) | 40 |
+| `0x258` | 75 | `PJRT_Buffer_ToHostBuffer` | `pjrt::PJRT_Buffer_ToHostBuffer` (`0x06f6e330`) | 56 |
+| `0x260` | 76 | `PJRT_Buffer_IsOnCpu` | `pjrt::PJRT_Buffer_IsOnCpu` (`0x06f6ea00`) | 32 |
+| `0x268` | 77 | `PJRT_Buffer_ReadyEvent` | `pjrt::PJRT_Buffer_ReadyEvent` (`0x06f6ea80`) | 32 |
+| `0x270` | 78 | `PJRT_Buffer_UnsafePointer` | `pjrt::PJRT_Buffer_UnsafePointer` (`0x06f6eb30`) | 32 |
+| `0x278` | 79 | `PJRT_Buffer_IncreaseExternalReferenceCount` | `pjrt::PJRT_Buffer_IncreaseExternalReferenceCount` (`0x06f6ec00`) | 24 |
+| `0x280` | 80 | `PJRT_Buffer_DecreaseExternalReferenceCount` | `pjrt::PJRT_Buffer_DecreaseExternalReferenceCount` (`0x06f6ee30`) | 24 |
+| `0x288` | 81 | `PJRT_Buffer_OpaqueDeviceMemoryDataPointer` | `pjrt::PJRT_Buffer_OpaqueDeviceMemoryDataPointer` (`0x06f6efa0`) | 32 |
+| `0x290` | 82 | `PJRT_CopyToDeviceStream_Destroy` | `pjrt::PJRT_CopyToDeviceStream_Destroy` (`0x06f6f380`) | 24 |
+| `0x298` | 83 | `PJRT_CopyToDeviceStream_AddChunk` | `pjrt::PJRT_CopyToDeviceStream_AddChunk` (`0x06f6f400`) | 40 |
+| `0x2a0` | 84 | `PJRT_CopyToDeviceStream_TotalBytes` | `pjrt::PJRT_CopyToDeviceStream_TotalBytes` (`0x06f6f520`) | 32 |
+| `0x2a8` | 85 | `PJRT_CopyToDeviceStream_GranuleSize` | `pjrt::PJRT_CopyToDeviceStream_GranuleSize` (`0x06f6f580`) | 32 |
+| `0x2b0` | 86 | `PJRT_CopyToDeviceStream_CurrentBytes` | `pjrt::PJRT_CopyToDeviceStream_CurrentBytes` (`0x06f6f5e0`) | 32 |
+| `0x2b8` | 87 | `PJRT_TopologyDescription_Create` | `pjrt::tpu_plugin::PJRT_TopologyDescription_Create` (`0x060a80b0`) | 48 |
+| `0x2c0` | 88 | `PJRT_TopologyDescription_Destroy` | `pjrt::PJRT_TopologyDescription_Destroy` (`0x06f6fd90`) | 24 |
+| `0x2c8` | 89 | `PJRT_TopologyDescription_PlatformName` | `pjrt::PJRT_TopologyDescription_PlatformName` (`0x06f6ff50`) | 40 |
+| `0x2d0` | 90 | `PJRT_TopologyDescription_PlatformVersion` | `pjrt::PJRT_TopologyDescription_PlatformVersion` (`0x06f6ffd0`) | 40 |
+| `0x2d8` | 91 | `PJRT_TopologyDescription_GetDeviceDescriptions` | `pjrt::PJRT_TopologyDescription_GetDeviceDescriptions` (`0x06f70050`) | 40 |
+| `0x2e0` | 92 | `PJRT_TopologyDescription_Serialize` | `pjrt::PJRT_TopologyDescription_Serialize` (`0x06f700c0`) | 48 |
+| `0x2e8` | 93 | `PJRT_TopologyDescription_Attributes` | `pjrt::PJRT_TopologyDescription_Attributes` (`0x06f703a0`) | 40 |
+| `0x2f0` | 94 | `PJRT_Compile` | `pjrt::PJRT_Compile` (`0x06f70860`) | 56 |
+| `0x2f8` | 95 | `PJRT_Executable_OutputElementTypes` | `pjrt::PJRT_Executable_OutputElementTypes` (`0x06f67800`) | 40 |
+| `0x300` | 96 | `PJRT_Executable_OutputDimensions` | `pjrt::PJRT_Executable_OutputDimensions` (`0x06f67c90`) | 48 |
+| `0x308` | 97 | `PJRT_Buffer_CopyToMemory` | `pjrt::PJRT_Buffer_CopyToMemory` (`0x06f6e1a0`) | 40 |
+| `0x310` | 98 | `PJRT_Client_CreateViewOfDeviceBuffer` | `pjrt::PJRT_Client_CreateViewOfDeviceBuffer` (`0x06f63df0`) | 88 |
+| `0x318` | 99 | `PJRT_Executable_Fingerprint` | `pjrt::PJRT_Executable_Fingerprint` (`0x06f66ca0`) | 40 |
+| `0x320` | 100 | `PJRT_Client_TopologyDescription` | `pjrt::PJRT_Client_TopologyDescription` (`0x06f5dc40`) | 32 |
+| `0x328` | 101 | `PJRT_Executable_GetCompiledMemoryStats` | `pjrt::PJRT_Executable_GetCompiledMemoryStats` (`0x06f6c210`) | 64 |
+| `0x330` | 102 | `PJRT_Memory_Kind_Id` | `pjrt::PJRT_Memory_Kind_Id` (`0x06f64fa0`) | 32 |
+| `0x338` | 103 | `PJRT_ExecuteContext_Create` | `pjrt::tpu_plugin::PJRT_ExecuteContext_Create` (`0x060a8070`) | 24 |
+| `0x340` | 104 | `PJRT_ExecuteContext_Destroy` | `pjrt::PJRT_ExecuteContext_Destroy` (`0x06f651f0`) | 24 |
+| `0x348` | 105 | `PJRT_Buffer_CopyRawToHost` | `pjrt::PJRT_Buffer_CopyRawToHost` (`0x06f6db60`) | 56 |
+| `0x350` | 106 | `PJRT_AsyncHostToDeviceTransferManager_Destroy` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_Destroy` (`0x06f5ee20`) | 24 |
+| `0x358` | 107 | `PJRT_AsyncHostToDeviceTransferManager_TransferData` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_TransferData` (`0x06f5eea0`) | 64 |
+| `0x360` | 108 | `PJRT_Client_CreateBuffersForAsyncHostToDevice` | `pjrt::PJRT_Client_CreateBuffersForAsyncHostToDevice` (`0x06f5e450`) | 48 |
+| `0x368` | 109 | `PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_RetrieveBuffer` (`0x06f5fa60`) | 40 |
+| `0x370` | 110 | `PJRT_AsyncHostToDeviceTransferManager_Device` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_Device` (`0x06f5fb30`) | 32 |
+| `0x378` | 111 | `PJRT_AsyncHostToDeviceTransferManager_BufferCount` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_BufferCount` (`0x06f5fc80`) | 32 |
+| `0x380` | 112 | `PJRT_AsyncHostToDeviceTransferManager_BufferSize` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_BufferSize` (`0x06f5fd00`) | 40 |
+| `0x388` | 113 | `PJRT_AsyncHostToDeviceTransferManager_SetBufferError` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_SetBufferError` (`0x06f5fd80`) | 48 |
+| `0x390` | 114 | `PJRT_AsyncHostToDeviceTransferManager_AddMetadata` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_AddMetadata` (`0x06f5fe80`) | 40 |
+| `0x398` | 115 | `PJRT_Client_DmaMap` | `pjrt::PJRT_Client_DmaMap` (`0x06f5ed10`) | 40 |
+| `0x3a0` | 116 | `PJRT_Client_DmaUnmap` | `pjrt::PJRT_Client_DmaUnmap` (`0x06f5eda0`) | 32 |
+| `0x3a8` | 117 | `PJRT_Client_CreateUninitializedBuffer` | `pjrt::PJRT_Client_CreateUninitializedBuffer` (`0x06f62110`) | 72 |
+| `0x3b0` | 118 | `PJRT_Client_UpdateGlobalProcessInfo` | `pjrt::PJRT_Client_UpdateGlobalProcessInfo` (`0x06f5e0f0`) | 32 |
+| `0x3b8` | 119 | `PJRT_TopologyDescription_Deserialize` | `pjrt::PJRT_TopologyDescription_Deserialize` (`0x06f70fb0`) | 48 |
+| `0x3c0` | 120 | `PJRT_Client_CreateAliasBuffer` | `pjrt::PJRT_Client_CreateAliasBuffer` (`0x06f62980`) | 72 |
+| `0x3c8` | 121 | `PJRT_Client_FulfillAliasBuffer` | `pjrt::PJRT_Client_FulfillAliasBuffer` (`0x06f62e30`) | 40 |
+| `0x3d0` | 122 | `PJRT_LoadedExecutable_GetDeviceAssignment` | `pjrt::PJRT_LoadedExecutable_GetDeviceAssignment` (`0x06f712b0`) | 48 |
+| `0x3d8` | 123 | `PJRT_Client_CreateErrorBuffer` | `pjrt::PJRT_Client_CreateErrorBuffer` (`0x06f62350`) | 64 |
+| `0x3e0` | 124 | `PJRT_AsyncHostToDeviceTransferManager_TransferLiteral` | `pjrt::PJRT_AsyncHostToDeviceTransferManager_TransferLiteral` (`0x06f5f180`) | 64 |
+| `0x3e8` | 125 | `PJRT_Buffer_CopyRawToHostFuture` | `pjrt::PJRT_Buffer_CopyRawToHostFuture` (`0x06f6dcb0`) | 64 |
+| `0x3f0` | 126 | `PJRT_Device_PoisonExecution` | `pjrt::PJRT_Device_PoisonExecution` (`0x06f5f5e0`) | 48 |
+| `0x3f8` | 127 | `PJRT_Device_CreateAsyncTrackingEvent` | `pjrt::PJRT_Device_CreateAsyncTrackingEvent` (`0x06f5f940`) | 48 |
+| `0x400` | 128 | `PJRT_AsyncTrackingEvent_Destroy` | `pjrt::PJRT_AsyncTrackingEvent_Destroy` (`0x06f5f9e0`) | 24 |
+| `0x408` | 129 | `PJRT_Executable_GetCompileOptions` | `pjrt::PJRT_Executable_GetCompileOptions` (`0x06f6be60`) | 48 |
+| `0x410` | 130 | `PJRT_Buffer_DonateWithControlDependency` | `pjrt::PJRT_Buffer_DonateWithControlDependency` (`0x06f6f090`) | 48 |
+| `0x418` | 131 | `PJRT_Event_Create` | `pjrt::PJRT_Event_Create` (`0x06f6fbb0`) | 24 |
+| `0x420` | 132 | `PJRT_Event_Set` | `pjrt::PJRT_Event_Set` (`0x06f6fce0`) | 40 |
+| `0x428` | 133 | `PJRT_Device_GetAttributes` | `pjrt::PJRT_Device_GetAttributes` (`0x06f73bf0`) | 40 |
+| `0x430` | 134 | `PJRT_Client_Load` | `pjrt::PJRT_Client_Load` (`0x06f61290`) | 56 |
+| `0x438` | 135 | `PJRT_LoadedExecutable_AddressableDeviceLogicalIds` | `pjrt::PJRT_LoadedExecutable_AddressableDeviceLogicalIds` (`0x06f65b70`) | 40 |
+| `0x440` | 136 | `PJRT_Buffer_Bitcast` | `pjrt::PJRT_Buffer_Bitcast` (`0x06f61630`) | 64 |
+| `0x448` | 137 | `PJRT_Error_ForEachPayload` | `pjrt::PJRT_Error_ForEachPayload` (`0x06f5d780`) | 40 |
+| `0x450` | 138 | `PJRT_TopologyDescription_Fingerprint` | `pjrt::PJRT_TopologyDescription_Fingerprint` (`0x06f702d0`) | 32 |
+| `0x458` | 139 | `PJRT_Executable_ParameterMemoryKinds` | `pjrt::PJRT_Executable_ParameterMemoryKinds` (`0x06f682f0`) | 48 |
+| `0x460` | 140 | `PJRT_Device_ClearMemoryStats` | `pjrt::PJRT_Device_ClearMemoryStats` (`0x06f5f560`) | 24 |
+| `0x468` | 141 | `PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace` | `pjrt::PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace` (`0x06f70410`) | 64 |
+| `0x470` | 142 | `PJRT_TopologyDescription_GetMemorySpaceKindIds` | `pjrt::PJRT_TopologyDescription_GetMemorySpaceKindIds` (`0x06f707e0`) | 40 |
 
 ## 3. PJRT Extension Chain (`PJRT_Extension_Base` Linked List)
 `GetTpuPjrtApi()` (`0x060788b0`) links 18 extension nodes starting at `extension_start` (each beginning with `PJRT_Extension_Base { size_t struct_size; PJRT_Extension_Type type; PJRT_Extension_Base* next; }` = 24 bytes):
@@ -182,7 +182,7 @@ Disassembly of `pjrt::CreatePjrtApi` (`0x07093290`) and `pjrt::tpu_plugin::GetTp
 | 17 | `raw_buffer_extension` | `80` (`0x50`) | `8` (`0x08`) | 7 function pointers (`0x18..0x48`) |
 | 18 | `profiler_extension` | `40` (`0x28`) | `1` (`0x01`) | `0x18`: `profiler_api` (`*const PLUGIN_Profiler_Api`, `104` bytes / 11 functions at `0x13e99190`), `0x20`: `traceme_context_id` (`int64_t`) |
 
-## 4. `LibtpuSdk_Api` Vtable & Argument Structs (`GetLibtpuSdkApi` @ `0x07fccb78`)
+## 4. `LibtpuSdk_Api` Vtable & Argument Structs (`GetLibtpuSdkApi` @ `0x0bfe1500`)
 `CreateLibtpuSdkApi` (`0x07fcc980`) allocates a `0x90` (144-byte) structure containing:
 - Offset `0x00`: Version header (`0x0000000100000000` -> `major = 0`, `minor = 1`)
 - Offset `0x08`: `LibtpuSdk_Error_GetMessage(LibtpuSdk_Error_GetMessage_Args*)` — `{ const LibtpuSdk_Error* error; const char* message; size_t message_size; }` (24 bytes, returns `void`)

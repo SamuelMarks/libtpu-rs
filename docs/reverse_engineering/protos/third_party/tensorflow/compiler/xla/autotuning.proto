@@ -67,6 +67,7 @@ message AutotuneResult {
     int64 waves_per_eu = 10;
     int64 group_size = 11;
     int64 mfma_size = 12;
+    int64 kpack = 13;
   }
   message CustomKernelFusionKey {
     int64 kernel_index = 1;

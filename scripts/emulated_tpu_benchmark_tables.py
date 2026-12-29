@@ -172,7 +172,7 @@ def parse_emulated_tpu_report_file(report_path: Path) -> EmulatedTpuCpuSection:
         "host_os_arch": str(raw_obj.get("host_os_arch", "")),
         "host_logical_cores": int(raw_obj.get("host_logical_cores", 1)),
         "python_version": str(raw_obj.get("python_version", "")),
-        "libtpu_version": str(raw_obj.get("libtpu_version", "0.0.54")),
+        "libtpu_version": str(raw_obj.get("libtpu_version", "0.0.55")),
         "active_simd_isa": str(raw_obj.get("active_simd_isa", "")),
         "physical_simd_isa": str(raw_obj.get("physical_simd_isa", "")),
         "unelided_dense_mode": bool(raw_obj.get("unelided_dense_mode", True)),

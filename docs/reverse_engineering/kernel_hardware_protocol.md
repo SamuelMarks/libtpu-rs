@@ -1,4 +1,4 @@
-# Kernel, Hardware, Ioctl & Protobuf Protocol Specification (`libtpu-0.0.54`)
+# Kernel, Hardware, Ioctl & Protobuf Protocol Specification (`libtpu-0.0.55`)
 
 ## 1. Kernel Driver Backends (`asic_sw::driver`)
 `libtpu.so` contains two user-space PCIe device access backends in namespace `asic_sw::driver`:
@@ -63,10 +63,10 @@ Decompression of the Brotli-encoded `asic_sw.tools.RegisterTranslatorData` table
   - `chip_die0_sc_0_scs_sc_main_scs_core_state`: `RUN_STATUS = 0xA7F2_0118`, `PROGRAM_LOCATION = 0xA7F2_01A0`
   - `completion_state_sync_flag_word_offset = 8185`, `hbm_reserved_word_offset = 3,187,408,896`
 - **Runtime ABI (`current_tpu_runtime_abi.binarypb`, `972` bytes)**:
-  - `base_abi_version = 167`
-  - `compiler_hash = "f4add8d02efa78807fe870245f26bb6be233a5d2e08452d8d51d1b029045ecb7"` (`deepsea_compiler_hash.txt`)
+  - `base_abi_version = 168` (`TPU_RUNTIME_ABI_V168`)
+  - `compiler_hash = "e3fedae1b04f1445cadc8008bb463434fe254ea86dd467c0b06c3e4e06256b92"` (`deepsea_compiler_hash.txt`)
   - `hardware_abi_versions`: `65537` (`0x10001` for `Jellyfish`/`Dragonfish`/`Pufferfish`/`Viperlite`) and `65539` (`0x10003` for `Viperfish`/`Ghostlite`/`6acc60406`).
-  - `feature_versions`: includes `0x10 -> 131077` (`0x20005`) and `0xfe -> 1` in `0.0.54`, alongside `stepwatch_config.textproto` (`1,119` bytes) in `filewrapper_toc` (`230` entries).
+  - `feature_versions`: includes `0x10 -> 131077` (`0x20005`) and `0xfe -> 1` in `0.0.55`, alongside `stepwatch_config.textproto` (`1,174` bytes, migrating `cause:` -> `attributed_cause:`) in `filewrapper_toc` (`230` entries) and `739` `protodesc_cold` `.proto` descriptors.
 - **BAR2 (`0x0000_0000` ..)**: Direct HBM aperture / VMEM window mapping.
 
 ## 5. Embedded Protobuf Wire Schemas (`protodesc_cold`)

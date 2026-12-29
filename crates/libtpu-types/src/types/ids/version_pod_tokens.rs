@@ -8,14 +8,20 @@ use crate::types::ChipCoordinates;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display)]
 #[display("{major}.{minor}")]
 pub struct PjrtApiVersion {
-    /// Major `PJRT_Api` version (`0` in `libtpu==0.0.54`).
+    /// Major `PJRT_Api` version (`0` in `libtpu==0.0.55`).
     pub major: u32,
-    /// Minor `PJRT_Api` version (`119` in `libtpu==0.0.54`).
+    /// Minor `PJRT_Api` version (`120` in `libtpu==0.0.55`, `119` in `0.0.54`).
     pub minor: u32,
 }
 
 impl PjrtApiVersion {
-    /// Canonical `PJRT_Api` version exported by Google `libtpu==0.0.53.1` and `0.0.53.2` (`0.117`).
+    /// Canonical `PJRT_Api` version exported by `OpenXLA` for JAX `0.12.0` (`0.116`).
+    pub const V0_116: Self = Self {
+        major: 0,
+        minor: 116,
+    };
+
+    /// Canonical `PJRT_Api` version exported by Google `libtpu==0.0.53.1`–`0.0.53.3` (`0.117`).
     pub const V0_117: Self = Self {
         major: 0,
         minor: 117,
@@ -26,6 +32,15 @@ impl PjrtApiVersion {
         major: 0,
         minor: 119,
     };
+
+    /// Canonical `PJRT_Api` version exported by Google `libtpu==0.0.55` (`0.120`).
+    pub const V0_120: Self = Self {
+        major: 0,
+        minor: 120,
+    };
+
+    /// Current `PJRT_Api` version targeted by `libtpu-rs` (`0.120`).
+    pub const CURRENT: Self = Self::V0_120;
 
     /// Creates a new [`PjrtApiVersion`] from `(major, minor)` components.
     ///
@@ -121,6 +136,14 @@ impl LibTpuReleaseVersion {
         subpatch: Some(2),
     };
 
+    /// Official Google `libtpu==0.0.53.3` release constant.
+    pub const V0_0_53_3: Self = Self {
+        major: 0,
+        minor: 0,
+        patch: 53,
+        subpatch: Some(3),
+    };
+
     /// Official Google `libtpu==0.0.54` release constant.
     pub const V0_0_54: Self = Self {
         major: 0,
@@ -128,6 +151,17 @@ impl LibTpuReleaseVersion {
         patch: 54,
         subpatch: None,
     };
+
+    /// Official Google `libtpu==0.0.55` release constant.
+    pub const V0_0_55: Self = Self {
+        major: 0,
+        minor: 0,
+        patch: 55,
+        subpatch: None,
+    };
+
+    /// Current upstream `libtpu` release targeted by `libtpu-rs` (`0.0.55`).
+    pub const CURRENT: Self = Self::V0_0_55;
 
     /// Parses a 3-part (`"0.0.54"`) or 4-part (`"0.0.53.2"`) release string.
     ///

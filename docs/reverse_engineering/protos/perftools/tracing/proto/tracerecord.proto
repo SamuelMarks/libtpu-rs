@@ -1,6 +1,6 @@
 syntax = "proto2";
 import "java/com/google/apps/jspb/jspb.proto";
-import "n2a/p4r2d3/bridge/proto/message_set.proto";
+import "net/proto2/bridge/proto/message_set.proto";
 import "perftools/tracing/proto/annotation_value.proto";
 import "perftools/tracing/proto/source_location.proto";
 import "storage/datapol/annotations/proto/semantic_annotations.proto";

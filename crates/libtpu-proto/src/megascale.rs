@@ -25,9 +25,9 @@ pub use super::descriptor::generated_prost_schemas::superpod::routing::proto::{
     ChipCoordinate as SuperpodChipCoordinateProto,
     ChipLocationToIciConfig as SuperpodChipLocationToIciConfigProto,
     IciNetworkConfig as SuperpodIciNetworkConfigProto, Topology as SuperpodTopologyProto,
-    ToroidalTopology as SuperpodToroidalTopologyProto,
+    TopologyShape as SuperpodTopologyShapeProto, ToroidalTopology as SuperpodToroidalTopologyProto,
     TwistedTorusShape as SuperpodTwistedTorusShapeProto, topology as superpod_topology,
-    toroidal_topology as superpod_toroidal_topology,
+    topology_shape as superpod_topology_shape, toroidal_topology as superpod_toroidal_topology,
 };
 pub use super::descriptor::generated_prost_schemas::tensorflow::{
     BarrierError as BarrierErrorProto, BarrierRequest as BarrierRequestProto,

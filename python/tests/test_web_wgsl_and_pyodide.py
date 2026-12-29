@@ -452,14 +452,14 @@ def test_maturin_backend_pyodide_emscripten_wheel_packaging(
     monkeypatch.setenv("PYODIDE_PACKAGE_ABI", "1")
     assert mb._is_pyodide_emscripten_target(None) is True
 
-    em_wheel = tmp_path / "libtpu-0.0.54-cp312-cp312-emscripten_3_1_58_wasm32.whl"
+    em_wheel = tmp_path / "libtpu-0.0.55-cp312-cp312-emscripten_3_1_58_wasm32.whl"
     assert mb._is_emscripten_wheel_path(em_wheel) is True
-    assert mb._is_emscripten_wheel_path(tmp_path / "libtpu-0.0.54-py3-none-any.whl") is False
+    assert mb._is_emscripten_wheel_path(tmp_path / "libtpu-0.0.55-py3-none-any.whl") is False
 
     with zipfile.ZipFile(em_wheel, "w") as zf:
         zf.writestr("libtpu/__init__.py", b"# pyodide")
         zf.writestr("libtpu/_C.cpython-312-wasm32-emscripten.so", b"\x00asm\x01\x00\x00\x00")
-        zf.writestr("libtpu-0.0.54.dist-info/RECORD", b"")
+        zf.writestr("libtpu-0.0.55.dist-info/RECORD", b"")
 
     mb.inject_dropin_binaries_into_wheel(em_wheel, tmp_path)
     stats = mb.verify_built_wheel_release_budgets(em_wheel)
@@ -635,7 +635,7 @@ def test_web_wgsl_benchmark_tables_all_branches(tmp_path: Path) -> None:
     good_file = tmp_path / "good.json"
     good_file.write_text(json.dumps(base), encoding="utf-8")
     parsed = wbt.parse_web_wgsl_report_file(good_file)
-    assert parsed["proto_descriptor_count"] == 741
+    assert parsed["proto_descriptor_count"] == 745
 
     # Budget violation branches
     bad_size = copy.deepcopy(base)

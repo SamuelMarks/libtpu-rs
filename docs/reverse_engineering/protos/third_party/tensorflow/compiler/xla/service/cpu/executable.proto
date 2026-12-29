@@ -16,6 +16,10 @@ message ObjFileProto {
   bytes contents = 1;
   string name = 2;
 }
+message SharedObjectProto {
+  bytes contents = 1;
+  repeated string imports = 2;
+}
 message TargetMachineOptionsProto {
   string triple = 1;
   string cpu = 2;
@@ -37,4 +41,5 @@ message CompilationResultProto {
   repeated .xla.cpu.ObjFileProto object_files = 8;
   .xla.cpu.TargetMachineOptionsProto target_machine_options = 9;
   string data_layout = 10;
+  .xla.cpu.SharedObjectProto shared_object = 12;
 }

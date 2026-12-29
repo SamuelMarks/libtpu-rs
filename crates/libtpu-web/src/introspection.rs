@@ -1,4 +1,4 @@
-//! 194,929-CSR Hardware Catalog, 741-File `.proto` Reflection & Structured JS Error Payloads (`introspection.rs`).
+//! 194,929-CSR Hardware Catalog, 745-File `.proto` Reflection & Structured JS Error Payloads (`introspection.rs`).
 //!
 //! Provides native-host testable core introspection and 29-`ElementType` packing/unpacking routines
 //! backing [`crate::client::LibTpuWebClient`]:
@@ -6,7 +6,7 @@
 //!   without panicking or throwing unstructured strings.
 //! - Hardware CSR substring search across all 8 Cloud TPU generations (`V2`–`V7x`).
 //! - Dynamic `.proto` schema reconstruction (`emit_proto_schema_core`) and binary-to-`ProtoJSON`
-//!   transcoding (`transcode_proto_json_core`) over `libtpu-proto`'s 741-file `DescriptorPool`.
+//!   transcoding (`transcode_proto_json_core`) over `libtpu-proto`'s 745-file `DescriptorPool`.
 //! - Lossless / calibrated packing and unpacking between JavaScript `Float32Array` / `Uint8Array`
 //!   and all **29** `OpenXLA` [`ElementType`]s.
 
@@ -207,7 +207,7 @@ pub fn lookup_csr_json_core(generation: &str, query: &str) -> LibTpuResult<Strin
     Ok(serde_json::Value::Array(items).to_string())
 }
 
-/// Reconstructs human-readable `.proto` schema source for `full_message_name` from the embedded 741-file `DescriptorPool`.
+/// Reconstructs human-readable `.proto` schema source for `full_message_name` from the embedded 745-file `DescriptorPool`.
 ///
 /// # Arguments
 ///
@@ -238,7 +238,7 @@ pub(crate) fn emit_proto_schema_from_pool(
     let Some(msg) = pool.get_message_by_name(trimmed) else {
         return Err(LibTpuError::InvalidArgument {
             parameter: "fullMessageName",
-            reason: format!("Message '{trimmed}' not found in embedded 741-file DescriptorPool"),
+            reason: format!("Message '{trimmed}' not found in embedded 745-file DescriptorPool"),
         });
     };
     let parent_file = msg.parent_file();

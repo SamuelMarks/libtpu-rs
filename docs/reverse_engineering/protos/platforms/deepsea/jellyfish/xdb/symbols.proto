@@ -1,6 +1,7 @@
 syntax = "proto2";
 package platforms_deepsea.jellyfish.xdb;
 import "learning/45eac/tpu/runtime/tpu_chip_enums.proto";
+import "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto";
 import "platforms/xla/service/jellyfish/metadata/llo_proto_opcode.proto";
 import "third_party/tensorflow/compiler/xla/xla_data.proto";
 message SymbolTable {
@@ -55,6 +56,7 @@ message Symbol {
     optional .xla.ShapeProto shape = 5;
     optional .xla.ConvolutionDimensionNumbers convolution_dimensions = 7;
     repeated string extra_attributes = 6;
+    repeated int32 awaited_sparse_core_ids = 9 [packed = true];
   }
   message LLORegion {
     reserved 2;

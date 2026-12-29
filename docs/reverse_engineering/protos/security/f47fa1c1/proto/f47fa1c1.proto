@@ -1,7 +1,7 @@
 syntax = "proto2";
 package f47fa1c1;
 import public "security/f47fa1c1/proto/core/f47fa1c1_core.proto";
-import "n2a/p4r2d3/bridge/proto/message_set.proto";
+import "net/proto2/bridge/proto/message_set.proto";
 import "production/tpc/change_management/equivalence/proto/annotation.proto";
 import "security/credentials/proto/principal.proto";
 import "security/loas/l2/internal/securewrapper/multihop_clients/boundary_proxy.proto";

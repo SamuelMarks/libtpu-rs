@@ -1727,7 +1727,7 @@ def test_differential_oracle_live_workloads_and_segment_extractor(tmp_path: Path
         artifacts_dir=cap_dir,
         subprocess_runner=_simulated_live_runner,
     )
-    assert live_report["trace_source"] == "live_official_libtpu_0_0_54_ld_preload"
+    assert live_report["trace_source"] == "live_official_libtpu_0_0_55_ld_preload"
     ref_list = live_report["reference_workloads"]
     assert isinstance(ref_list, list) and len(ref_list) == 7
     assert (cap_dir / "scalar_add.imem.bin").is_file()

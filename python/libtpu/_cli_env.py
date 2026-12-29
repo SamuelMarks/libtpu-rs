@@ -398,7 +398,7 @@ def collect_runtime_info(
     return {
         "library_path": lib_path,
         "version": version,
-        "pjrt_api_version": "0.119",
+        "pjrt_api_version": "0.120",
         "execution_backend": caps["execution_backend"],
         "pci_attachment": pci_att,
         "compute_provenance": comp_prov,
@@ -502,14 +502,14 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     resolve_library_path: Callable[[], str] | None = None,
-    version: str = "0.0.54",
+    version: str = "0.0.55",
 ) -> int:
     """Executes the `python -m libtpu` CLI entrypoint.
 
     Args:
         argv: Optional CLI argument sequence (defaults to `sys.argv[1:]`).
         resolve_library_path: Optional library-path resolver override.
-        version: Package version string (`"0.0.54"`).
+        version: Package version string (`"0.0.55"`).
 
     Returns:
         Process exit status code (`0` on success).

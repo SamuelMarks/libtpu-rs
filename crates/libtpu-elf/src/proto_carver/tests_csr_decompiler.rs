@@ -301,9 +301,9 @@ fn test_phase1_2_hardware_csr_and_cost_model_forensics() -> LibTpuResult<()> {
     assert_eq!(synth_maps.get(&StaticCsrFamily::Vlc).map(Vec::len), Some(1));
     assert_eq!(synth_maps.get(&StaticCsrFamily::Pfc).map(Vec::len), Some(0));
 
-    // 5. Real cached 469.2 MB libtpu.so (0.0.54) verification
+    // 5. Real cached 477.3 MB libtpu.so (0.0.55) verification
     let real_so = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.cache/wheels/0.0.54/libtpu.so");
+        .join("../../.cache/wheels/0.0.55/libtpu.so");
     if real_so.exists() {
         let raw_elf = std::fs::read(&real_so).map_err(|e| LibTpuError::BinaryFormatError {
             reason: format!("read real libtpu.so failed: {e}"),

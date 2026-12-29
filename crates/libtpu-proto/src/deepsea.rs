@@ -112,9 +112,10 @@ pub use super::descriptor::generated_prost_schemas::riegeli::RecordsMetadata as 
 pub use super::descriptor::generated_prost_schemas::tpu::{
     HostCommandOpcodeProto, TpuChipConfigProto, TpuChipPartsProto, TpuCompressionTypeProto,
     TpuConfiguredPropertiesProto, TpuCoreProgramAbiOptionsProto, TpuCoreProgramAbiProto,
-    TpuCoreProgramProto, TpuCoreTypeProto, TpuDimensionsProto, TpuMemoryReservationProto,
-    TpuMemoryReservationTypeProto, TpuMemorySegmentProto, TpuMemorySegmentSetProto,
-    TpuPlatformTypeProto, TpuRuntimeAbiHostCommandVersionProto, TpuRuntimeAbiProto,
+    TpuCoreProgramProto, TpuCoreTypeProto, TpuDimensionsProto, TpuGenerationProto,
+    TpuMemoryReservationProto, TpuMemoryReservationTypeProto, TpuMemorySegmentProto,
+    TpuMemorySegmentSetProto, TpuPlatformTypeProto, TpuRuntimeAbiHostCommandVersionProto,
+    TpuRuntimeAbiMajorVersion as TpuRuntimeAbiMajorVersionProto, TpuRuntimeAbiProto,
     TpuSegmentMemoryTypeProto, TpuSegmentTypeProto, TpuSequencerProgramProto,
     TpuSequencerTypeProto, TpuVersionProto, tpu_memory_reservation_proto, tpu_memory_segment_proto,
     tpu_runtime_abi_proto,
@@ -124,6 +125,9 @@ pub use super::descriptor::generated_prost_schemas::xla::ffi::{
     FlatAttributeProto as FfiFlatAttributeProto,
     FlatAttributesMapProto as FfiFlatAttributesMapProto, ScalarProto as FfiScalarProto,
     flat_attribute_proto,
+};
+pub use super::descriptor::generated_prost_schemas::xla::jellyfish::annotations::{
+    DmaLocalityAnnotationProto, RoutingTableIndexAnnotationProto,
 };
 pub use super::descriptor::generated_prost_schemas::xla::jellyfish::{
     BundlePackerInfoProto, LloAllocationProto, LloConstantProto, LloInstructionProto, LloLoopProto,
@@ -389,4 +393,85 @@ pub fn compute_bundle_highway_tag8(raw: &[u8]) -> u8 {
     #[allow(clippy::cast_possible_truncation)]
     let tag = ((h ^ (h >> 32)) & 0xFF) as u8;
     tag
+}
+
+/// Bidirectional `0.0.55` conversion helpers between [`TpuGenerationProto`] and [`crate::types::TpuGeneration`].
+pub trait TpuGenerationEnumProtoExt: Sized {
+    /// Projects a [`crate::types::TpuGeneration`] to its `0.0.55` [`TpuGenerationProto`] discriminant.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Cloud TPU hardware generation.
+    #[must_use]
+    fn from_tpu_generation(generation: crate::types::TpuGeneration) -> Self;
+
+    /// Converts this [`TpuGenerationProto`] back into a [`crate::types::TpuGeneration`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError::InvalidArgument`] when `self` is `TPU_GENERATION_INVALID`.
+    fn to_tpu_generation(self) -> LibTpuResult<crate::types::TpuGeneration>;
+}
+
+impl TpuGenerationEnumProtoExt for TpuGenerationProto {
+    fn from_tpu_generation(generation: crate::types::TpuGeneration) -> Self {
+        use crate::types::TpuGeneration;
+        match generation {
+            TpuGeneration::V2 => Self::TpuGenerationV2,
+            TpuGeneration::V3 => Self::TpuGenerationV3,
+            TpuGeneration::V4 => Self::TpuGenerationV4,
+            TpuGeneration::V4Lite => Self::TpuGenerationV4i,
+            TpuGeneration::V5e => Self::TpuGenerationV5e,
+            TpuGeneration::V5p => Self::TpuGenerationV5p,
+            TpuGeneration::V6e => Self::TpuGenerationV6e,
+            TpuGeneration::V7x => Self::TpuGenerationV7x,
+        }
+    }
+
+    fn to_tpu_generation(self) -> LibTpuResult<crate::types::TpuGeneration> {
+        use crate::types::TpuGeneration;
+        match self {
+            Self::TpuGenerationInvalid => Err(crate::error::LibTpuError::InvalidArgument {
+                parameter: "TpuGenerationProto",
+                reason: String::from("TPU_GENERATION_INVALID cannot map to TpuGeneration"),
+            }),
+            Self::TpuGenerationV2 => Ok(TpuGeneration::V2),
+            Self::TpuGenerationV3 => Ok(TpuGeneration::V3),
+            Self::TpuGenerationV4 => Ok(TpuGeneration::V4),
+            Self::TpuGenerationV4i => Ok(TpuGeneration::V4Lite),
+            Self::TpuGenerationV5e => Ok(TpuGeneration::V5e),
+            Self::TpuGenerationV5p => Ok(TpuGeneration::V5p),
+            Self::TpuGenerationV6e => Ok(TpuGeneration::V6e),
+            Self::TpuGenerationV7x => Ok(TpuGeneration::V7x),
+        }
+    }
+}
+
+/// Bidirectional `0.0.55` conversion helpers between [`DmaLocalityAnnotationProto`] and [`crate::types::DmaLocalityScope`].
+pub trait DmaLocalityAnnotationProtoExt: Sized {
+    /// Encodes a [`crate::types::DmaLocalityScope`] into a `DmaLocalityAnnotationProto`.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - Classified DMA locality scope.
+    #[must_use]
+    fn from_locality_scope(scope: crate::types::DmaLocalityScope) -> Self;
+
+    /// Classifies this `DmaLocalityAnnotationProto` into a [`crate::types::DmaLocalityScope`].
+    #[must_use]
+    fn to_locality_scope(&self) -> crate::types::DmaLocalityScope;
+}
+
+impl DmaLocalityAnnotationProtoExt for DmaLocalityAnnotationProto {
+    fn from_locality_scope(scope: crate::types::DmaLocalityScope) -> Self {
+        let (is_chip_local, is_device_local) = scope.to_proto_flags();
+        Self {
+            is_chip_local,
+            is_device_local,
+        }
+    }
+
+    fn to_locality_scope(&self) -> crate::types::DmaLocalityScope {
+        crate::types::DmaLocalityScope::from_proto_flags(self.is_chip_local, self.is_device_local)
+    }
 }

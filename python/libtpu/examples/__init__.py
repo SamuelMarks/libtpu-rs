@@ -1,4 +1,4 @@
-"""Strongly-typed multi-framework showcase examples for `libtpu` (`0.0.54`).
+"""Strongly-typed multi-framework showcase examples for `libtpu` (`0.0.55`).
 
 Provides shared configuration dataclasses, structured telemetry/parity metrics,
 `/proc/self/maps` loaded-library verification, `libtpu.sdk` hardware telemetry
@@ -28,7 +28,7 @@ import libtpu
 from libtpu.sdk import slice as tpu_slice
 from libtpu.sdk import tpumonitoring, tpuz
 
-__version__: str = "0.0.54"
+__version__: str = "0.0.55"
 
 
 class FrameworkHandleProtocol(Protocol):
@@ -255,11 +255,11 @@ class ExampleRunMetrics:
     Attributes:
         framework: Target ML framework identifier (`"jax"`, `"tensorflow"`,
             `"torchtpu"`, or `"multi_framework_interop"`).
-        framework_version: Active framework release string (or `"libtpu-pjrt-0.0.54"`
+        framework_version: Active framework release string (or `"libtpu-pjrt-0.0.55"`
             when using the deterministic `libtpu.TpuClient` C-ABI adapter).
         backend_mode: `"live"` when executing the external framework directly, or
             `"libtpu_pjrt_fallback"` when executing via `libtpu.TpuClient`.
-        libtpu_version: Active `libtpu.__version__` string (`"0.0.54"`).
+        libtpu_version: Active `libtpu.__version__` string (`"0.0.55"`).
         libtpu_library_path: Resolved filesystem path to `libtpu.so` / `libtpu.dylib`.
         loaded_maps_library: Path matched in `/proc/self/maps` (or `"unavailable"`).
         device_count: Number of addressable TPU devices used by the workload.
@@ -540,7 +540,7 @@ def compute_step_timings_ms(step_durations_ms: Sequence[float]) -> tuple[float, 
 def parse_example_cli_args(
     argv: Sequence[str] | None = None,
     *,
-    description: str = "Run a libtpu 0.0.54 multi-framework TPU showcase.",
+    description: str = "Run a libtpu 0.0.55 multi-framework TPU showcase.",
 ) -> tuple[ExampleRunConfig, bool]:
     """Parses standard CLI flags shared across all `libtpu` framework examples.
 

@@ -85,7 +85,7 @@ int main() {
   // 1. Verify C ABI PJRT vtable header
   const PJRT_Api *api = GetPjrtApi();
   if (api == nullptr || api->struct_size != 1144 ||
-      api->pjrt_api_version.minor_version != 119) {
+      api->pjrt_api_version.minor_version != 120) {
     return fail_at(__LINE__, 1);
   }
   TfTpu_Initialize(true, 0, nullptr);
@@ -447,7 +447,7 @@ int main() {
       -1,
       0};
   (void)PJRT_MemoryDescription_Kind(&kind_args);
-  if (api_view.struct_size() != 1144 || api_view.minor_version() != 119 ||
+  if (api_view.struct_size() != 1144 || api_view.minor_version() != 120 ||
       api_view.extension_count() != 18 ||
       api_view.memory_description_count() != 3 || kind_args.kind_id != 1 ||
       api_view.find_extension(16) == nullptr ||
@@ -1028,11 +1028,12 @@ int main() {
   const libtpu::Result<libtpu::MegascaleErrorDigestEvent> bad_digest_res =
       libtpu::inspect_megascale_error_digest(
           12, std::span<const uint8_t>(bad_digest, sizeof(bad_digest)));
-  static_assert(libtpu::VERSION == "0.0.54", "libtpu::VERSION == 0.0.54");
-  if (libtpu::version() != "0.0.54" || abi_info.pjrt_major != 0 ||
-      abi_info.pjrt_minor != 119 || abi_info.libtpu_patch != 54U ||
+  static_assert(libtpu::VERSION == "0.0.55", "libtpu::VERSION == 0.0.55");
+  if (libtpu::version() != "0.0.55" || abi_info.pjrt_major != 0 ||
+      abi_info.pjrt_minor != 120 || abi_info.libtpu_patch != 55U ||
+      abi_info.runtime_base_abi_version != 168 ||
       abi_info.pjrt_struct_size != 1144U ||
-      abi_info.version_string != "0.0.54" || !full_wire.is_ok() ||
+      abi_info.version_string != "0.0.55" || !full_wire.is_ok() ||
       !sparse_wire.is_ok() || !full_ev.is_ok() || !sparse_ev.is_ok() ||
       bad_digest_res.is_ok() ||
       full_ev.value().first_error_type != "HANG_DETECTED" ||
@@ -1501,6 +1502,52 @@ int main() {
       libtpu::WgslLoweringMode::FusedKernels, 1U, 2U);
   if (!wgsl_ok.is_ok() || wgsl_ok.value().size() < 32U) {
     return fail_at(__LINE__, 94);
+  }
+
+  /* Phase 5 §8.2 C++20 0.0.55 StepwatchAttributedCause & StridedGatherSpec */
+  if (libtpu::stepwatch_attributed_cause_name(
+          libtpu::StepwatchAttributedCause::MxlaHostCompute) !=
+          "MXLA_HOST_COMPUTE" ||
+      libtpu::stepwatch_attributed_cause_name(
+          static_cast<libtpu::StepwatchAttributedCause>(-5)) !=
+          "STEPWATCH_CAUSE_UNSPECIFIED" ||
+      libtpu::stepwatch_attributed_cause_name(
+          static_cast<libtpu::StepwatchAttributedCause>(99)) !=
+          "STEPWATCH_CAUSE_UNSPECIFIED") {
+    return fail_at(__LINE__, 95);
+  }
+  const uint8_t cpp_sg_src[16] = {10U, 11U, 12U, 13U, 20U, 21U, 22U, 23U,
+                                  30U, 31U, 32U, 33U, 40U, 41U, 42U, 43U};
+  const size_t cpp_sg_cnt[2] = {2U, 2U};
+  const ptrdiff_t cpp_sg_str[2] = {8, -4};
+  const libtpu::StridedGatherSpec cpp_sg_ok{
+      4U, std::span<const size_t>(cpp_sg_cnt, 2U), 4, 16U,
+      std::span<const ptrdiff_t>(cpp_sg_str, 2U)};
+  auto cpp_sg_res = libtpu::execute_strided_gather(
+      cpp_sg_ok, std::span<const uint8_t>(cpp_sg_src, 16U));
+  if (!cpp_sg_res.is_ok() || cpp_sg_res.value().size() != 16U ||
+      cpp_sg_res.value()[0] != 20U || cpp_sg_res.value()[4] != 10U ||
+      cpp_sg_res.value()[8] != 40U || cpp_sg_res.value()[12] != 30U) {
+    return fail_at(__LINE__, 96);
+  }
+  const libtpu::StridedGatherSpec cpp_sg_mismatch{
+      4U, std::span<const size_t>(cpp_sg_cnt, 2U), 0, 16U,
+      std::span<const ptrdiff_t>(cpp_sg_str, 1U)};
+  const libtpu::StridedGatherSpec cpp_sg_oob{
+      4U, std::span<const size_t>(cpp_sg_cnt, 2U), 0, 32U,
+      std::span<const ptrdiff_t>(cpp_sg_str, 2U)};
+  const libtpu::StridedGatherSpec cpp_sg_scalar{
+      4U, std::span<const size_t>(), 0, 4U, std::span<const ptrdiff_t>()};
+  if (libtpu::execute_strided_gather(cpp_sg_mismatch,
+                                     std::span<const uint8_t>(cpp_sg_src, 16U))
+          .is_ok() ||
+      libtpu::execute_strided_gather(cpp_sg_oob,
+                                     std::span<const uint8_t>(cpp_sg_src, 16U))
+          .is_ok() ||
+      !libtpu::execute_strided_gather(cpp_sg_scalar,
+                                      std::span<const uint8_t>(cpp_sg_src, 16U))
+           .is_ok()) {
+    return fail_at(__LINE__, 97);
   }
 
   return 0;

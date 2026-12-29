@@ -1,9 +1,9 @@
 {
   "section_name": "protodesc_cold",
-  "section_vaddr": "0x15677f80",
-  "section_size_bytes": 2985848,
+  "section_vaddr": "0x15c2e600",
+  "section_size_bytes": 2575592,
   "topologically_closed": true,
-  "proto_files_count": 735,
+  "proto_files_count": 739,
   "descriptors": [
     {
       "name": "berg/borgletlib/migration.proto",
@@ -58,7 +58,7 @@
       "package": "file",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -89,7 +89,7 @@
       "syntax": "proto2",
       "imports": [
         "logs/proto/logs_annotations/logs_annotations.proto",
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -118,7 +118,7 @@
       "syntax": "proto3",
       "imports": [
         "google/api/visibility.proto",
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -126,7 +126,7 @@
       "package": "google.api",
       "syntax": "proto3",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -192,7 +192,7 @@
       "syntax": "proto2",
       "imports": [
         "google/rpc/status.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -214,7 +214,7 @@
       "package": "ubermint.options",
       "syntax": "proto3",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto",
+        "net/proto2/proto/descriptor.proto",
         "storage/datapol/annotations/proto/semantic_annotations.proto"
       ]
     },
@@ -233,7 +233,7 @@
       "package": "jspb",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -435,6 +435,7 @@
       "package": "tpu",
       "syntax": "proto2",
       "imports": [
+        "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto",
         "third_party/tensorflow/compiler/xla/service/hlo.proto"
       ]
     },
@@ -622,7 +623,7 @@
       "package": "logs_proto",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -785,25 +786,13 @@
       "package": "monitoring.streamz",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
       "name": "monitoring/streamz/public/preset_roots_config.proto",
       "package": "monitoring.streamz",
       "syntax": "editions",
-      "imports": []
-    },
-    {
-      "name": "n2a/p4r2d3/bridge/proto/message_set.proto",
-      "package": "proto2.bridge",
-      "syntax": "proto2",
-      "imports": []
-    },
-    {
-      "name": "n2a/p4r2d3/proto/descriptor.proto",
-      "package": "proto2",
-      "syntax": "proto2",
       "imports": []
     },
     {
@@ -856,6 +845,18 @@
       ]
     },
     {
+      "name": "net/proto2/bridge/proto/message_set.proto",
+      "package": "proto2.bridge",
+      "syntax": "proto2",
+      "imports": []
+    },
+    {
+      "name": "net/proto2/proto/descriptor.proto",
+      "package": "proto2",
+      "syntax": "proto2",
+      "imports": []
+    },
+    {
       "name": "net/rpc/rpc-authority.proto",
       "package": "rpc",
       "syntax": "proto2",
@@ -887,7 +888,7 @@
       "imports": [
         "google/protobuf/duration.proto",
         "net/base/qos.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -978,12 +979,12 @@
       "package": "xprof.tpu",
       "syntax": "editions",
       "imports": [
+        "platforms/asic_sw/driver/deepsea/gxc/gfc/profiler/trace_entries.proto",
         "platforms/asic_sw/driver/deepsea/gxc/glc/profiler/trace_entries.proto",
         "platforms/asic_sw/driver/deepsea/jxc/common/performance_trace_entry.proto",
         "platforms/asic_sw/driver/deepsea/pxc/common/profiler/trace_entries.proto",
         "platforms/asic_sw/driver/deepsea/vxc/vfc/profiler/trace_entries.proto",
         "platforms/asic_sw/driver/deepsea/vxc/vlc/profiler/trace_entries.proto",
-        "platforms/asic_sw/driver/deepsea/gxc/gfc/profiler/trace_entries.proto",
         "platforms/asic_sw/proto/device_identifiers.proto",
         "platforms/deepsea/jellyfish/xdb/debugger.proto"
       ]
@@ -1012,7 +1013,7 @@
       "syntax": "proto2",
       "imports": [
         "net/base/qos.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -1026,7 +1027,7 @@
       "package": "perftools.tracing",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -1043,7 +1044,7 @@
       "syntax": "editions",
       "imports": [
         "java/com/google/apps/jspb/jspb.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "perftools/tracing/proto/annotation_value.proto",
         "perftools/tracing/proto/source_location.proto",
         "storage/datapol/annotations/proto/semantic_annotations.proto",
@@ -2897,6 +2898,14 @@
       ]
     },
     {
+      "name": "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto",
+      "package": "platforms_deepsea.jellyfish.xdb",
+      "syntax": "editions",
+      "imports": [
+        "net/proto2/proto/descriptor.proto"
+      ]
+    },
+    {
       "name": "platforms/deepsea/jellyfish/xdb/debugger.proto",
       "package": "platforms_deepsea.jellyfish.xdb",
       "syntax": "proto2",
@@ -2910,6 +2919,7 @@
         "learning/45eac/tpu/runtime/tpu_chip_enums.proto",
         "learning/45eac/tpu/runtime/tpu_platform_type.proto",
         "learning/45eac/tpu/runtime/tpu_version.proto",
+        "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto",
         "platforms/deepsea/jellyfish/xdb/program_memory_allocator.proto",
         "platforms/deepsea/jellyfish/xdb/symbols.proto",
         "third_party/tensorflow/compiler/xla/service/hlo.proto",
@@ -2929,6 +2939,7 @@
       "package": "platforms_deepsea.jellyfish.xdb",
       "syntax": "proto2",
       "imports": [
+        "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto",
         "third_party/tensorflow/compiler/xla/xla_data.proto"
       ]
     },
@@ -2938,6 +2949,7 @@
       "syntax": "proto2",
       "imports": [
         "learning/45eac/tpu/runtime/tpu_chip_enums.proto",
+        "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto",
         "platforms/xla/service/jellyfish/metadata/llo_proto_opcode.proto",
         "third_party/tensorflow/compiler/xla/xla_data.proto"
       ]
@@ -3020,6 +3032,14 @@
       "imports": [
         "platforms/accel_ssw/deepsea/common/proto/dimension.proto",
         "platforms/deepsea/software/superpod/routing/common/proto/chip_coordinate.proto"
+      ]
+    },
+    {
+      "name": "platforms/deepsea/software/superpod/routing/common/proto/topology_shape.proto",
+      "package": "superpod.routing.proto",
+      "syntax": "editions",
+      "imports": [
+        "platforms/deepsea/software/superpod/routing/common/proto/topology.proto"
       ]
     },
     {
@@ -3369,9 +3389,11 @@
       "syntax": "proto2",
       "imports": [
         "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/debug_note_annotation.proto",
+        "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/dma_locality_annotation.proto",
         "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/hppt_annotation.proto",
         "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/megacore_barrier_annotation.proto",
         "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/remote_sync_flag_locality_annotation.proto",
+        "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/routing_table_index_annotation.proto",
         "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/self_chip_id_annotation.proto",
         "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/sync_flag_provenance_annotation.proto",
         "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/sync_flag_wait_annotation.proto"
@@ -3381,6 +3403,12 @@
       "name": "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/debug_note_annotation.proto",
       "package": "xla.jellyfish.annotations",
       "syntax": "proto2",
+      "imports": []
+    },
+    {
+      "name": "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/dma_locality_annotation.proto",
+      "package": "xla.jellyfish.annotations",
+      "syntax": "editions",
       "imports": []
     },
     {
@@ -3397,6 +3425,12 @@
     },
     {
       "name": "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/remote_sync_flag_locality_annotation.proto",
+      "package": "xla.jellyfish.annotations",
+      "syntax": "proto2",
+      "imports": []
+    },
+    {
+      "name": "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/routing_table_index_annotation.proto",
       "package": "xla.jellyfish.annotations",
       "syntax": "proto2",
       "imports": []
@@ -3455,6 +3489,7 @@
       "syntax": "editions",
       "imports": [
         "perftools/accelerators/xprof/contrib/llo_debug/source_map.proto",
+        "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto",
         "platforms/xla/service/jellyfish/proto/llo_instruction.proto",
         "platforms/xla/service/jellyfish/proto/llo_opcode.proto",
         "platforms/xla/service/jellyfish/proto/memory_space.proto",
@@ -3506,7 +3541,7 @@
       "package": "xla.jellyfish",
       "syntax": "proto3",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto",
+        "net/proto2/proto/descriptor.proto",
         "platforms/xla/service/jellyfish/lowering/emitter_learned_cost_model_options.proto",
         "third_party/tensorflow/compiler/xla/hlo/transforms/simplifiers/memory_scheduler.proto",
         "third_party/tensorflow/compiler/xla/service/buffer_assignment.proto",
@@ -3585,6 +3620,7 @@
       "syntax": "editions",
       "imports": [
         "perftools/accelerators/xprof/contrib/llo_debug/source_map.proto",
+        "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto",
         "platforms/xla/service/jellyfish/target_arguments.proto"
       ]
     },
@@ -3720,7 +3756,7 @@
       "package": "crash_analysis.ipc",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto",
+        "net/proto2/proto/descriptor.proto",
         "production/crash_analysis/proto/crash_source.proto"
       ]
     },
@@ -3750,7 +3786,7 @@
       "package": "proto_equiv",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -3804,7 +3840,7 @@
         "google/api/inclusion.proto",
         "google/protobuf/any.proto",
         "identity/ubermint/proto/universe.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "security/credentials/proto/data_access_token_scope.proto",
         "security/credentials/proto/justification.proto",
         "security/credentials/proto/principal.proto",
@@ -3820,7 +3856,7 @@
       "syntax": "proto2",
       "imports": [
         "google/api/inclusion.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -3829,7 +3865,7 @@
       "syntax": "proto2",
       "imports": [
         "google/api/inclusion.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "security/credentials/proto/authenticator.proto",
         "security/credentials/proto/iam_request_attributes.proto",
         "security/credentials/proto/principal.proto",
@@ -3843,7 +3879,7 @@
       "syntax": "proto2",
       "imports": [
         "google/api/inclusion.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "storage/datapol/annotations/proto/semantic_annotations.proto"
       ]
     },
@@ -3852,7 +3888,7 @@
       "package": "security.credentials",
       "syntax": "proto3",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -3892,7 +3928,7 @@
       "syntax": "proto2",
       "imports": [
         "security/f47fa1c1/proto/core/f47fa1c1_core.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "production/tpc/change_management/equivalence/proto/annotation.proto",
         "security/credentials/proto/principal.proto",
         "security/loas/l2/internal/securewrapper/multihop_clients/boundary_proxy.proto",
@@ -3905,7 +3941,7 @@
       "package": "boundary_proxy.proto_modifier",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4030,7 +4066,7 @@
       "package": "security_rpc_restrictions",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -4038,7 +4074,7 @@
       "package": "security",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "security/f47fa1c1/proto/f47fa1c1.proto",
         "storage/datapol/annotations/proto/semantic_annotations.proto"
       ]
@@ -4048,7 +4084,7 @@
       "package": "",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "security/credentials/proto/principal.proto",
         "security/rpc_restrictions/proto/rpc_permissions.proto",
         "security/f47fa1c1/proto/f47fa1c1.proto",
@@ -4078,7 +4114,7 @@
       "package": "datapol.classification",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4094,7 +4130,7 @@
       "imports": [
         "storage/datapol/annotations/proto/retention_annotations.proto",
         "storage/datapol/annotations/proto/datapol_classification.proto",
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4111,7 +4147,7 @@
       "package": "tech.file",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "privacy/pgraph/proto/ab2_write_observations.proto",
         "privacy/pgraph/proto/proxied_attributes/dataset_attributes.proto"
       ]
@@ -4147,7 +4183,7 @@
       "package": "proto_compare",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4162,7 +4198,7 @@
       "syntax": "editions",
       "imports": [
         "google/protobuf/any.proto",
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -4255,7 +4291,7 @@
       "package": "pb",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4275,8 +4311,7 @@
       "package": "operations_research",
       "syntax": "proto2",
       "imports": [
-        "third_party/ortools/ortools/util/status.proto",
-        "util/task/status.proto"
+        "third_party/ortools/ortools/util/status.proto"
       ]
     },
     {
@@ -4310,6 +4345,14 @@
       "imports": []
     },
     {
+      "name": "third_party/ortools/ortools/sat/presolve/solution_crush.proto",
+      "package": "operations_research.sat",
+      "syntax": "proto3",
+      "imports": [
+        "third_party/ortools/ortools/sat/cp_model.proto"
+      ]
+    },
+    {
       "name": "third_party/ortools/ortools/sat/routes_support_graph.proto",
       "package": "operations_research.sat",
       "syntax": "proto2",
@@ -4320,14 +4363,6 @@
       "package": "operations_research.sat",
       "syntax": "proto2",
       "imports": []
-    },
-    {
-      "name": "third_party/ortools/ortools/sat/solution_crush.proto",
-      "package": "operations_research.sat",
-      "syntax": "proto3",
-      "imports": [
-        "third_party/ortools/ortools/sat/cp_model.proto"
-      ]
     },
     {
       "name": "third_party/ortools/ortools/set_cover/set_cover.proto",
@@ -4360,7 +4395,7 @@
       "package": "pb",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4368,7 +4403,7 @@
       "package": "pb.file",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4376,7 +4411,7 @@
       "package": "pb",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4384,7 +4419,7 @@
       "package": "pb.enumvalue",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4392,7 +4427,7 @@
       "package": "riegeli",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/proto/descriptor.proto"
+        "net/proto2/proto/descriptor.proto"
       ]
     },
     {
@@ -4584,12 +4619,18 @@
       "imports": []
     },
     {
-      "name": "third_party/tensorflow/compiler/xla/backends/gpu/cost_model/hlo_op_profile.proto",
+      "name": "third_party/tensorflow/compiler/xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profile.proto",
       "package": "xla.gpu",
       "syntax": "proto3",
       "imports": [
         "third_party/tensorflow/compiler/xla/service/hlo.proto"
       ]
+    },
+    {
+      "name": "third_party/tensorflow/compiler/xla/backends/gpu/runtime/collective_types.proto",
+      "package": "xla.gpu",
+      "syntax": "proto3",
+      "imports": []
     },
     {
       "name": "third_party/tensorflow/compiler/xla/codegen/emitters/kernel_arguments.proto",
@@ -4605,7 +4646,9 @@
       "name": "third_party/tensorflow/compiler/xla/codegen/xtile/xtile_config.proto",
       "package": "xla.xtile",
       "syntax": "proto3",
-      "imports": []
+      "imports": [
+        "third_party/tensorflow/compiler/xla/xla_data.proto"
+      ]
     },
     {
       "name": "third_party/tensorflow/compiler/xla/core/collectives/reduction_kind.proto",
@@ -4674,12 +4717,6 @@
       "imports": []
     },
     {
-      "name": "third_party/tensorflow/compiler/xla/mlir/tools/mlir_replay/public/compiler_trace.proto",
-      "package": "mlir.interpreter",
-      "syntax": "proto2",
-      "imports": []
-    },
-    {
       "name": "third_party/tensorflow/compiler/xla/pjrt/distributed/coordination/coordination_service.proto",
       "package": "xla.coordination",
       "syntax": "proto3",
@@ -4743,6 +4780,12 @@
       "imports": []
     },
     {
+      "name": "third_party/tensorflow/compiler/xla/pjrt/proto/strided_gather.proto",
+      "package": "xla",
+      "syntax": "editions",
+      "imports": []
+    },
+    {
       "name": "third_party/tensorflow/compiler/xla/pjrt/proto/topology_description.proto",
       "package": "xla",
       "syntax": "editions",
@@ -4791,6 +4834,7 @@
       "syntax": "proto3",
       "imports": [
         "third_party/tensorflow/compiler/xla/autotuning.proto",
+        "third_party/tensorflow/compiler/xla/backends/gpu/runtime/collective_types.proto",
         "third_party/tensorflow/compiler/xla/codegen/xtile/xtile_config.proto",
         "third_party/tensorflow/compiler/xla/stream_executor/gpu/blas_lt_matmul_algorithm.proto",
         "third_party/tensorflow/compiler/xla/tsl/protobuf/dnn.proto",
@@ -4815,14 +4859,6 @@
         "google/protobuf/any.proto",
         "third_party/tensorflow/compiler/xla/service/metrics.proto",
         "third_party/tensorflow/compiler/xla/xla_data.proto"
-      ]
-    },
-    {
-      "name": "third_party/tensorflow/compiler/xla/service/hlo_execution_profile_data.proto",
-      "package": "xla",
-      "syntax": "proto3",
-      "imports": [
-        "third_party/tensorflow/compiler/xla/service/hlo_profile_printer_data.proto"
       ]
     },
     {
@@ -5962,7 +5998,7 @@
       "package": "util",
       "syntax": "editions",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto"
+        "net/proto2/bridge/proto/message_set.proto"
       ]
     },
     {
@@ -5970,7 +6006,7 @@
       "package": "util",
       "syntax": "proto2",
       "imports": [
-        "n2a/p4r2d3/bridge/proto/message_set.proto",
+        "net/proto2/bridge/proto/message_set.proto",
         "security/loas/l2/internal/securewrapper/multihop_clients/boundary_proxy.proto",
         "storage/datapol/annotations/proto/semantic_annotations.proto",
         "third_party/boundary_proxy/proto_compare/annotation.proto"
@@ -6012,7 +6048,7 @@
       "syntax": "proto2",
       "imports": [
         "logs/proto/logs_annotations/logs_annotations.proto",
-        "n2a/p4r2d3/proto/descriptor.proto",
+        "net/proto2/proto/descriptor.proto",
         "storage/datapol/annotations/proto/semantic_annotations.proto",
         "wireless/android/privacy/annotations/proto/collection_basis_annotations_enums.proto"
       ]

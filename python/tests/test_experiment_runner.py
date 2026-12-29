@@ -1083,7 +1083,7 @@ def test_phase6_diff_matrix_multi_zone_multi_accelerator_parity(tmp_path: Path) 
 
 
 def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_path: Path) -> None:
-    """Verifies `setup-frameworks-remote`, `run-examples`, and `diff-frameworks` parity (`0.0.54`).
+    """Verifies `setup-frameworks-remote`, `run-examples`, and `diff-frameworks` parity (`0.0.55`).
 
     Args:
         tmp_path: Pytest temporary directory fixture.
@@ -1125,12 +1125,13 @@ def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_pat
     setup_streams = list((fw_logs / "streams").glob("*_setup_frameworks_remote.stdout.log"))
     assert len(setup_streams) == 1
     setup_txt = setup_streams[0].read_text(encoding="utf-8")
-    assert "libtpu==0.0.54" in setup_txt
-    assert "jax==0.12.1" in setup_txt
+    assert "libtpu==0.0.55" in setup_txt
     assert "jax==0.12.2" in setup_txt
     assert "torch==2.15.0" in setup_txt
     assert "torch-tpu==0.3.0" in setup_txt
-    assert "tensorflow==2.22.0" in setup_txt
+    assert "tensorflow==2.22.1" in setup_txt
+    assert "git push" not in sh_text
+    assert "git push" not in cmd_text
 
     ex_res = _run_runner(
         [
@@ -1151,7 +1152,7 @@ def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_pat
         "examples/tensorflow_tpu_showcase.py",
         "examples/torchtpu_showcase.py",
         "examples/multi_framework_dlpack_interop.py",
-        "pjrt_v0119_showcase",
+        "pjrt_v0120_showcase",
     ):
         assert showcase in ex_txt
 
@@ -1172,7 +1173,7 @@ def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_pat
     assert len(df_streams) == 1
     df_txt = df_streams[0].read_text(encoding="utf-8")
     assert "scripts/live_framework_differential.py" in df_txt
-    assert "framework_differential_0_0_54.json" in df_txt
+    assert "framework_differential_0_0_55.json" in df_txt
     assert "scripts/live_jax_differential.py" in df_txt
     assert "--warm-runs 3 --include-llm-scale" in df_txt
 

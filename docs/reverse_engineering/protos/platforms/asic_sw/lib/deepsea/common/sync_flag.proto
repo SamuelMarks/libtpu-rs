@@ -13,5 +13,4 @@ message SyncFlag {
   optional .asic_sw.deepsea.SyncFlag.Core core = 2;
   optional int32 core_index = 3;
   optional int32 tile_index = 4;
-  optional uint32 slice_id = 5;
 }

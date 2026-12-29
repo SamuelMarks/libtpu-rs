@@ -174,7 +174,7 @@ impl ElementType {
     /// corresponding to this [`ElementType`].
     #[must_use]
     pub const fn to_xla_primitive_type(self) -> i32 {
-        use libtpu_proto_s4::xla::PrimitiveType;
+        use libtpu_proto_s2::xla::PrimitiveType;
         match self {
             Self::Invalid => PrimitiveType::Invalid as i32,
             Self::Pred => PrimitiveType::Pred as i32,

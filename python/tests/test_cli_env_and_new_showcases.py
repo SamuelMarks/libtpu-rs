@@ -334,7 +334,7 @@ def test_cli_env_validation_exports_formatting_and_main(
         == 0
     )
     info_json = json.loads(capsys.readouterr().out)
-    assert info_json["pjrt_api_version"] == "0.119"
+    assert info_json["pjrt_api_version"] == "0.120"
     assert info_json["pci_attachment"] in (
         "OfflineUnattached",
         "LinuxVfioPci",
@@ -350,7 +350,7 @@ def test_cli_env_validation_exports_formatting_and_main(
 
     # Verify `collect_runtime_info` fallback branch when `LIBTPU_REQUIRE_REAL_HARDWARE` is invalid:
     monkeypatch.setenv("LIBTPU_REQUIRE_REAL_HARDWARE", "bad_bool_for_info")
-    fallback_info = _cli_env.collect_runtime_info(lambda: "/opt/libtpu.so", "0.0.54")
+    fallback_info = _cli_env.collect_runtime_info(lambda: "/opt/libtpu.so", "0.0.55")
     assert fallback_info["pci_attachment"] == "OfflineUnattached"
     assert fallback_info["compute_provenance"] == "HostCpuSimdRuntime"
     monkeypatch.delenv("LIBTPU_REQUIRE_REAL_HARDWARE", raising=False)

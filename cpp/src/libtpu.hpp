@@ -20,13 +20,13 @@
  */
 namespace libtpu {
 
-/** @brief Compile-time semantic release version string (`"0.0.54"`). */
+/** @brief Compile-time semantic release version string (`"0.0.55"`). */
 inline constexpr std::string_view VERSION = LIBTPU_VERSION_STRING;
 
 /**
- * @brief Returns the runtime semantic release version string (`"0.0.54"`) of
+ * @brief Returns the runtime semantic release version string (`"0.0.55"`) of
  * the linked `libtpu-rs` binary (`libtpu_rs_version`).
- * @return `"0.0.54"` string view.
+ * @return `"0.0.55"` string view.
  */
 [[nodiscard]] std::string_view version() noexcept;
 
@@ -1448,7 +1448,7 @@ public:
   [[nodiscard]] size_t struct_size() const noexcept;
 
   /**
-   * @brief Returns the `PJRT_Api_Version` minor version (`119`).
+   * @brief Returns the `PJRT_Api_Version` minor version (`120`).
    * @return PJRT minor version number.
    */
   [[nodiscard]] int32_t minor_version() const noexcept;
@@ -3200,28 +3200,91 @@ using Phase5Telemetry = LibTpuPhase5Telemetry;
 [[nodiscard]] uint32_t get_autotune_level() noexcept;
 
 /**
- * @brief Strongly-typed C++20 `libtpu==0.0.54` (`PJRT_Api` `v0.119`) ABI
- * version summary (`AbiVersionInfo`).
+ * @brief Strongly-typed C++20 `libtpu==0.0.55` (`PJRT_Api` `v0.120`,
+ * `TpuRuntimeAbi` `v168`) ABI version summary (`AbiVersionInfo`).
  */
 struct AbiVersionInfo {
   /** @brief Exported `PJRT_Api` major version (`0`). */
   int32_t pjrt_major;
-  /** @brief Exported `PJRT_Api` minor version (`119`). */
+  /** @brief Exported `PJRT_Api` minor version (`120`). */
   int32_t pjrt_minor;
-  /** @brief `libtpu` release patch version (`54`). */
+  /** @brief `libtpu` release patch version (`55`). */
   uint32_t libtpu_patch;
+  /** @brief `TpuRuntimeAbi` base ABI version (`168`). */
+  int64_t runtime_base_abi_version;
   /** @brief `PJRT_Api` struct byte size (`1144`). */
   size_t pjrt_struct_size;
-  /** @brief Semantic version string (`"0.0.54"`). */
+  /** @brief Semantic version string (`"0.0.55"`). */
   std::string_view version_string;
 };
 
 /**
- * @brief Queries the active `PJRT_Api` (`v0.119`) and `libtpu` (`0.0.54`) ABI
- * version summary (`query_abi_version_info`).
+ * @brief Queries the active `PJRT_Api` (`v0.120`), `TpuRuntimeAbi` (`v168`),
+ * and `libtpu` (`0.0.55`) ABI version summary (`query_abi_version_info`).
  * @return Populated `AbiVersionInfo` structure.
  */
 [[nodiscard]] AbiVersionInfo query_abi_version_info() noexcept;
+
+/**
+ * @brief Strongly-typed C++20 `libtpu==0.0.55` `stepwatch.proto`
+ * `attributed_cause` enumeration (`StepwatchAttributedCause`).
+ */
+enum class StepwatchAttributedCause : int32_t {
+  /** @brief Unspecified StepWatch cause (`0`). */
+  Unspecified = LIBTPU_STEPWATCH_CAUSE_UNSPECIFIED,
+  /** @brief Host compute stall (`MXLA_HOST_COMPUTE`, `1`). */
+  MxlaHostCompute = LIBTPU_STEPWATCH_CAUSE_MXLA_HOST_COMPUTE,
+  /** @brief Device-to-host DMA stall (`MXLA_D2H_DMA`, `2`). */
+  MxlaD2hDma = LIBTPU_STEPWATCH_CAUSE_MXLA_D2H_DMA,
+  /** @brief Host-to-device DMA stall (`MXLA_H2D_DMA`, `3`). */
+  MxlaH2dDma = LIBTPU_STEPWATCH_CAUSE_MXLA_H2D_DMA,
+  /** @brief DCN transmit stall (`MXLA_DCN_TX`, `4`). */
+  MxlaDcnTx = LIBTPU_STEPWATCH_CAUSE_MXLA_DCN_TX,
+  /** @brief DCN receive stall (`MXLA_DCN_RX`, `5`). */
+  MxlaDcnRx = LIBTPU_STEPWATCH_CAUSE_MXLA_DCN_RX,
+  /** @brief ICI collective stall (`MXLA_ICI_COLLECTIVE`, `6`). */
+  MxlaIciCollective = LIBTPU_STEPWATCH_CAUSE_MXLA_ICI_COLLECTIVE,
+  /** @brief SparseCore stall (`MXLA_SPARSECORE_STALL`, `7`). */
+  MxlaSparsecoreStall = LIBTPU_STEPWATCH_CAUSE_MXLA_SPARSECORE_STALL,
+};
+
+/**
+ * @brief Returns the canonical `0.0.55` `stepwatch.proto` `attributed_cause`
+ * name for `cause` (`stepwatch_attributed_cause_name`).
+ * @param cause Typed `StepwatchAttributedCause` value.
+ * @return Canonical enum name `std::string_view`.
+ */
+[[nodiscard]] std::string_view
+stepwatch_attributed_cause_name(StepwatchAttributedCause cause) noexcept;
+
+/**
+ * @brief Strongly-typed C++20 `libtpu==0.0.55` `xla.StridedGatherProto`
+ * host-buffer gather descriptor (`StridedGatherSpec`).
+ */
+struct StridedGatherSpec {
+  /** @brief Non-zero element byte width. */
+  size_t element_size;
+  /** @brief Logical dimension extents (`0..=6` axes). */
+  std::span<const size_t> counts;
+  /** @brief Starting byte offset inside `host_src`. */
+  ptrdiff_t src_byte_offset;
+  /** @brief Accessible window byte span inside `host_src`. */
+  size_t src_byte_size;
+  /** @brief Signed byte strides per logical axis. */
+  std::span<const ptrdiff_t> src_byte_strides;
+};
+
+/**
+ * @brief Validates and executes a `0.0.55` `StridedGatherSpec` host-buffer
+ * gather into a contiguous `std::vector<uint8_t>` (`execute_strided_gather`).
+ * @param spec Strongly-typed `StridedGatherSpec` gather plan.
+ * @param host_src Source host allocation byte span.
+ * @return `Result<std::vector<uint8_t>>` containing gathered contiguous bytes,
+ * or `ErrorCode::InvalidArgument` on rank/bounds mismatch.
+ */
+[[nodiscard]] Result<std::vector<uint8_t>>
+execute_strided_gather(const StridedGatherSpec &spec,
+                       std::span<const uint8_t> host_src) noexcept;
 
 /**
  * @brief Primary culprit worker descriptor inside a `0.0.54`

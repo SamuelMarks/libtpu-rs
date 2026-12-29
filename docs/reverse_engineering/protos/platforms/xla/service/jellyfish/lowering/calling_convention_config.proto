@@ -18,6 +18,7 @@ message RelocatableCallConfig {
   string build_id = 1;
   repeated .xla.jellyfish.OutputMemorySpaceColorConfig output_memory_space_colors = 2;
   repeated .xla.jellyfish.InputMemorySpaceColorConfig input_memory_space_colors = 3;
+  bool has_communication = 4;
 }
 message CallingConventionConfig {
   repeated .xla.jellyfish.ScopedMemoryConfig scoped_memory_configs = 1;

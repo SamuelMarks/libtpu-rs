@@ -1,11 +1,11 @@
 syntax = "proto2";
 package xprof.tpu;
+import "platforms/asic_sw/driver/deepsea/gxc/gfc/profiler/trace_entries.proto";
 import "platforms/asic_sw/driver/deepsea/gxc/glc/profiler/trace_entries.proto";
 import "platforms/asic_sw/driver/deepsea/jxc/common/performance_trace_entry.proto";
 import "platforms/asic_sw/driver/deepsea/pxc/common/profiler/trace_entries.proto";
 import "platforms/asic_sw/driver/deepsea/vxc/vfc/profiler/trace_entries.proto";
 import "platforms/asic_sw/driver/deepsea/vxc/vlc/profiler/trace_entries.proto";
-import "platforms/asic_sw/driver/deepsea/gxc/gfc/profiler/trace_entries.proto";
 import "platforms/asic_sw/proto/device_identifiers.proto";
 import "platforms/deepsea/jellyfish/xdb/debugger.proto";
 message JfTrace {

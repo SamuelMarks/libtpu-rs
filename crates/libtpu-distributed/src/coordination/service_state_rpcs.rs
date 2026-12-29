@@ -163,6 +163,18 @@ impl CoordinationServiceState {
         }
     }
 
+    /// Returns the number of barrier slots currently tracked in this service state.
+    #[must_use]
+    pub fn tracked_barrier_count(&self) -> usize {
+        self.inner.lock().barriers.len()
+    }
+
+    /// Returns the number of tasks that have submitted `WaitForAllTasks` device metadata.
+    #[must_use]
+    pub fn waiting_device_task_count(&self) -> usize {
+        self.inner.lock().task_devices.len()
+    }
+
     /// Dispatches a raw unary gRPC method path (`/tensorflow.CoordinationService/<Method>`) and serialized request Protobuf payload,
     ///
     /// returning `(grpc_status_code, grpc_message, resp_proto_bytes)`.
@@ -1026,12 +1038,7 @@ mod monotonic_condvar_tests {
                     counter: 7,
                 })
             });
-            while !state_cancel
-                .inner
-                .lock()
-                .barriers
-                .contains_key(&(String::from("det_cancel"), 7))
-            {
+            while state_cancel.tracked_barrier_count() == 0 {
                 std::thread::yield_now();
             }
             assert!(
@@ -1052,22 +1059,18 @@ mod monotonic_condvar_tests {
         });
 
         let state_err = CoordinationServiceState::new(2, 1);
+        assert_eq!(state_err.waiting_device_task_count(), 0);
         std::thread::scope(|s| {
             let waiter = s.spawn(|| {
                 state_err.handle_barrier(&BarrierRequestProto {
                     barrier_id: String::from("det_err"),
-                    barrier_timeout_in_ms: 5_000,
+                    barrier_timeout_in_ms: 10_000,
                     tasks: Vec::new(),
                     source_task: None,
                     counter: 8,
                 })
             });
-            while !state_err
-                .inner
-                .lock()
-                .barriers
-                .contains_key(&(String::from("det_err"), 8))
-            {
+            while state_err.tracked_barrier_count() == 0 {
                 std::thread::yield_now();
             }
             let _ = state_err.handle_report_error_to_service(ReportErrorToServiceRequestProto {
@@ -1082,5 +1085,17 @@ mod monotonic_condvar_tests {
                     if message == "det_abort"
             ));
         });
+        let sync_res = state_err.handle_barrier(&BarrierRequestProto {
+            barrier_id: String::from("det_err_sync"),
+            barrier_timeout_in_ms: 1_000,
+            tasks: Vec::new(),
+            source_task: None,
+            counter: 9,
+        });
+        assert!(matches!(
+            sync_res,
+            Err(LibTpuError::CoordinationServiceError { ref message, .. })
+                if message == "det_abort"
+        ));
     }
 }

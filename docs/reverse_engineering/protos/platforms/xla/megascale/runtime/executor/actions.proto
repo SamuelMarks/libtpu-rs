@@ -11,6 +11,10 @@ message MegaScaleAction {
     .xla.megascale.runtime.HostCommandActions.Action host_command_action = 3;
     int64 device_id = 4;
     bool contains_loopback_shard = 5;
+    repeated .xla.megascale.runtime.MegaScaleAction.Slice d2d_subshards = 6;
+    bool skip_sync_flag_bump = 7;
+    repeated .xla.megascale.runtime.MegaScaleAction.Slice send_prepare_subshards = 8;
+    repeated .xla.megascale.runtime.MegaScaleAction.Slice host_subshards = 9;
   }
   message HostToDevice {
     string trigger_key = 1;
@@ -142,6 +146,7 @@ message MegaScaleActionGraph {
   bool compress = 6;
   .xla.megascale.runtime.MegaScaleActionGraph.ExecutionType execution_type = 10;
   repeated int64 endpoints = 11;
+  int32 num_endpoint_groups = 15;
 }
 message MegaScaleActionGraphs {
   repeated .xla.megascale.runtime.MegaScaleActionGraph graphs = 1;

@@ -1,5 +1,6 @@
 syntax = "proto2";
 package platforms_deepsea.jellyfish.xdb;
+import "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto";
 import "third_party/tensorflow/compiler/xla/xla_data.proto";
 message ProgramMemoryMetadata {
   enum MemorySpace {

@@ -158,7 +158,7 @@ def _build_valid_emulated_section() -> EmulatedTpuCpuSection:
         "host_os_arch": "Darwin arm64",
         "host_logical_cores": 12,
         "python_version": "3.9.13",
-        "libtpu_version": "0.0.54",
+        "libtpu_version": "0.0.55",
         "active_simd_isa": "aarch64_neon_bf16",
         "physical_simd_isa": "aarch64_neon_bf16",
         "unelided_dense_mode": True,

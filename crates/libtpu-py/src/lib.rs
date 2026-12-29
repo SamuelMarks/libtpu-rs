@@ -1,4 +1,4 @@
-//! Native `PyO3` (`abi3`) Python FFI bridge for `libtpu-rs` (`v0.0.54`, `libtpu._C` and `libtpu/sdk.so`).
+//! Native `PyO3` (`abi3`) Python FFI bridge for `libtpu-rs` (`v0.0.55`, `libtpu._C` and `libtpu/sdk.so`).
 //!
 //! Provides [`PyTpuRuntime`], [`PySdkBridge`], `DLPack` v1.0 C-ABI capsules ([`dlpack`]), and native
 //! PEP 489 `PyO3` (`abi3`) module entrypoints ([`PyInit__C`], [`PyInit_sdk`], [`PyInit_libtpu_py`])
@@ -6,7 +6,7 @@
 
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 
-/// Semantic release version string of `libtpu-py` (`"0.0.54"`).
+/// Semantic release version string of `libtpu-py` (`"0.0.55"`).
 pub const VERSION: &str = libtpu_core::VERSION;
 
 pub mod dlpack;
@@ -85,10 +85,10 @@ impl PyTpuRuntime {
         global_shared_runtime_state()
     }
 
-    /// Returns the PJRT API version tuple `(major, minor)` (`(0, 119)`).
+    /// Returns the PJRT API version tuple `(major, minor)` (`(0, 120)`).
     #[must_use]
     pub const fn pjrt_api_version() -> (i32, i32) {
-        (0, 119)
+        (0, 120)
     }
 
     /// Returns the active [`TpuGeneration`] of this runtime.
@@ -712,7 +712,7 @@ mod tests {
             "../../../docs/reverse_engineering/golden_proto_descriptors.json"
         ))
         .map_or(0, |m| m.proto_files_count);
-        assert_eq!(PyTpuRuntime::pjrt_api_version(), (0, 119));
+        assert_eq!(PyTpuRuntime::pjrt_api_version(), (0, 120));
         assert_eq!(protodesc_293_catalog_count(), expected_proto_cnt);
         assert_eq!(verify_protodesc_cold_293(), Ok(expected_proto_cnt));
 
@@ -950,7 +950,7 @@ mod tests {
                     .and_then(|f| f.call0())
                     .and_then(|v| v.extract())
                     .unwrap_or((0, 0));
-                assert_eq!(pjrt_ver, (0, 119));
+                assert_eq!(pjrt_ver, (0, 120));
                 if let Ok(bind_fn) = c_mod.getattr("bind_c_api_runtime_sync") {
                     assert!(bind_fn.call1((0_usize,)).is_ok());
                     assert!(bind_fn.call0().is_err());

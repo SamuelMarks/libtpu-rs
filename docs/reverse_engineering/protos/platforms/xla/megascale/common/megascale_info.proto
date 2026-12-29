@@ -27,6 +27,7 @@ message MegaScaleInfoProto {
     repeated int64 destinations = 2;
   }
   message Metadata {
+    reserved 3;
     message CompressionParams {
       optional bool compress = 1;
       optional uint32 exponent_bits = 2;

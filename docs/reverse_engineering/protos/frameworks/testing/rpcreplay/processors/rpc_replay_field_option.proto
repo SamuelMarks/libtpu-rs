@@ -1,7 +1,7 @@
 syntax = "proto2";
 package rpcreplay;
 import "logs/proto/logs_annotations/logs_annotations.proto";
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 enum RolloutState {
   ROLLOUT_STATE_UNKNOWN = 0;
   ROLLOUT_DISABLED_KEEP_OVERRIDES = 1;

@@ -197,6 +197,7 @@ message DynamicUpdateSliceConfig {
 }
 message FusionFormationMetadata {
   optional bool is_output = 1;
+  optional bool is_merged_sibling_dot_fusion = 2;
 }
 message FloatTypeCorrectionInfo {
   optional .xla.PrimitiveType original_type = 1;
@@ -511,6 +512,7 @@ message AllReduceOffloadConfig {
   repeated int32 physical_core_indices = 5;
   optional int32 tensor_split_factor = 6;
   optional bool use_n_dimension_strategy = 7;
+  optional .xla.jellyfish.FullyConnectedOffloadConfig fully_connected_config = 8;
 }
 message FullyConnectedPhaseConfig {
   repeated .xla.jellyfish.FullyConnectedLevel levels = 1;
@@ -550,6 +552,7 @@ message ReduceScatterOffloadConfig {
   repeated int32 physical_core_indices = 5;
   optional int32 tensor_split_factor = 6;
   optional bool use_n_dimension_strategy = 7;
+  optional .xla.jellyfish.FullyConnectedOffloadConfig fully_connected_config = 8;
 }
 message AllToAllOffloadConfig {
   optional bool use_single_sparse_core = 1;
@@ -572,6 +575,7 @@ message RaggedAllToAllOffloadConfig {
   optional int64 max_rdma_size_kib = 4;
   repeated int32 physical_core_indices = 5;
   optional .xla.jellyfish.SteppableCollectiveConfig steppable_collective_config = 6;
+  optional bool disable_spmem_bounce_buffer = 7;
 }
 message CollectiveOffloadConfig {
   optional .xla.jellyfish.AllReduceOffloadConfig all_reduce_offload_config = 1;
@@ -619,6 +623,7 @@ message SparseMapRowConfig {
   optional float wait_threshold = 2;
   optional bool is_output_parallel = 3;
   optional int64 shared_tile_work_queue_task_granularity = 4;
+  optional bool allow_ell_row_size_overflow = 5;
 }
 message CsrConfig {
   optional int64 max_non_zeroes_per_row = 1;
@@ -659,6 +664,10 @@ message ScatterConfig {
 message GatherConfig {
   optional int64 filter_index = 1;
   optional bool gather_within_compute_loop = 2;
+  optional .xla.jellyfish.SteppableGatherConfig steppable_gather_config = 3;
+}
+message SteppableGatherConfig {
+  optional int64 steps_per_round = 1;
 }
 message ConvolutionAlgorithmConfig {
   optional string emitter = 1;
@@ -762,6 +771,7 @@ message CustomCallConfig {
   optional bool disable_semaphore_checks = 16;
   repeated int64 operand_to_metadata = 17;
   optional bytes debug_locations = 18;
+  optional bool is_xla_internal = 20;
 }
 message RetryConfig {
   optional int64 retry_count = 1;
@@ -783,6 +793,7 @@ message WhileLoopAsyncPipelinedConfig {
   optional bool enable_immediate_revisiting = 2;
   optional int64 predicated_dus_dim_plus_one = 3;
   optional int64 packed_size_shift = 4;
+  optional int64 predicated_ds_dim_plus_one = 5;
 }
 message SpanBufferConfig {
   message InputConfig {
@@ -791,6 +802,7 @@ message SpanBufferConfig {
     repeated int64 shape_index = 2;
     optional int64 vmem_span = 3;
     optional int64 buffer_index = 5;
+    optional int64 buffering_level = 6;
   }
   message OutputConfig {
     repeated int64 shape_index = 1;

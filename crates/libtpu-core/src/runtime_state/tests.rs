@@ -210,12 +210,25 @@ fn test_external_runtime_sync_vtable() {
 fn test_0_0_54_stepwatch_and_megascale_error_digest() {
     use crate::proto::ProtoSchemaMessage as _;
 
-    // 0.0.54 StepWatchConfig textproto & MegascaleErrorDigestEvent unit tests
+    // 0.0.55 & legacy 0.0.54 StepWatchConfig textproto & MegascaleErrorDigestEvent unit tests
     assert_eq!(DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54.len(), 1119);
+    assert_eq!(DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_55.len(), 1174);
     let sw_cfg = default_stepwatch_config().unwrap_or_default();
     assert_eq!(sw_cfg.metrics.len(), 5);
     assert_eq!(sw_cfg.sampling_period_seconds, Some(15));
     assert_eq!(sw_cfg.target_baseline_samples, Some(64));
+    assert_eq!(
+        sw_cfg.metrics.first().and_then(|m| m.attributed_cause),
+        Some(crate::proto::step_watch_config::SlowdownCause::MxlaHostCompute as i32)
+    );
+    let legacy_sw_cfg = parse_stepwatch_config_textproto(DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54)
+        .unwrap_or_default();
+    assert_eq!(legacy_sw_cfg, sw_cfg);
+    let no_trailing_nl = parse_stepwatch_config_textproto(
+        "metrics {\n  metric_name: \"/m\"\n  cause: MXLA_DCN_RX\n}",
+    )
+    .unwrap_or_default();
+    assert_eq!(no_trailing_nl.metrics.len(), 1);
     assert!(parse_stepwatch_config_textproto("bad === textproto").is_err());
     assert!(parse_stepwatch_config_textproto("sampling_period_seconds: 15").is_err());
     assert!(

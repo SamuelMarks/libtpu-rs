@@ -21,6 +21,9 @@ mod constructors_provenance_audit;
 /// Outlined `#[cold]` boxed diagnostic constructors for real-silicon, P2P, and Ironwood variants.
 ///
 mod constructors_silicon;
+/// Outlined `#[cold]` boxed diagnostic constructors for `libtpu==0.0.55` (`PJRT_Api` `v0.120`) variants.
+///
+mod constructors_v055;
 /// Outlined `#[cold]` boxed diagnostic constructors for `WebGPU`, `WGSL`, and `WebAssembly` variants.
 ///
 mod constructors_web_wgsl;
@@ -1283,11 +1286,11 @@ pub enum LibTpuError {
     #[display("{_0}")]
     #[from(ignore)]
     ExternalPjrtProxyLoadFailed(#[error(not(source))] Box<ExternalPjrtProxyLoadDetail>),
-    /// `PJRT_Api` (`v0.119`) or `0.0.54` `TpuRuntimeAbiVersion` / `TpuExecutableAbiVersion` compatibility failure (`AbiVersionMismatch`).
+    /// `PJRT_Api` (`v0.120` / `v0.119`) or `0.0.55` `TpuRuntimeAbiVersion` (`v168`) / `TpuExecutableAbiVersion` compatibility failure (`AbiVersionMismatch`).
     #[display("{_0}")]
     #[from(ignore)]
     AbiVersionMismatch(#[error(not(source))] Box<AbiVersionMismatchDetail>),
-    /// Malformed `MegascaleErrorDigestEvent` protobuf payload during `0.0.54` `libtpu.sdk.debug` callback dispatch (`MegascaleDigestDecodeError`).
+    /// Malformed `MegascaleErrorDigestEvent` protobuf payload during `0.0.55` `libtpu.sdk.debug` callback dispatch (`MegascaleDigestDecodeError`).
     #[display("MegaScale error digest decode failed for callback {callback_id}: {reason}")]
     #[from(ignore)]
     MegascaleDigestDecodeError {
@@ -1296,7 +1299,7 @@ pub enum LibTpuError {
         /// Protobuf wire or field validation failure reason.
         reason: String,
     },
-    /// `0.0.54` `stepwatch.proto` / `stepwatch_config.textproto` configuration or threshold validation failure (`StepwatchConfigError`).
+    /// `0.0.55` `stepwatch.proto` (`attributed_cause`) / `stepwatch_config.textproto` configuration or threshold validation failure (`StepwatchConfigError`).
     #[display("Stepwatch configuration error on field '{field}': {reason}")]
     #[from(ignore)]
     StepwatchConfigError {
@@ -1560,6 +1563,18 @@ pub enum LibTpuError {
     #[display("{_0}")]
     #[from(ignore)]
     SiliconAntiEmulationGateFailed(#[error(not(source))] Box<SiliconAntiEmulationGateDetail>),
+    /// Invalid or out-of-bounds `0.0.55` `xla.StridedGatherProto` host-buffer gather plan (`StridedGatherPlanInvalid`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    StridedGatherPlanInvalid(#[error(not(source))] Box<StridedGatherErrorDetail>),
+    /// Unsupported Pallas Mosaic `tpu` dialect container serialization version (`MosaicDialectVersionUnsupported`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    MosaicDialectVersionUnsupported(#[error(not(source))] Box<MosaicDialectVersionDetail>),
+    /// `0.0.55` `LinkerFixupOptions` relocatable HLO metadata rewrite failure (`RelocatableLinkerFixupFailed`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    RelocatableLinkerFixupFailed(#[error(not(source))] Box<RelocatableLinkerFixupDetail>),
 }
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
 /// `variant_size_differences = "deny"` for zero-allocation `Ok` paths.

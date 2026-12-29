@@ -1,9 +1,9 @@
 syntax = "proto2";
 package operations_research;
 import "third_party/ortools/ortools/util/status.proto";
-import "util/task/status.proto";
 message IISResponse {
-  optional .util.StatusProto status = 1;
+  reserved 1;
+  reserved "status";
   optional .operations_research.StatusProto error = 10;
   optional bool iis_is_minimal = 9 [default = false];
   repeated int32 constraint_index = 2 [packed = true];

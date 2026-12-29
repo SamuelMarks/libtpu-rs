@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import subprocess
-import warnings
 import zipfile
 from pathlib import Path
 from typing import cast
@@ -39,17 +38,17 @@ def test_native_pyo3_c_and_sdk_modules() -> None:
             ).read_text(encoding="utf-8")
         )["proto_files_count"]
     )
-    assert libtpu.__version__ == "0.0.54"
-    assert libtpu.sdk.__version__ == "0.0.54"
-    assert libtpu.examples.__version__ == "0.0.54"
-    assert c_mod.__version__ == "0.0.54"
+    assert libtpu.__version__ == "0.0.55"
+    assert libtpu.sdk.__version__ == "0.0.55"
+    assert libtpu.examples.__version__ == "0.0.55"
+    assert c_mod.__version__ == "0.0.55"
     assert c_mod.__version__ == libtpu.__version__
-    assert c_mod.pjrt_api_version() == (0, 119)
+    assert c_mod.pjrt_api_version() == (0, 120)
     assert c_mod.protodesc_cold_count() == golden_proto_cnt
 
     sdk_mod = libtpu.sdk.load_native_sdk_module()
     assert sdk_mod is libtpu.load_native_sdk_module()
-    assert sdk_mod.__version__ == "0.0.54"
+    assert sdk_mod.__version__ == "0.0.55"
     metrics = sdk_mod.list_supported_metrics()
     assert "tpu.runtime.hbm.usage_bytes" in metrics
     desc, vals = sdk_mod.get_metric("tpu.runtime.hbm.usage_bytes", "v5e")
@@ -613,12 +612,14 @@ def test_maturin_backend_hooks_and_wheel_injection(tmp_path: Path) -> None:
 def test_0_0_54_tcmalloc_configure_and_megascale_error_digest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verifies `0.0.54` TCMalloc helpers, `configure_library_path`, and `sdk.debug` digest events.
+    """Verifies `0.0.55` TCMalloc helpers, `configure_library_path`, and `sdk.debug` digest events.
 
     Args:
         tmp_path: Pytest temporary directory fixture.
         monkeypatch: Pytest environment monkeypatch fixture.
+        capsys: Pytest stdout/stderr capture fixture.
     """
     import libtpu.sdk.debug as sdk_debug
 
@@ -646,27 +647,38 @@ def test_0_0_54_tcmalloc_configure_and_megascale_error_digest(
     assert libtpu._has_tcmalloc(maps_path=missing_maps, platform="darwin") is True
     monkeypatch.delenv("LD_PRELOAD", raising=False)
 
-    # _suggest_tcmalloc_preload branches: default off, non-linux, linux with tc, linux warning
-    with warnings.catch_warnings(record=True) as rec_disabled:
-        warnings.simplefilter("always")
-        libtpu._suggest_tcmalloc_preload(maps_path=maps_without_tc, platform="linux")
+    # _suggest_tcmalloc_preload: default off, non-linux, linux+tc, stderr=None, stderr tip
+    import sys as _sys
+
+    _ = capsys.readouterr()
+    libtpu._suggest_tcmalloc_preload(maps_path=maps_without_tc, platform="linux")
+    libtpu._suggest_tcmalloc_preload(
+        maps_path=maps_without_tc,
+        platform="darwin",
+        force_check=True,
+    )
+    libtpu._suggest_tcmalloc_preload(
+        maps_path=maps_with_tc,
+        platform="linux",
+        force_check=True,
+    )
+    assert capsys.readouterr().err == ""
+    with monkeypatch.context() as mp_stderr:
+        mp_stderr.setattr(_sys, "stderr", None)
         libtpu._suggest_tcmalloc_preload(
             maps_path=maps_without_tc,
-            platform="darwin",
-            force_check=True,
-        )
-        libtpu._suggest_tcmalloc_preload(
-            maps_path=maps_with_tc,
             platform="linux",
             force_check=True,
         )
-    assert len(rec_disabled) == 0
-    with pytest.warns(UserWarning, match="TCMalloc"):
-        libtpu._suggest_tcmalloc_preload(
-            maps_path=maps_without_tc,
-            platform="linux",
-            force_check=True,
-        )
+    libtpu._suggest_tcmalloc_preload(
+        maps_path=maps_without_tc,
+        platform="linux",
+        force_check=True,
+    )
+    assert (
+        capsys.readouterr().err == "Tip: For better libtpu host performance, consider installing "
+        "google-perftools and preloading libtcmalloc via LD_PRELOAD.\n"
+    )
 
     # configure_library_path for_jax / for_torchtpu / for_tensorflow
     monkeypatch.delenv("TPU_LIBRARY_PATH", raising=False)

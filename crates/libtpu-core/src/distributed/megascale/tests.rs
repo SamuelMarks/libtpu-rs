@@ -98,6 +98,27 @@ fn test_pinned_pool_saturation_and_partial_vectored_frame_io() -> LibTpuResult<(
     assert_eq!(d2d_out, vec![1_u8, 2, 3, 4]);
     assert_eq!(d2d_telem.pending_graphs.len(), 1);
 
+    // Exercise 0.0.55 MegaScaleAction::DeviceToHost `host_subshards` & `num_endpoint_groups`
+    let d2h_sub_graph = MegaScaleActionGraphProto {
+        id: String::from("d2h_0_0_55"),
+        num_endpoint_groups: 2,
+        actions: vec![crate::proto::MegaScaleActionProto {
+            index: 0,
+            inputs: Vec::new(),
+            action: Some(mega_scale_action::Action::DeviceToHost(
+                mega_scale_action::DeviceToHost {
+                    skip_sync_flag_bump: true,
+                    host_subshards: vec![mega_scale_action::Slice { offset: 1, size: 2 }],
+                    ..mega_scale_action::DeviceToHost::default()
+                },
+            )),
+        }],
+        ..MegaScaleActionGraphProto::default()
+    };
+    let (d2h_sub_out, _) =
+        MegaScaleFullActionGraphRunner::execute_graph(&d2h_sub_graph, &ext_in, &transport)?;
+    assert_eq!(d2h_sub_out, vec![2_u8, 3]);
+
     // Cover `send_pinned_frame_zerocopy` with `enable_msg_zerocopy == false` and optical pod edge branches
     let vdev = crate::hal::VirtualVfioGasketDevice::default();
     let non_zc_tx =

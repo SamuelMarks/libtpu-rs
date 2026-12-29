@@ -731,7 +731,7 @@ impl LibTpuWebClient {
         lookup_csr_json_core(generation, query).map_err(|e| lib_tpu_error_to_js_value(&e))
     }
 
-    /// Reconstructs `.proto` schema source from the embedded 741-file `DescriptorPool`.
+    /// Reconstructs `.proto` schema source from the embedded 745-file `DescriptorPool`.
     ///
     /// # Arguments
     ///

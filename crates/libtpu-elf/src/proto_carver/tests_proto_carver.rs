@@ -939,9 +939,9 @@ fn test_decode_encoded_gcsr_brotli_csr_map_and_cached_libtpu() -> LibTpuResult<(
     assert!(export_decompiled_protos_to_dir(&synth_records, &dir_target).is_err());
     let _ = std::fs::remove_dir_all(&tmp_export_dir);
 
-    // Verify against the real cached 469.2 MB official 0.0.54 libtpu.so when present on disk
+    // Verify against the real cached 477.3 MB official 0.0.55 libtpu.so when present on disk
     let real_so = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.cache/wheels/0.0.54/libtpu.so");
+        .join("../../.cache/wheels/0.0.55/libtpu.so");
     if real_so.exists() {
         let raw_elf = std::fs::read(&real_so).map_err(|e| LibTpuError::BinaryFormatError {
             reason: format!("read real libtpu.so failed: {e}"),

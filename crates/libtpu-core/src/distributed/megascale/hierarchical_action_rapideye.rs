@@ -277,9 +277,24 @@ impl MegaScaleFullActionGraphRunner {
                     let k = format!("device_{}", prep.device_id);
                     external_inputs.get(&k).cloned().unwrap_or(primary)
                 }
+                Some(mega_scale_action::Action::DeviceToHost(d2h)) => {
+                    if d2h.host_subshards.is_empty() {
+                        primary
+                    } else {
+                        let mut sub_out = Vec::new();
+                        for sl in &d2h.host_subshards {
+                            let off = usize::try_from(sl.offset.max(0))
+                                .unwrap_or(0)
+                                .min(primary.len());
+                            let len = usize::try_from(sl.size.max(0)).unwrap_or(0);
+                            let end = off.saturating_add(len).min(primary.len());
+                            sub_out.extend_from_slice(primary.get(off..end).unwrap_or(&[]));
+                        }
+                        sub_out
+                    }
+                }
                 Some(
-                    mega_scale_action::Action::DeviceToHost(_)
-                    | mega_scale_action::Action::DeviceToHostDone(_)
+                    mega_scale_action::Action::DeviceToHostDone(_)
                     | mega_scale_action::Action::DeviceToDevice(_)
                     | mega_scale_action::Action::HostToDevice(_)
                     | mega_scale_action::Action::HostToDeviceDone(_)

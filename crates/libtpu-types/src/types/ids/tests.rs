@@ -353,11 +353,28 @@ fn test_identifier_newtypes() {
     assert!(!PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::new(0, 53)));
     assert!(!PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::new(0, 120)));
     assert!(!PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::new(1, 119)));
+    assert_eq!(PjrtApiVersion::CURRENT, PjrtApiVersion::V0_120);
+    assert_eq!(PjrtApiVersion::V0_120.to_string(), "0.120");
+    assert!(PjrtApiVersion::V0_120.is_compatible_with_host(PjrtApiVersion::V0_116));
+    assert!(PjrtApiVersion::V0_120.is_compatible_with_host(PjrtApiVersion::V0_119));
+    assert!(PjrtApiVersion::V0_120.is_compatible_with_host(PjrtApiVersion::V0_120));
 
     assert_eq!(LibTpuReleaseVersion::V0_0_53_1.to_string(), "0.0.53.1");
     assert_eq!(LibTpuReleaseVersion::V0_0_53_2.to_string(), "0.0.53.2");
+    assert_eq!(LibTpuReleaseVersion::V0_0_53_3.to_string(), "0.0.53.3");
     assert_eq!(LibTpuReleaseVersion::V0_0_54.to_string(), "0.0.54");
-    assert!(LibTpuReleaseVersion::V0_0_54 > LibTpuReleaseVersion::V0_0_53_2);
+    assert_eq!(LibTpuReleaseVersion::V0_0_55.to_string(), "0.0.55");
+    assert_eq!(LibTpuReleaseVersion::CURRENT, LibTpuReleaseVersion::V0_0_55);
+    assert!(LibTpuReleaseVersion::V0_0_55 > LibTpuReleaseVersion::V0_0_54);
+    assert!(LibTpuReleaseVersion::V0_0_54 > LibTpuReleaseVersion::V0_0_53_3);
+    assert_eq!(
+        LibTpuReleaseVersion::parse("0.0.53.3"),
+        Ok(LibTpuReleaseVersion::V0_0_53_3)
+    );
+    assert_eq!(
+        LibTpuReleaseVersion::parse("0.0.55"),
+        Ok(LibTpuReleaseVersion::V0_0_55)
+    );
     assert_eq!(
         LibTpuReleaseVersion::parse("0.0.53.2"),
         Ok(LibTpuReleaseVersion::V0_0_53_2)

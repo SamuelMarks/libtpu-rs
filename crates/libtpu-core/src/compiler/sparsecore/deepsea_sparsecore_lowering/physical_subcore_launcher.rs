@@ -20,7 +20,7 @@ pub fn disassemble_sparsecore_envelope(envelope: &DeepseaSparseCoreProgramEnvelo
     )
 }
 
-/// Builds a wire-authentic `tpu.TpuCoreProgramAbiProto` (`base_abi_version = 167`) for `generation`.
+/// Builds a wire-authentic `tpu.TpuCoreProgramAbiProto` (`base_abi_version = 168`) for `generation`.
 ///
 /// # Arguments
 ///
@@ -73,9 +73,9 @@ pub fn build_tpu_core_program_abi_proto(generation: TpuGeneration) -> TpuCorePro
         version: ver as i32,
         variant: String::from(variant),
         chip_config: String::from(variant),
-        base_abi_version: 167,
+        base_abi_version: 168,
         hardware_abi_version: hw_abi,
-        required_compiler_hash: String::from("libtpu-rs-0.0.54"),
+        required_compiler_hash: String::from("libtpu-rs-0.0.55"),
         options: Some(TpuCoreProgramAbiOptionsProto {
             use_continuations: false,
         }),

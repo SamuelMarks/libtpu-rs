@@ -41,7 +41,7 @@ def test_library_path_and_init_args(monkeypatch: pytest.MonkeyPatch) -> None:
     assert libtpu.configure_library_path() == "/custom/libtpu.so"
     assert libtpu.configure_library_path(for_jax=False) == "/custom/libtpu.so"
 
-    monkeypatch.setenv("LIBTPU_PJRT_API_MINOR_VERSION", "119")
+    monkeypatch.setenv("LIBTPU_PJRT_API_MINOR_VERSION", "120")
     monkeypatch.delenv("LIBTPU_PJRT_API_MINOR_VERSION", raising=False)
     with mock.patch(
         "importlib.metadata.version",
@@ -503,6 +503,17 @@ def test_sdk_submodules(tmp_path: Path) -> None:
     neg_meta_file = tmp_path / "neg_meta.pb"
     neg_meta_file.write_bytes(_tag(9, 0) + _varint(-5))
     assert diagnostics.read_compiler_metadata(neg_meta_file)["program_id"] == -5
+    assert diagnostics.decode_linker_fixup_options(b"") == "NO_REWRITE"
+    fixup_meta_file = tmp_path / "fixup_meta_0_0_55.pb"
+    fixup_meta_file.write_bytes(
+        _tag(9, 0)
+        + _varint(7)
+        + _ld(525_000_295, _tag(1, 0) + _varint(2) + _tag(9, 0) + _varint(0))
+    )
+    assert (
+        diagnostics.read_compiler_metadata(fixup_meta_file).get("linker_fixup_kind")
+        == "HLO_INSTRUCTION_PROTO"
+    )
 
     with pytest.raises(FileNotFoundError):
         diagnostics.read_compiler_metadata(tmp_path / "missing_meta.pb")
@@ -1140,7 +1151,7 @@ def test_dlopen_abi_symbols_and_docstring_audit() -> None:
     assert int(legacy_attr_buf[3]) == 3
 
     prev_minor = os.environ.get("LIBTPU_PJRT_API_MINOR_VERSION")
-    os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "119"
+    os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "120"
     try:
         for slot_entry in golden_layouts["pjrt_slots"]:
             word_idx = int(slot_entry["word_index"])

@@ -1,0 +1,23 @@
+syntax = "proto3";
+package superpod.routing.proto;
+import "platforms/deepsea/software/superpod/routing/common/proto/topology.proto";
+message TopologyShape {
+  message Toroidal {
+    int64 x_dimension = 1;
+    int64 y_dimension = 2;
+    int64 z_dimension = 3;
+    bool x_wrapping = 4;
+    bool y_wrapping = 5;
+    bool z_wrapping = 6;
+    .superpod.routing.proto.TwistedTorusShape twisted_torus_shape = 7;
+  }
+  message Hierarchical {
+    int64 num_chips = 1;
+    int64 num_boards = 2;
+    int64 num_groups = 3;
+  }
+  oneof shape {
+    .superpod.routing.proto.TopologyShape.Toroidal toroidal = 1;
+    .superpod.routing.proto.TopologyShape.Hierarchical hierarchical = 2;
+  }
+}

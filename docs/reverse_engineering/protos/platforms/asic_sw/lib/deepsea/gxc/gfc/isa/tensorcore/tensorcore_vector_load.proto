@@ -2,44 +2,35 @@ syntax = "proto2";
 package asic_sw.deepsea.gxc.gfc.isa;
 import "platforms/asic_sw/lib/deepsea/gxc/gfc/isa/tensorcore/tensorcore_common_encodings.proto";
 message TensorCoreVectorLoad {
-  message VectorLoadIndexed0 {
+  message DestVregStrideBaseAddressSublaneMask {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 4;
   }
-  message VectorLoad {
+  message DestVregStrideSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 4;
   }
-  message VectorLoadIndexed1 {
-    optional uint32 dest_vreg = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
-    optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 4;
-  }
-  message VectorLoadBase {
+  message DestVregStrideBaseAddressSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 4;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 5;
   }
-  message ReadIar0 {
+  message DestVreg {
     optional uint32 dest_vreg = 1;
   }
-  message VectorLoadShuffled {
+  message DestVregShuffleSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 4;
   }
-  message ReadIar1 {
-    optional uint32 dest_vreg = 1;
-  }
-  message VectorLoadShuffledBase {
+  message DestVregShuffleBaseAddressSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
@@ -47,14 +38,14 @@ message TensorCoreVectorLoad {
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 5;
   }
   oneof inst {
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.VectorLoadIndexed0 vector_load_indexed_0 = 5;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.VectorLoad vector_load = 6;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.VectorLoadIndexed1 vector_load_indexed_1 = 7;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.VectorLoadBase vector_load_base = 8;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.ReadIar0 read_iar_0 = 9;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.VectorLoadShuffled vector_load_shuffled = 10;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.ReadIar1 read_iar_1 = 11;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.VectorLoadShuffledBase vector_load_shuffled_base = 12;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVregStrideBaseAddressSublaneMask vector_load_indexed_0 = 5;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVregStrideSublaneMaskOffset vector_load = 6;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVregStrideBaseAddressSublaneMask vector_load_indexed_1 = 7;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVregStrideBaseAddressSublaneMaskOffset vector_load_base = 8;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVreg read_iar_0 = 9;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVregShuffleSublaneMaskOffset vector_load_shuffled = 10;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVreg read_iar_1 = 11;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorLoad.DestVregShuffleBaseAddressSublaneMaskOffset vector_load_shuffled_base = 12;
   }
   optional .asic_sw.deepsea.gxc.gfc.isa.TensorcorePredication predication = 1 [default = TENSORCORE_PREDICATION_ALWAYS];
   optional uint32 latency = 2 [default = 1];

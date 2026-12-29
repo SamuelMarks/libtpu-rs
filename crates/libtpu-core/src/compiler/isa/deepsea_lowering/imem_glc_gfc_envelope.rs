@@ -162,13 +162,13 @@ pub fn decode_imem_to_ghostlite_program(
         } else if s0_tag != 0 {
             use glc_pb::tensor_core_scalar_alu as sa;
             let inst = match s0_tag {
-                10 => sa::Inst::Halt(sa::Halt {}),
-                2 => sa::Inst::MoveY(sa::MoveY::default()),
-                3 => sa::Inst::BranchRelative(sa::BranchRelative {}),
-                5 => sa::Inst::Delay(sa::Delay {
+                10 => sa::Inst::Halt(sa::Empty {}),
+                2 => sa::Inst::MoveY(sa::DestY::default()),
+                3 => sa::Inst::BranchRelative(sa::Empty {}),
+                5 => sa::Inst::Delay(sa::DelayCount {
                     delay_count: Some(imm0.max(1)),
                 }),
-                _ => sa::Inst::IntegerAdd(sa::IntegerAdd::default()),
+                _ => sa::Inst::IntegerAdd(sa::DestYx::default()),
             };
             Some(glc_pb::tensor_core_bundle::ScalarInstruction::ScalarAlu(
                 glc_pb::ScalarSubBundle {
@@ -188,7 +188,7 @@ pub fn decode_imem_to_ghostlite_program(
                 Some(glc_pb::TensorCoreVectorExtended {
                     inst: Some(
                         glc_pb::tensor_core_vector_extended::Inst::MatrixMultiplyBf16(
-                            glc_pb::tensor_core_vector_extended::MatrixMultiplyBf16::default(),
+                            glc_pb::tensor_core_vector_extended::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
                         ),
                     ),
                     ..glc_pb::TensorCoreVectorExtended::default()
@@ -208,7 +208,7 @@ pub fn decode_imem_to_ghostlite_program(
                 Some(glc_pb::TensorCoreVectorExtended {
                     inst: Some(
                         glc_pb::tensor_core_vector_extended::Inst::TransposeStartEnd(
-                            glc_pb::tensor_core_vector_extended::TransposeStartEnd::default(),
+                            glc_pb::tensor_core_vector_extended::VexSourceXluUnitMatrixWidthVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
                         ),
                     ),
                     ..glc_pb::TensorCoreVectorExtended::default()
@@ -239,9 +239,9 @@ pub fn decode_imem_to_ghostlite_program(
             }),
             vector_alu_0: (imm1 != 0).then(|| glc_pb::TensorCoreVectorAlu {
                 inst: Some(glc_pb::tensor_core_vector_alu::Inst::VectorF32Add(
-                    glc_pb::tensor_core_vector_alu::VectorF32Add {
+                    glc_pb::tensor_core_vector_alu::DestXySrcYVreg {
                         dest: Some(imm2),
-                        ..glc_pb::tensor_core_vector_alu::VectorF32Add::default()
+                        ..glc_pb::tensor_core_vector_alu::DestXySrcYVreg::default()
                     },
                 )),
                 ..glc_pb::TensorCoreVectorAlu::default()
@@ -428,15 +428,15 @@ pub fn decode_imem_to_ironwood_program(
         } else if s0_tag != 0 {
             use gfc_pb::tensor_core_scalar_alu as sa;
             let inst = match s0_tag {
-                10 => sa::Inst::Halt(sa::Halt {}),
-                2 => sa::Inst::MoveY(sa::MoveY::default()),
-                3 => sa::Inst::BranchRelative(sa::BranchRelative {
+                10 => sa::Inst::Halt(sa::Empty {}),
+                2 => sa::Inst::MoveY(sa::DestY::default()),
+                3 => sa::Inst::BranchRelative(sa::DelaySlots {
                     delay_slots: Some(3),
                 }),
-                5 => sa::Inst::Delay(sa::Delay {
+                5 => sa::Inst::Delay(sa::DelayCount {
                     delay_count: Some(imm0.max(1)),
                 }),
-                _ => sa::Inst::IntegerAdd(sa::IntegerAdd::default()),
+                _ => sa::Inst::IntegerAdd(sa::DestYx::default()),
             };
             Some(gfc_pb::tensor_core_bundle::ScalarInstruction::ScalarAlu(
                 gfc_pb::ScalarSubBundle {
@@ -456,7 +456,7 @@ pub fn decode_imem_to_ironwood_program(
                 Some(gfc_pb::TensorCoreVectorExtended {
                     inst: Some(
                         gfc_pb::tensor_core_vector_extended::Inst::MatrixMultiplyE4m3(
-                            gfc_pb::tensor_core_vector_extended::MatrixMultiplyE4m3::default(),
+                            gfc_pb::tensor_core_vector_extended::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest::default(),
                         ),
                     ),
                     ..gfc_pb::TensorCoreVectorExtended::default()
@@ -477,7 +477,7 @@ pub fn decode_imem_to_ironwood_program(
                 Some(gfc_pb::TensorCoreVectorExtended {
                     inst: Some(
                         gfc_pb::tensor_core_vector_extended::Inst::TransposeStartEnd(
-                            gfc_pb::tensor_core_vector_extended::TransposeStartEnd::default(),
+                            gfc_pb::tensor_core_vector_extended::VexSourceXluUnitMatrixWidthVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
                         ),
                     ),
                     ..gfc_pb::TensorCoreVectorExtended::default()
@@ -512,9 +512,9 @@ pub fn decode_imem_to_ironwood_program(
             }),
             vector_alu_0: (imm1 != 0).then(|| gfc_pb::TensorCoreVectorAlu {
                 inst: Some(gfc_pb::tensor_core_vector_alu::Inst::VectorF32Add(
-                    gfc_pb::tensor_core_vector_alu::VectorF32Add {
+                    gfc_pb::tensor_core_vector_alu::DestXySrcYVreg {
                         dest: Some(imm2),
-                        ..gfc_pb::tensor_core_vector_alu::VectorF32Add::default()
+                        ..gfc_pb::tensor_core_vector_alu::DestXySrcYVreg::default()
                     },
                 )),
                 ..gfc_pb::TensorCoreVectorAlu::default()

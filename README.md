@@ -7,16 +7,16 @@ libtpu-rs
 [![% doc coverage](https://img.shields.io/badge/doc%20coverage-100%25-brightgreen.svg)](#verification--quality-gates)
 [![% test coverage](https://img.shields.io/badge/test%20coverage-100%25-brightgreen.svg)](#verification--quality-gates)
 
-**`libtpu-rs`** is a clean-room reverse-engineering of Google's proprietary C++ `libtpu` runtime, written in pure Rust and **100% ABI+API compatible** with `libtpu` **`v0.0.54`** (OpenXLA `PJRT_Api` `v0.119`, all `18` TPU extensions, and all `75 / 75` exported symbols).
+**`libtpu-rs`** is a clean-room reverse-engineering of Google's proprietary C++ `libtpu` runtime, written in pure Rust and **100% ABI+API compatible** with `libtpu` **`v0.0.55`** (OpenXLA `PJRT_Api` `v0.120`, `TpuRuntimeAbi` `v168`, `StableHLO` `v1.27.4`, all `18` TPU extensions, and all `75 / 75` exported symbols).
 
 Today, `libtpu` sits quietly at the very bottom of the TPU software ecosystem: **JAX**, **PyTorch (`TorchTPU`)**, **TensorFlow**, **Keras 3**, **SGLang**, **vLLM**, **MaxText**, and **Pallas / Tokamax** all compile their best kernels and multi-chip sharding tricks down to `libtpu`—assuming that anything speaking that interface is locked to a Linux `x86_64` Google Cloud TPU VM. **`libtpu-rs` throws a spanner in those works**: by re-implementing that exact bottom-of-the-stack ABI+API in portable Rust, TPU-only stacks and TPU-specific optimisations suddenly run—and run *fast*—on everyday non-TPU hardware:
 
-- **`27.7×`–`38.6×` smaller**: `16.13 MiB` on Linux (`libtpu.so`) and `11.59 MiB` on macOS (`libtpu.dylib`) vs. Google's `447.46 MiB` C++ binary (`10.2×` smaller drop-in Python wheel at `13.13 MiB` vs. `134.26 MiB`, and **`1.62 MiB`** compressed for the web).
-- **Faster on Cloud TPUs (`v4`, `v5e`, `v5p`, `v6e`) for cold JIT compilation, startup & sparse/host-driven ops** *(not faster overall)*: **`7.92×`–`11.55×` faster** cold `@jax.jit` compile + first-dispatch geomean (`446 / 446` workloads, up to **`254×` faster** on large LLM shapes), **`1.55×`–`36.58×` faster** multi-framework LLM cold compiles (`JAX`, `TorchTPU`, `TensorFlow`), **`4.66×`–`6.32×` faster** sparse `16M`-row `SparseCore` updates, and **`4×` fewer** kernel BAR memory mappings (`8` vs. `32`), with `100%` numerical parity.
+- **`31.4×`–`45.0×` smaller**: `14.49 MiB` on Linux (`libtpu.so`) and `10.11 MiB` on macOS (`libtpu.dylib`) vs. Google's `455.21 MiB` C++ binary (`10.8×` smaller drop-in Python wheel at `12.96 MiB` vs. `139.39 MiB`, and **`1.56 MiB`** compressed for the web).
+- **Faster on Cloud TPUs (`v4`, `v5e`, `v5p`, `v6e`) for cold JIT compilation, startup & sparse/host-driven ops** *(not faster overall)*: **`7.92×`–`11.55×` faster** cold `@jax.jit` compile + first-dispatch geomean (`446 / 446` workloads, up to **`254×` faster** on large LLM shapes), **`1.44×`–`36.58×` faster** multi-framework cold compiles (`JAX`, `TorchTPU`, `TensorFlow`), **`4.66×`–`6.32×` faster** sparse `16M`-row `SparseCore` updates, and **`4×` fewer** kernel BAR memory mappings (`8` vs. `32`), with `100%` numerical parity.
   - **Not faster overall on Cloud TPUs**: sustained warm dense matrix math still trails Google's `libtpu` (`0.08–9.70 TFLOP/s` on guest-VM host CPU SIMD vs. `185.7–724.9 TFLOP/s` on physical `MXU` silicon) because physical `TensorCore` / `MXU` engines remain locked behind Google-signed firmware ([see Call to Action below](#call-to-action-unlocking-bare-metal-tpu-silicon)).
 - **Faster than `XLA:CPU` (and native PyTorch / TensorFlow / Keras CPU backends)**: wins **`25 / 25` (`100%`)** un-elided CPU benchmarks (**`8.70×` warm geomean**)—including **`97.6×` faster** Pallas Mosaic kernels (running `interpret=False` natively where `XLA:CPU` errors out or falls back to slow Python `interpret=True`), **`135.8×`–`146.4×` faster** probed `1M`-row `SparseCore` embeddings, **`2.7×`–`4.7×` faster** `BF16` / `FP8` / `MXFP4` / `F32` matrix multiplies, and **`1.72×` faster** forward+backward GQA `FlashAttention`.
 - **Native on Apple Silicon (`macOS arm64`), Linux (`x86_64` & `aarch64`), and Windows (`x86_64`)**: drives Apple AMX / ARMv8.6 `BFMMLA` and Intel `AMX-BF16` / `AVX-512` up to **`1.75 TFLOP/s`** on an M-series laptop and **`9.70 TFLOP/s`** on Sapphire Rapids CPUs, accelerating unmodified `SGLang` / `vLLM` Pallas Ragged Paged KV-Cache decode **`3.28×`** (`302.6` vs. `92.1 tok/s`) while catching real TPU bugs (HBM OOMs, `shard_map` mismatches, buffer-donation faults) locally before you spend Cloud TPU quota.
-- **Runs in browsers & sandboxes via `WASM SIMD` (`simd128`) & `WebGPU` (`WGSL`)**: ships the full compiler + runtime + 741 protobuf schemas in a **`1.62 MiB`** `.wasm.br` bundle, reaching **`2.33–3.11 TFLOP/s`** via fused `WGSL` `@compute` shaders (plus an in-shader raw TPU VLIW bitstream VM) over Browser `WebGPU` / `Metal` / `Vulkan` / `DX12`, **`3.2×`–`4.1×`** `WasmSimd128` speedups on zero-header static sites, **Pyodide** async `navigator.gpu` offload, and **WASI** (`wasmtime`) execution.
+- **Runs in browsers & sandboxes via `WASM SIMD` (`simd128`) & `WebGPU` (`WGSL`)**: ships the full compiler + runtime + 745 protobuf schemas in a **`1.56 MiB`** `.wasm.br` bundle, reaching **`2.33–3.11 TFLOP/s`** via fused `WGSL` `@compute` shaders (plus an in-shader raw TPU VLIW bitstream VM) over Browser `WebGPU` / `Metal` / `Vulkan` / `DX12`, **`3.2×`–`4.1×`** `WasmSimd128` speedups on zero-header static sites, **Pyodide** async `navigator.gpu` offload, and **WASI** (`wasmtime`) execution.
 
 ---
 
@@ -33,7 +33,7 @@ Today, `libtpu` sits quietly at the very bottom of the TPU software ecosystem: *
 >
 > **How Google can unlock open-source TPU innovation:**
 > 1. **Publish a redistributable, signed HIB firmware binary** (just as GPU and NIC vendors ship signed blobs in `linux-firmware`), *or* let the Cloud TPU hypervisor pre-ungate `TensorCore` / `SparseCore` clock islands for authenticated guest VMs.
-> 2. **Document a minimal guest-VM queue/doorbell submission contract** so open-source compilers and runtimes can dispatch verified programs onto physical `MXU` silicon without linking a `447 MiB` closed-source `libtpu.so`.
+> 2. **Document a minimal guest-VM queue/doorbell submission contract** so open-source compilers and runtimes can dispatch verified programs onto physical `MXU` silicon without linking a `455 MiB` closed-source `libtpu.so`.
 >
 > *If you work on Cloud TPU firmware, OpenXLA, or Linux accelerator drivers at Google—or have access to pre-ungated silicon—we would love to collaborate. Please open an issue (or email/LinkedIn/gchat privately so we can work something out officially)!*
 
@@ -41,7 +41,7 @@ Today, `libtpu` sits quietly at the very bottom of the TPU software ecosystem: *
 
 ## How It Works
 
-1. **Drop-in `libtpu` ABI+API at the bottom of the stack**: ML frameworks don't hardcode TPU hardware calls; they dynamically load `libtpu` (`GetPjrtApi` `v0.119`, `18` TPU extensions, TensorFlow `TFNPD_InitPlugin`, and `GetLibtpuSdkApi`). Because `libtpu-rs` exports that exact binary contract—alongside Python (`PyO3` `abi3-py39` + free-threaded `3.14t`/`3.15t` + zero-copy DLPack/NumPy), Rust, C11, C++20, and TypeScript/WebAssembly SDKs—existing TPU frameworks run on top of it with **zero upstream code changes**.
+1. **Drop-in `libtpu` ABI+API at the bottom of the stack**: ML frameworks don't hardcode TPU hardware calls; they dynamically load `libtpu` (`GetPjrtApi` `v0.120`, `18` TPU extensions, TensorFlow `TFNPD_InitPlugin`, and `GetLibtpuSdkApi`). Because `libtpu-rs` exports that exact binary contract—alongside Python (`PyO3` `abi3-py39` + free-threaded `3.14t`/`3.15t` + zero-copy DLPack/NumPy), Rust, C11, C++20, and TypeScript/WebAssembly SDKs—existing TPU frameworks run on top of it with **zero upstream code changes**.
 2. **Turning TPU compiler assumptions into CPU & Apple Silicon speed**: TPU workloads are designed around ahead-of-time static shapes, cache-sized matrix tiles (`128×128` / `256×256`), narrow precisions (`BF16`, `FP8`, `TPU7x` `MXFP4` & `MXFP8`), fused online-softmax `FlashAttention`, paged KV-caches, `SparseCore` gather/scatter updates, and donated in-place buffers. Generic CPU backends often struggle with these (hitting multi-second LLVM JIT compiles, slow `BF16`/`FP8` software casts, or outright rejecting Pallas Mosaic `interpret=False` kernels). `libtpu-rs` compiles MLIR Bytecode (`v1`–`v6`), `VHLO`, `StableHLO`, `Shardy`, and `Mosaic` in **under a millisecond** directly into pre-packed SIMD micro-kernels (`Apple AMX` / ARMv8.6 `BFMMLA`, Intel `AMX-BF16` / `AVX-512_BF16`, `AVX2+FMA`, `NEON`, and L1 register LUTs).
 3. **Dual `WebGPU` (`WGSL`) & `WASM SIMD` execution**: Two leaf crates (`libtpu-wgpu` and `libtpu-web`, adding **0 bytes** to native `libtpu.so` / `libtpu.dylib`) lower compiled TPU programs into **(a)** ahead-of-time fused `WGSL` `@compute` shaders (`var<workgroup>` `VMEM` tiling across `Metal`, `Vulkan`, `DirectX 12`, and Browser `WebGPU`) and **(b)** a `@workgroup_size(128, 1, 1)` in-shader raw TPU VLIW (`jfc`–`iwc`) & `SparseCore` bitstream VM, falling back automatically to 128-bit `WasmSimd128` on static web pages without `COOP`/`COEP` headers.
 4. **Pre-quota TPU simulation & bug catching**: Simulate multi-chip 2D/3D torus topologies (`2×2×1`, `2×2×2`), `shard_map` / `pmap` collectives, `XPlane` profiler traces, and generation-exact per-chip HBM memory limits (`--xla_tpu_emulated_hbm_limit_mib`) on a laptop or `$0` CI runner to catch HBM OOMs, collective axis mismatches, and use-after-donation bugs before renting Cloud TPUs.
@@ -98,15 +98,15 @@ python3 examples/torchtpu_showcase.py --json
 python3 examples/keras_tpu_showcase.py --json
 python3 examples/llm_serving_tpu_showcase.py --json
 python3 examples/multi_framework_dlpack_interop.py --json
-cargo run -p libtpu-c-api --example pjrt_v0119_showcase
+cargo run -p libtpu-c-api --example pjrt_v0120_showcase
 
-# Build the 1.62 MiB .wasm.br bundle and launch the interactive WebGPU / WASM SIMD playground on :8080
+# Build the 1.56 MiB .wasm.br bundle and launch the interactive WebGPU / WASM SIMD playground on :8080
 make serve_local
 ```
 
 ### 4. Cloud TPU VM Experiment Runner
 
-To benchmark or validate against official `libtpu==0.0.54` on real Google Cloud TPU VMs (`v4`, `v5e`, `v5p`, `v6e`), [`scripts/experiment_runner.sh`](scripts/experiment_runner.sh) (and Windows [`scripts/experiment_runner.cmd`](scripts/experiment_runner.cmd)) handles idempotent provisioning, automatic `google-cloud-sdk` bootstrap via `libscript`, isolated differential runs, and zero-orphan teardown:
+To benchmark or validate against official `libtpu==0.0.55` on real Google Cloud TPU VMs (`v4`, `v5e`, `v5p`, `v6e`), [`scripts/experiment_runner.sh`](scripts/experiment_runner.sh) (and Windows [`scripts/experiment_runner.cmd`](scripts/experiment_runner.cmd)) handles idempotent provisioning, automatic `google-cloud-sdk` bootstrap via `libscript`, isolated differential runs, and zero-orphan teardown:
 
 ```bash
 ./scripts/experiment_runner.sh provision multiml us-east5-a tpu-v6e-vm ct6e-standard-4t
@@ -117,7 +117,7 @@ To benchmark or validate against official `libtpu==0.0.54` on real Google Cloud 
 
 ### Verification & Quality Gates
 
-Every commit is gated across Linux, macOS, and Windows by [`scripts/pre_commit.py`](scripts/pre_commit.py) (`make check`), enforcing **100.0% documentation coverage** (`139,810 / 139,810` Rust, Python, and C11/C++20 items), **100.0% function, line, and branch test coverage** (`156,010` Rust lines, `14,007` Python statements across `119` tests, `2,290` C11/C++20 lines under ASan/UBSan), strictest Clippy + `wasm32` gates, zero `.unwrap()` / `panic!()` / `anyhow`, a single `derive_more` `LibTpuError` enum, 1:1 sync across all `741` `.proto` files, and 100% binary C ABI & benchmark budget parity.
+Every commit is gated across Linux, macOS, and Windows by [`scripts/pre_commit.py`](scripts/pre_commit.py) (`make check`), enforcing **100.0% documentation coverage** (`117,198 / 117,198` Rust, Python, and C11/C++20 items), **100.0% function, line, and branch test coverage** (Rust across all 17 crates, Python across `120` tests, and C11/C++20 under ASan/UBSan), strictest Clippy + `wasm32` gates, zero `.unwrap()` / `panic!()` / `anyhow`, a single `derive_more` `LibTpuError` enum, 1:1 sync across all `745` `.proto` files, and 100% binary C ABI & benchmark budget parity.
 
 ---
 
@@ -126,7 +126,7 @@ Every commit is gated across Linux, macOS, and Windows by [`scripts/pre_commit.p
 - **[`USAGE.md`](USAGE.md)** — Complete integration guides for Python (`libtpu` & `libtpu.sdk`), JAX, PyTorch (`TorchTPU`), TensorFlow, Keras 3, `SGLang` / `vLLM` / `MaxText`, Rust (`libtpu-core`), C11 ([`libtpu.h`](cpp/src/libtpu.h)), C++20 ([`libtpu.hpp`](cpp/src/libtpu.hpp)), Browser `WebGPU` / TypeScript, `Pyodide`, `WASI`, and runtime environment variables.
 - **[`BENCHMARKS.md`](BENCHMARKS.md)** — Reproducible head-to-head benchmarks on physical Cloud TPUs (`v4-8`, `v5litepod-4`, `v5p-8`, `v6e-4`, and 16-chip optical pods), local CPUs & Apple Silicon vs. `XLA:CPU` / PyTorch / TensorFlow / Keras ([§5.9](BENCHMARKS.md#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling)), and `WebGPU` (`WGSL`) / `WasmSimd128` ([§5.10](BENCHMARKS.md#510-cross-platform-webgpu--wgsl-in-wgsl-raw-deepsea-vliw-bitstream-vm--wasmsimd128-parity)).
 - **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — Architectural guide to the 17-crate Rust workspace, MLIR/VHLO/StableHLO/Shardy/Mosaic compiler, XLA-TPU middle-end, LLO & 6-generation VLIW/SparseCore codecs, Linux `VFIO`/`Gasket` drivers, distributed ICI/MegaScale collectives, and dual `WGSL` compute engine.
-- **[`IMPLEMENTATION_DETAILS.md`](IMPLEMENTATION_DETAILS.md)** — Deep-dive comparison vs. Google's `libtpu.so`, binary/wheel footprint tables, C ABI & 18-extension layout tables (`551` C exports, `75 / 75` `.dynsym`), `741` `.proto` schema sync, 8-generation (`v2`–`v7x`) CSR maps, Cloud TPU runner commands, and full repository layout.
+- **[`IMPLEMENTATION_DETAILS.md`](IMPLEMENTATION_DETAILS.md)** — Deep-dive comparison vs. Google's `libtpu.so`, binary/wheel footprint tables, C ABI & 18-extension layout tables (`551` C exports, `75 / 75` `.dynsym`), `745` `.proto` schema sync, 8-generation (`v2`–`v7x`) CSR maps, Cloud TPU runner commands, and full repository layout.
 
 ---
 

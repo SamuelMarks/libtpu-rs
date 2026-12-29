@@ -30,7 +30,7 @@ pub(super) fn lower_to_viperfish_sparsecore(
             scalar_instruction: Some(scs_b::ScalarInstruction::ScalarAlu(
                 vfc_sc::ScsScalarSubBundle {
                     scalar_alu_0: Some(vfc_sc::SparseCoreScalarAlu {
-                        inst: Some(sc_sa::Inst::IntegerAdd(sc_sa::IntegerAdd {
+                        inst: Some(sc_sa::Inst::IntegerAdd(sc_sa::DestYx {
                             dest: Some(0),
                             x: Some(0),
                             y: Some(CommonScalarY::One as i32),
@@ -42,7 +42,7 @@ pub(super) fn lower_to_viperfish_sparsecore(
                 },
             )),
             scalar_misc: Some(vfc_sc::SparseCoreScalarMisc {
-                inst: Some(sc_sm::Inst::SyncGreaterOrEqual(sc_sm::SyncGreaterOrEqual {
+                inst: Some(sc_sm::Inst::SyncGreaterOrEqual(sc_sm::Xy {
                     x: Some(spec.tc_sc_semaphores.tc_ready_flag.0),
                     y: Some(CommonScalarY::One as i32),
                 })),
@@ -80,7 +80,7 @@ pub(super) fn lower_to_viperfish_sparsecore(
             scalar_instruction: Some(scs_b::ScalarInstruction::ScalarAlu(
                 vfc_sc::ScsScalarSubBundle {
                     scalar_alu_0: Some(vfc_sc::SparseCoreScalarAlu {
-                        inst: Some(sc_sa::Inst::Halt(sc_sa::Halt {})),
+                        inst: Some(sc_sa::Inst::Halt(sc_sa::Empty {})),
                         latency: Some(1),
                         ..vfc_sc::SparseCoreScalarAlu::default()
                     }),
@@ -88,7 +88,7 @@ pub(super) fn lower_to_viperfish_sparsecore(
                 },
             )),
             scalar_misc: Some(vfc_sc::SparseCoreScalarMisc {
-                inst: Some(sc_sm::Inst::SyncDone(sc_sm::SyncDone {
+                inst: Some(sc_sm::Inst::SyncDone(sc_sm::X {
                     x: Some(spec.tc_sc_semaphores.sc_done_flag.0),
                 })),
                 ..vfc_sc::SparseCoreScalarMisc::default()
@@ -153,14 +153,14 @@ pub(super) fn lower_to_viperfish_sparsecore(
     // 3. Tile Execute (`TEC`): SPMEM vector load, combiner reduction & 19-optimizer update, SPMEM store
     let mut tile_exec_bundles = Vec::with_capacity(3);
     let combiner_scale_inst = match spec.combiner {
-        EmbeddingCombiner::Sum => tec_va::Inst::VectorFloatAdd(tec_va::VectorFloatAdd {
+        EmbeddingCombiner::Sum => tec_va::Inst::VectorFloatAdd(tec_va::DestXySrcYVreg {
             dest: Some(2),
             x: Some(0),
             y_src: None,
             y_vreg: Some(1),
         }),
         EmbeddingCombiner::Mean | EmbeddingCombiner::Sqrtn => {
-            tec_va::Inst::VectorFloatMultiply(tec_va::VectorFloatMultiply {
+            tec_va::Inst::VectorFloatMultiply(tec_va::DestXySrcYVreg {
                 dest: Some(2),
                 x: Some(0),
                 y_src: None,
@@ -171,10 +171,10 @@ pub(super) fn lower_to_viperfish_sparsecore(
     tile_exec_bundles.push(ViperfishSparseCoreTecBundleProto {
         vector_load: Some(vfc_sc::SparseCoreTecVectorLoad {
             inst: Some(tec_vl::Inst::TileSpmemIndexedLoad(
-                tec_vl::TileSpmemIndexedLoad {
+                tec_vl::DestBaseAddressOffsetStrideIndexMask {
                     dest: Some(0),
                     index: Some(1),
-                    ..tec_vl::TileSpmemIndexedLoad::default()
+                    ..tec_vl::DestBaseAddressOffsetStrideIndexMask::default()
                 },
             )),
             latency: Some(2),
@@ -197,9 +197,7 @@ pub(super) fn lower_to_viperfish_sparsecore(
     if is_backward {
         let preconditioner_alu = if uses_rsqrt {
             Some(vfc_sc::SparseCoreTecVectorAlu {
-                inst: Some(tec_va::Inst::ReciprocalSqrt(tec_va::ReciprocalSqrt {
-                    x: Some(3),
-                })),
+                inst: Some(tec_va::Inst::ReciprocalSqrt(tec_va::X { x: Some(3) })),
                 latency: Some(4),
                 ..vfc_sc::SparseCoreTecVectorAlu::default()
             })
@@ -208,7 +206,7 @@ pub(super) fn lower_to_viperfish_sparsecore(
         };
         let clamp_alu = if uses_clamp || spec.has_clipping() {
             Some(vfc_sc::SparseCoreTecVectorAlu {
-                inst: Some(tec_va::Inst::VectorClamp(tec_va::VectorClamp {
+                inst: Some(tec_va::Inst::VectorClamp(tec_va::DestXySrcYVreg {
                     dest: Some(4),
                     x: Some(2),
                     y_src: None,
@@ -223,7 +221,7 @@ pub(super) fn lower_to_viperfish_sparsecore(
         tile_exec_bundles.push(ViperfishSparseCoreTecBundleProto {
             vector_alu_0: Some(vfc_sc::SparseCoreTecVectorAlu {
                 inst: Some(tec_va::Inst::VectorFloatSubtractYX(
-                    tec_va::VectorFloatSubtractYx {
+                    tec_va::DestXySrcYVreg {
                         dest: Some(5),
                         x: Some(0),
                         y_src: None,
@@ -236,10 +234,12 @@ pub(super) fn lower_to_viperfish_sparsecore(
             vector_alu_1: preconditioner_alu,
             vector_alu_2: clamp_alu,
             vector_store: Some(vfc_sc::SparseCoreTecVectorStore {
-                inst: Some(tec_vs::Inst::TileSpmemStore(tec_vs::TileSpmemStore {
-                    source: Some(5),
-                    ..tec_vs::TileSpmemStore::default()
-                })),
+                inst: Some(tec_vs::Inst::TileSpmemStore(
+                    tec_vs::SourceBaseAddressOffsetStrideMask {
+                        source: Some(5),
+                        ..tec_vs::SourceBaseAddressOffsetStrideMask::default()
+                    },
+                )),
                 latency: Some(2),
                 ..vfc_sc::SparseCoreTecVectorStore::default()
             }),
@@ -255,17 +255,19 @@ pub(super) fn lower_to_viperfish_sparsecore(
             scalar_instruction: Some(tec_b::ScalarInstruction::ScalarAlu(
                 vfc_sc::TecScalarSubBundle {
                     scalar_alu_0: Some(vfc_sc::SparseCoreScalarAlu {
-                        inst: Some(sc_sa::Inst::Halt(sc_sa::Halt {})),
+                        inst: Some(sc_sa::Inst::Halt(sc_sa::Empty {})),
                         ..vfc_sc::SparseCoreScalarAlu::default()
                     }),
                     scalar_alu_1: None,
                 },
             )),
             vector_store: Some(vfc_sc::SparseCoreTecVectorStore {
-                inst: Some(tec_vs::Inst::TileSpmemStore(tec_vs::TileSpmemStore {
-                    source: Some(2),
-                    ..tec_vs::TileSpmemStore::default()
-                })),
+                inst: Some(tec_vs::Inst::TileSpmemStore(
+                    tec_vs::SourceBaseAddressOffsetStrideMask {
+                        source: Some(2),
+                        ..tec_vs::SourceBaseAddressOffsetStrideMask::default()
+                    },
+                )),
                 latency: Some(2),
                 ..vfc_sc::SparseCoreTecVectorStore::default()
             }),
@@ -312,7 +314,7 @@ pub(super) fn lower_to_ghostlite_sparsecore(
             scalar_instruction: Some(scs_b::ScalarInstruction::ScalarAlu(
                 glc_sc::ScsScalarSubBundle {
                     scalar_alu_0: Some(glc_sc::SparseCoreScalarAlu {
-                        inst: Some(sc_sa::Inst::IntegerAdd(sc_sa::IntegerAdd {
+                        inst: Some(sc_sa::Inst::IntegerAdd(sc_sa::DestYx {
                             dest: Some(0),
                             x: Some(0),
                             y: Some(CommonScalarY::One as i32),
@@ -323,7 +325,7 @@ pub(super) fn lower_to_ghostlite_sparsecore(
                 },
             )),
             scalar_misc: Some(glc_sc::SparseCoreScalarMisc {
-                inst: Some(sc_sm::Inst::SyncGreaterOrEqual(sc_sm::SyncGreaterOrEqual {
+                inst: Some(sc_sm::Inst::SyncGreaterOrEqual(sc_sm::Xy {
                     x: Some(spec.tc_sc_semaphores.tc_ready_flag.0),
                     y: Some(CommonScalarY::One as i32),
                 })),
@@ -348,7 +350,7 @@ pub(super) fn lower_to_ghostlite_sparsecore(
                 ..glc_sc::SparseCoreDma::default()
             })),
             scalar_misc: Some(glc_sc::SparseCoreScalarMisc {
-                inst: Some(sc_sm::Inst::SyncDone(sc_sm::SyncDone {
+                inst: Some(sc_sm::Inst::SyncDone(sc_sm::X {
                     x: Some(spec.tc_sc_semaphores.sc_done_flag.0),
                 })),
                 ..glc_sc::SparseCoreScalarMisc::default()
@@ -392,13 +394,11 @@ pub(super) fn lower_to_ghostlite_sparsecore(
     }];
 
     let valu_1 = uses_rsqrt.then(|| glc_sc::SparseCoreTecVectorAlu {
-        inst: Some(tec_va::Inst::ReciprocalSqrtF32(tec_va::ReciprocalSqrtF32 {
-            x: Some(3),
-        })),
+        inst: Some(tec_va::Inst::ReciprocalSqrtF32(tec_va::X { x: Some(3) })),
         ..glc_sc::SparseCoreTecVectorAlu::default()
     });
     let valu_2 = (uses_clamp || spec.has_clipping()).then(|| glc_sc::SparseCoreTecVectorAlu {
-        inst: Some(tec_va::Inst::VectorClampF32(tec_va::VectorClampF32 {
+        inst: Some(tec_va::Inst::VectorClampF32(tec_va::DestXySrcYVreg {
             dest: Some(4),
             x: Some(2),
             y_src: None,
@@ -407,29 +407,29 @@ pub(super) fn lower_to_ghostlite_sparsecore(
         ..glc_sc::SparseCoreTecVectorAlu::default()
     });
     let store_inst = if is_backward {
-        tec_vs::Inst::TileSpmemStoreAddF32(tec_vs::TileSpmemStoreAddF32 {
+        tec_vs::Inst::TileSpmemStoreAddF32(tec_vs::SourceBaseAddressOffsetStrideMask {
             source: Some(2),
-            ..tec_vs::TileSpmemStoreAddF32::default()
+            ..tec_vs::SourceBaseAddressOffsetStrideMask::default()
         })
     } else {
-        tec_vs::Inst::TileSpmemStore(tec_vs::TileSpmemStore {
+        tec_vs::Inst::TileSpmemStore(tec_vs::SourceBaseAddressOffsetStrideMask {
             source: Some(2),
-            ..tec_vs::TileSpmemStore::default()
+            ..tec_vs::SourceBaseAddressOffsetStrideMask::default()
         })
     };
     let tile_exec_bundles = vec![GhostliteSparseCoreTecBundleProto {
         vector_load: Some(glc_sc::SparseCoreTecVectorLoad {
             inst: Some(tec_vl::Inst::TileSpmemLoadIndexed(
-                tec_vl::TileSpmemLoadIndexed {
+                tec_vl::DestBaseAddressOffsetStrideIndexMask {
                     dest: Some(0),
                     index: Some(1),
-                    ..tec_vl::TileSpmemLoadIndexed::default()
+                    ..tec_vl::DestBaseAddressOffsetStrideIndexMask::default()
                 },
             )),
             ..glc_sc::SparseCoreTecVectorLoad::default()
         }),
         vector_alu_0: Some(glc_sc::SparseCoreTecVectorAlu {
-            inst: Some(tec_va::Inst::VectorMultiplyF32(tec_va::VectorMultiplyF32 {
+            inst: Some(tec_va::Inst::VectorMultiplyF32(tec_va::DestXySrcYVreg {
                 dest: Some(2),
                 x: Some(0),
                 y_src: None,
@@ -490,7 +490,7 @@ pub(super) fn lower_to_ironwood_sparsecore(
             scalar_instruction: Some(scs_b::ScalarInstruction::ScalarAlu(
                 gfc_sc::ScsScalarSubBundle {
                     scalar_alu_0: Some(gfc_sc::SparseCoreScalarAlu {
-                        inst: Some(sc_sa::Inst::IntegerAdd(sc_sa::IntegerAdd {
+                        inst: Some(sc_sa::Inst::IntegerAdd(sc_sa::DestYx {
                             dest: Some(0),
                             x: Some(0),
                             y: Some(CommonScalarY::One as i32),
@@ -499,7 +499,7 @@ pub(super) fn lower_to_ironwood_sparsecore(
                     }),
                     scalar_alu_1: None,
                     scalar_misc: Some(gfc_sc::SparseCoreScalarMisc {
-                        inst: Some(sc_sm::Inst::SyncGreaterOrEqual(sc_sm::SyncGreaterOrEqual {
+                        inst: Some(sc_sm::Inst::SyncGreaterOrEqual(sc_sm::Xy {
                             x: Some(spec.tc_sc_semaphores.tc_ready_flag.0),
                             y: Some(CommonScalarY::One as i32),
                         })),
@@ -546,13 +546,11 @@ pub(super) fn lower_to_ironwood_sparsecore(
     ];
 
     let valu_1 = uses_rsqrt.then(|| gfc_sc::SparseCoreTecVectorAlu {
-        inst: Some(tec_va::Inst::ReciprocalSqrtF32(tec_va::ReciprocalSqrtF32 {
-            x: Some(3),
-        })),
+        inst: Some(tec_va::Inst::ReciprocalSqrtF32(tec_va::X { x: Some(3) })),
         ..gfc_sc::SparseCoreTecVectorAlu::default()
     });
     let valu_2 = (uses_clamp || spec.has_clipping()).then(|| gfc_sc::SparseCoreTecVectorAlu {
-        inst: Some(tec_va::Inst::VectorClampF32(tec_va::VectorClampF32 {
+        inst: Some(tec_va::Inst::VectorClampF32(tec_va::DestXySrcYVreg {
             dest: Some(4),
             x: Some(2),
             y_src: None,
@@ -563,16 +561,16 @@ pub(super) fn lower_to_ironwood_sparsecore(
     let tile_exec_bundles = vec![IronwoodSparseCoreTecBundleProto {
         vector_load: Some(gfc_sc::SparseCoreTecVectorLoad {
             inst: Some(tec_vl::Inst::TileSpmemLoadIndexed(
-                tec_vl::TileSpmemLoadIndexed {
+                tec_vl::DestBaseAddressOffsetStrideIndexMask {
                     dest: Some(0),
                     index: Some(1),
-                    ..tec_vl::TileSpmemLoadIndexed::default()
+                    ..tec_vl::DestBaseAddressOffsetStrideIndexMask::default()
                 },
             )),
             ..gfc_sc::SparseCoreTecVectorLoad::default()
         }),
         vector_alu_0: Some(gfc_sc::SparseCoreTecVectorAlu {
-            inst: Some(tec_va::Inst::VectorAddF32(tec_va::VectorAddF32 {
+            inst: Some(tec_va::Inst::VectorAddF32(tec_va::DestXySrcYVreg {
                 dest: Some(2),
                 x: Some(0),
                 y_src: None,
@@ -584,9 +582,9 @@ pub(super) fn lower_to_ironwood_sparsecore(
         vector_alu_2: valu_2,
         vector_store: Some(gfc_sc::SparseCoreTecVectorStore {
             inst: Some(tec_vs::Inst::TileSpmemStoreAddF32(
-                tec_vs::TileSpmemStoreAddF32 {
+                tec_vs::SourceBaseAddressOffsetStrideMask {
                     source: Some(2),
-                    ..tec_vs::TileSpmemStoreAddF32::default()
+                    ..tec_vs::SourceBaseAddressOffsetStrideMask::default()
                 },
             )),
             ..gfc_sc::SparseCoreTecVectorStore::default()

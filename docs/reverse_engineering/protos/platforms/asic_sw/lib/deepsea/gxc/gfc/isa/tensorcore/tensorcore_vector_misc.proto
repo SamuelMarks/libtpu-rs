@@ -30,33 +30,33 @@ enum VmiscSourcePortEncoding {
   VMISC_SOURCE_PORT_ENCODING_V3_X = 7;
 }
 message TensorCoreVectorMisc {
-  message VectorLoad {
+  message DestVregStrideSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 4;
   }
-  message VectorLoadBase {
+  message DestVregStrideBaseAddressSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 4;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 5;
   }
-  message VectorLoadShuffled {
+  message DestVregShuffleSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 4;
   }
-  message VectorLoadShuffledBase {
+  message DestVregShuffleBaseAddressSublaneMaskOffset {
     optional uint32 dest_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 4;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorOffset offset = 5;
   }
-  message VectorMiscStore {
+  message SourceVregStrideSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 3;
@@ -70,7 +70,7 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 11;
     optional uint32 v3_x = 12;
   }
-  message VectorMiscStoreBase {
+  message SourceVregStrideBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
@@ -85,7 +85,7 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 12;
     optional uint32 v3_x = 13;
   }
-  message VectorMiscStoreMasked {
+  message VmskSourceVregStrideSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional uint32 vmsk = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 3;
@@ -100,7 +100,7 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 12;
     optional uint32 v3_x = 13;
   }
-  message VectorMiscStoreBaseMasked {
+  message VmskSourceVregStrideBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional uint32 vmsk = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorStride stride = 3;
@@ -116,7 +116,7 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 13;
     optional uint32 v3_x = 14;
   }
-  message VectorMiscStoreShuffled {
+  message SourceVregShuffleSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.SublaneMask sublane_mask = 3;
@@ -130,7 +130,7 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 11;
     optional uint32 v3_x = 12;
   }
-  message VectorMiscStoreShuffledBase {
+  message SourceVregShuffleBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorBase base_address = 3;
@@ -145,7 +145,7 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 12;
     optional uint32 v3_x = 13;
   }
-  message VectorMiscStoreShuffledMasked {
+  message VmskSourceVregShuffleSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional uint32 vmsk = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 3;
@@ -160,7 +160,7 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 12;
     optional uint32 v3_x = 13;
   }
-  message VectorMiscStoreShuffledBaseMasked {
+  message VmskSourceVregShuffleBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X {
     optional uint32 vmsk = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VmiscSourcePortEncoding source_vreg = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorShuffle shuffle = 3;
@@ -176,141 +176,48 @@ message TensorCoreVectorMisc {
     optional uint32 v3_y_vreg = 13;
     optional uint32 v3_x = 14;
   }
-  message VectorStoreFence {
+  message Empty {
   }
-  message ReadPrng {
+  message DestVreg {
     optional uint32 dest_vreg = 1;
   }
-  message GenerateRandomNumbers {
-    optional uint32 dest_vreg = 1;
-  }
-  message SetSync {
+  message SyncFlagNumberOperand {
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
   }
-  message SetSyncDone {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message SetSyncDoneInverted {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message AddSync {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message AddSyncDone {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message AddSyncDoneInverted {
+  message OperandSyncFlagNumber {
     optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
   }
-  message AtomicRemoteWrite {
+  message DestinationAddressOperand {
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource destination_address = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
   }
-  message AtomicRemoteAdd {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource destination_address = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message AtomicRemoteWriteSetDone {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource destination_address = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message AtomicRemoteAddSetDone {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource destination_address = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message AtomicRemoteWriteSetDoneInverted {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource destination_address = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message AtomicRemoteAddSetDoneInverted {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource destination_address = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message SyncEqual {
+  message DisableTraceSyncFlagNumberOperand {
     optional bool disable_trace = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
     optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 3;
   }
-  message SyncNotEqual {
-    optional bool disable_trace = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 3;
-  }
-  message SyncGreaterThan {
-    optional bool disable_trace = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 3;
-  }
-  message SyncGreaterEqual {
-    optional bool disable_trace = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 3;
-  }
-  message SyncLessThan {
-    optional bool disable_trace = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 3;
-  }
-  message SyncDone {
+  message DisableTraceSyncFlagNumber {
     optional bool disable_trace = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
   }
-  message SyncNotDone {
-    optional bool disable_trace = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 2;
-  }
-  message VmskMove {
+  message DestinationFirstOperand {
     optional uint32 destination = 1;
     optional uint32 first_operand = 2;
   }
-  message VmskNegate {
-    optional uint32 destination = 1;
-    optional uint32 first_operand = 2;
-  }
-  message VmskAnd {
+  message DestinationFirstOperandSecondOperand {
     optional uint32 destination = 1;
     optional uint32 first_operand = 2;
     optional uint32 second_operand = 3;
   }
-  message VmskOr {
-    optional uint32 destination = 1;
-    optional uint32 first_operand = 2;
-    optional uint32 second_operand = 3;
-  }
-  message VmskXor {
-    optional uint32 destination = 1;
-    optional uint32 first_operand = 2;
-    optional uint32 second_operand = 3;
-  }
-  message VmskPackLow {
-    optional uint32 destination = 1;
-    optional uint32 first_operand = 2;
-    optional uint32 second_operand = 3;
-  }
-  message VmskPackEven {
-    optional uint32 destination = 1;
-    optional uint32 first_operand = 2;
-    optional uint32 second_operand = 3;
-  }
-  message ReadSync {
+  message SyncFlagNumber {
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
   }
-  message ReadSyncDone {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
-  }
-  message ReadSyncPublicAccess {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
-  }
-  message CoreInterrupt {
+  message Operand {
     optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 1;
   }
-  message DelayShortImmediate {
+  message DelayCycles {
     optional uint32 delay_cycles = 1;
   }
   message VectorDelay {
@@ -334,72 +241,62 @@ message TensorCoreVectorMisc {
     }
     optional .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorDelay.Operand operand = 1;
   }
-  message SetTracemark {
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 1;
-  }
-  message Trace {
+  message UpperOperandFieldOperand {
     optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource upper_operand_field = 1;
     optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
   }
-  message SetPublicAccess {
-    optional .asic_sw.deepsea.gxc.gfc.isa.VectorSource sync_flag_number = 1;
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 2;
-  }
-  message SetPOrTState {
-    optional .asic_sw.deepsea.gxc.gfc.isa.Operand operand = 1;
-  }
   oneof inst {
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorLoad vector_load = 5;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorLoadBase vector_load_base = 6;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorLoadShuffled vector_load_shuffled = 7;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorLoadShuffledBase vector_load_shuffled_base = 8;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStore vector_misc_store = 9;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStoreBase vector_misc_store_base = 10;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStoreMasked vector_misc_store_masked = 11;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStoreBaseMasked vector_misc_store_base_masked = 12;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStoreShuffled vector_misc_store_shuffled = 13;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStoreShuffledBase vector_misc_store_shuffled_base = 14;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStoreShuffledMasked vector_misc_store_shuffled_masked = 15;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorMiscStoreShuffledBaseMasked vector_misc_store_shuffled_base_masked = 16;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorStoreFence vector_store_fence = 17;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.ReadPrng read_prng = 18;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.GenerateRandomNumbers generate_random_numbers = 19;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SetSync set_sync = 20;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SetSyncDone set_sync_done = 21;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SetSyncDoneInverted set_sync_done_inverted = 22;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AddSync add_sync = 23;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AddSyncDone add_sync_done = 24;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AddSyncDoneInverted add_sync_done_inverted = 25;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AtomicRemoteWrite atomic_remote_write = 26;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AtomicRemoteAdd atomic_remote_add = 27;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AtomicRemoteWriteSetDone atomic_remote_write_set_done = 28;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AtomicRemoteAddSetDone atomic_remote_add_set_done = 29;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AtomicRemoteWriteSetDoneInverted atomic_remote_write_set_done_inverted = 30;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.AtomicRemoteAddSetDoneInverted atomic_remote_add_set_done_inverted = 31;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncEqual sync_equal = 32;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncNotEqual sync_not_equal = 33;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncGreaterThan sync_greater_than = 34;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncGreaterEqual sync_greater_equal = 35;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncLessThan sync_less_than = 36;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncDone sync_done = 37;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncNotDone sync_not_done = 38;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskMove vmsk_move = 39;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskNegate vmsk_negate = 40;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskAnd vmsk_and = 41;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskOr vmsk_or = 42;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskXor vmsk_xor = 43;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskPackLow vmsk_pack_low = 44;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskPackEven vmsk_pack_even = 45;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.ReadSync read_sync = 46;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.ReadSyncDone read_sync_done = 47;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.ReadSyncPublicAccess read_sync_public_access = 48;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.CoreInterrupt core_interrupt = 49;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DelayShortImmediate delay_short_immediate = 50;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestVregStrideSublaneMaskOffset vector_load = 5;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestVregStrideBaseAddressSublaneMaskOffset vector_load_base = 6;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestVregShuffleSublaneMaskOffset vector_load_shuffled = 7;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestVregShuffleBaseAddressSublaneMaskOffset vector_load_shuffled_base = 8;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SourceVregStrideSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store = 9;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SourceVregStrideBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store_base = 10;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskSourceVregStrideSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store_masked = 11;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskSourceVregStrideBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store_base_masked = 12;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SourceVregShuffleSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store_shuffled = 13;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SourceVregShuffleBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store_shuffled_base = 14;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskSourceVregShuffleSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store_shuffled_masked = 15;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VmskSourceVregShuffleBaseAddressSublaneMaskOffsetV0YVregV0XV1YVregV1XV2YVregV2XV3YVregV3X vector_misc_store_shuffled_base_masked = 16;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.Empty vector_store_fence = 17;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestVreg read_prng = 18;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestVreg generate_random_numbers = 19;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumberOperand set_sync = 20;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumberOperand set_sync_done = 21;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumberOperand set_sync_done_inverted = 22;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumberOperand add_sync = 23;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumberOperand add_sync_done = 24;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.OperandSyncFlagNumber add_sync_done_inverted = 25;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationAddressOperand atomic_remote_write = 26;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationAddressOperand atomic_remote_add = 27;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationAddressOperand atomic_remote_write_set_done = 28;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationAddressOperand atomic_remote_add_set_done = 29;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationAddressOperand atomic_remote_write_set_done_inverted = 30;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationAddressOperand atomic_remote_add_set_done_inverted = 31;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DisableTraceSyncFlagNumberOperand sync_equal = 32;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DisableTraceSyncFlagNumberOperand sync_not_equal = 33;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DisableTraceSyncFlagNumberOperand sync_greater_than = 34;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DisableTraceSyncFlagNumberOperand sync_greater_equal = 35;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DisableTraceSyncFlagNumberOperand sync_less_than = 36;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DisableTraceSyncFlagNumber sync_done = 37;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DisableTraceSyncFlagNumber sync_not_done = 38;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationFirstOperand vmsk_move = 39;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationFirstOperand vmsk_negate = 40;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationFirstOperandSecondOperand vmsk_and = 41;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationFirstOperandSecondOperand vmsk_or = 42;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationFirstOperandSecondOperand vmsk_xor = 43;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationFirstOperandSecondOperand vmsk_pack_low = 44;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DestinationFirstOperandSecondOperand vmsk_pack_even = 45;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumber read_sync = 46;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumber read_sync_done = 47;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumber read_sync_public_access = 48;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.Operand core_interrupt = 49;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.DelayCycles delay_short_immediate = 50;
     .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.VectorDelay vector_delay = 51;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SetTracemark set_tracemark = 52;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.Trace trace = 53;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SetPublicAccess set_public_access = 54;
-    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SetPOrTState set_p_or_t_state = 55;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.Operand set_tracemark = 52;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.UpperOperandFieldOperand trace = 53;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.SyncFlagNumberOperand set_public_access = 54;
+    .asic_sw.deepsea.gxc.gfc.isa.TensorCoreVectorMisc.Operand set_p_or_t_state = 55;
   }
   optional .asic_sw.deepsea.gxc.gfc.isa.TensorcorePredication predication = 1 [default = TENSORCORE_PREDICATION_ALWAYS];
   optional uint32 latency = 2 [default = 1];

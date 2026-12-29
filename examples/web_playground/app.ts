@@ -208,7 +208,7 @@ export interface LibTpuWebClientHandle {
    */
   lookupCsr(generation: string, query: string): string;
   /**
-   * Reconstructs `.proto` source from the embedded 741-file `DescriptorPool`.
+   * Reconstructs `.proto` source from the embedded 745-file `DescriptorPool`.
    *
    * @param fullMessageName - Fully-qualified protobuf message name.
    * @returns Reconstructed `.proto` schema definition string.

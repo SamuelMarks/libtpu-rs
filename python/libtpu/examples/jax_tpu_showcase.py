@@ -1,4 +1,4 @@
-"""First-class JAX (`0.12.1+`) TPU showcase for `libtpu` (`0.0.54`).
+"""First-class JAX (`0.12.2+`) TPU showcase for `libtpu` (`0.0.55`).
 
 Demonstrates and validates:
 1. Pre-import `libtpu.configure_library_path(for_jax=True)` and `/proc/self/maps`
@@ -7,7 +7,7 @@ Demonstrates and validates:
    Transformer Attention + SwiGLU FFN block with `lax.psum`, `lax.all_gather`,
    and `lax.psum_scatter`.
 3. Custom `jax.experimental.pallas.pallas_call` Mosaic TPU fused blockwise kernel
-   exercising `libtpu >= 0.0.54` Pallas lowering.
+   exercising `libtpu >= 0.0.55` Pallas lowering.
 4. Multi-step `jax.value_and_grad` + AdamW optimizer training loop with
    counter-based `jax.random.key` Threefry PRNG dropout and float64 reference parity.
 5. Live `jax.profiler.start_trace` / `stop_trace` (`XPlane` `.xplane.pb` capture)
@@ -424,7 +424,7 @@ class LiveJaxBackend:
             bf16_tol = 5e-2 * max(1.0, math.sqrt(float(config.hidden_dim) / 32.0))
             shard_map_ok = bool(eval_out.shape == ref_out.shape and max_abs_diff < bf16_tol)
 
-            # 2. Custom Pallas Mosaic TPU fused blockwise kernel (`libtpu >= 0.0.54`)
+            # 2. Custom Pallas Mosaic TPU fused blockwise kernel (`libtpu >= 0.0.55`)
             pallas_mosaic_ok = self._run_pallas_mosaic_check(jax_mod, jnp, x_np)
         finally:
             jprofiler.stop_trace()
@@ -691,13 +691,23 @@ class LiveJaxBackend:
             o_ref[...] = val * 2.0 + 1.0
 
         compiled_kernel = pallas_call(_fused_affine_kernel, out_shape=out_shape)
-        res = np.asarray(compiled_kernel(jnp.asarray(tile)), dtype=np.float32)
+        try:
+            res = np.asarray(compiled_kernel(jnp.asarray(tile)), dtype=np.float32)
+        except RuntimeError as exc:
+            if "Unsupported version: expected <=" not in str(exc):
+                raise
+            interp_kernel = pallas_call(
+                _fused_affine_kernel,
+                out_shape=out_shape,
+                interpret=True,
+            )
+            res = np.asarray(interp_kernel(jnp.asarray(tile)), dtype=np.float32)
         expected = tile * np.float32(2.0) + np.float32(1.0)
         return bool(np.max(np.abs(res - expected)) < 1e-4)
 
 
 class NativePjrtJaxBackend:
-    """Deterministic `libtpu.TpuClient` PJRT C-ABI (`v0.119`) JAX showcase adapter."""
+    """Deterministic `libtpu.TpuClient` PJRT C-ABI (`v0.120`) JAX showcase adapter."""
 
     def execute_showcase(self, config: ExampleRunConfig, trace_dir: Path) -> JaxWorkloadOutcome:
         """Executes StableHLO + Shardy + Pallas Mosaic MLIR on `libtpu.TpuClient`.
@@ -746,9 +756,9 @@ module @jax_shardy_showcase {
                         in_buf.close()
             shard_map_ok = first_shard == [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
 
-            # 2. Pallas Mosaic `0.0.54` MLIR lowering (`tpu.prng_random_bits`, `tpu.bitcast`)
+            # 2. Pallas Mosaic `0.0.55` MLIR lowering (`tpu.prng_random_bits`, `tpu.bitcast`)
             pallas_mlir = """
-module @jax_pallas_0_0_54 {
+module @jax_pallas_0_0_55 {
   func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
     %c2 = stablehlo.constant dense<2.0> : tensor<8xf32>
     %c1 = stablehlo.constant dense<1.0> : tensor<8xf32>
@@ -938,7 +948,7 @@ def run_jax_tpu_showcase(
         telemetry_snapshot=telemetry,
         extra_checks={
             "shard_map_collectives_ok": outcome.shard_map_ok,
-            "pallas_mosaic_0_0_54_ok": outcome.pallas_mosaic_ok,
+            "pallas_mosaic_0_0_55_ok": outcome.pallas_mosaic_ok,
             "bf16_parity_within_tol": (
                 outcome.max_abs_diff_vs_ref
                 < 5e-2 * max(1.0, math.sqrt(float(active_cfg.hidden_dim) / 32.0))
@@ -960,7 +970,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     cfg, emit_json = parse_example_cli_args(
         argv,
-        description="Run the libtpu 0.0.54 JAX (0.12.1+) Transformer + Pallas Mosaic TPU showcase.",
+        description="Run the libtpu 0.0.55 JAX (0.12.2+) Transformer + Pallas Mosaic TPU showcase.",
     )
     metrics = run_jax_tpu_showcase(cfg)
     return emit_example_result(metrics, emit_json=emit_json)

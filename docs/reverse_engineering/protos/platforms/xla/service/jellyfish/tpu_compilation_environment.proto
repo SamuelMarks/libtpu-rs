@@ -1,6 +1,6 @@
 syntax = "proto2";
 package xla.jellyfish;
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 import "platforms/xla/service/jellyfish/lowering/emitter_learned_cost_model_options.proto";
 import "third_party/tensorflow/compiler/xla/hlo/transforms/simplifiers/memory_scheduler.proto";
 import "third_party/tensorflow/compiler/xla/service/buffer_assignment.proto";
@@ -405,6 +405,7 @@ message AutoProto {
     .xla.jellyfish.EmbeddingDataFormattingVersion.Value embedding_data_formatting_version = 35;
     .xla.memory_space_assignment.MsaTensorOverrides msa_tensor_overrides = 36;
     .xla.jellyfish.Expm1Mode.Value expm1_mode = 37;
+    .xla.buffer_assignment.AssignmentAlgorithmForComputationsWithoutOrderingProto.Value assignment_algorithm_for_computations_without_ordering = 38;
   }
 }
 message TpuCompilationEnvironment {
@@ -1496,6 +1497,7 @@ message TpuCompilationEnvironment {
   optional .xla.jellyfish.AutoProto xla_tpu_llo_linter_analyze_tpu_custom_calls = 1350;
   optional .xla.jellyfish.AutoProto xla_tpu_llo_linter_step_limit = 1351;
   optional .xla.jellyfish.AutoProto xla_tpu_llo_linter_loop_iteration_limit = 1352;
+  optional .xla.jellyfish.AutoProto xla_tpu_llo_linter_track_strided_dmas = 1399;
   optional .xla.jellyfish.AutoProto xla_tpu_enable_ilp_latency_hiding_scheduler = 991;
   optional .xla.jellyfish.AutoProto xla_tpu_enable_scheduling_annotation_propagation = 992;
   optional .xla.jellyfish.AutoProto xla_tpu_ragged_all_to_all_max_rdma_size_kib = 993;
@@ -1851,6 +1853,12 @@ message TpuCompilationEnvironment {
   optional .xla.jellyfish.AutoProto xla_tpu_sparse_core_all_to_all_max_rdma_size_kib = 1388;
   optional .xla.jellyfish.AutoProto xla_tpu_sparse_core_all_to_all_max_concurrent_dmas = 1389;
   optional .xla.jellyfish.AutoProto xla_tpu_num_sparse_cores_for_copy_offloading = 1390;
+  optional .xla.jellyfish.AutoProto xla_sc_use_agentic_copy_cost_model = 1391;
+  optional .xla.jellyfish.AutoProto xla_tpu_enable_partial_group_all_reduce_scatter_fusion = 1393;
+  optional .xla.jellyfish.AutoProto xla_sc_allow_id_dropping = 1394;
+  optional .xla.jellyfish.AutoProto xla_tpu_buffer_assignment_non_sequential_algorithm = 1397;
+  optional .xla.jellyfish.AutoProto xla_tpu_enable_fp8xn_rewrite = 1398;
+  optional .xla.jellyfish.AutoProto xla_tpu_lhs_respect_sc_hbm_temporaries = 1402;
 }
 extend .proto2.FieldOptions {
   optional .xla.jellyfish.TpuCompEnvFieldOptions tpu_comp_env_field_options = 535801365;

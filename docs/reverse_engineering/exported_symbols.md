@@ -1,7 +1,7 @@
-# `libtpu.so` Exported ELF Symbol Specification (`libtpu-0.0.54`)
+# `libtpu.so` Exported ELF Symbol Specification (`libtpu-0.0.55`)
 
 ## 1. ELF Header & Dynamic Linking Profile
-- **Artifact**: `libtpu/libtpu.so` (`469,198,656` bytes, SHA-256 `d4397c333163bd418820902872e6635580e5f75d9a4341ed4504b0f5f27cf3c3`)
+- **Artifact**: `libtpu/libtpu.so` (`477,323,520` bytes, SHA-256 `b9450617b45e9e0939d82199cb2e660d49d9ea4bd57ff357502ee8eb09cd1f1d`)
 - **Companion SDK Artifacts**:
   - Standard GIL (`cp311`–`cp315`): `libtpu/sdk.so` (`38,129,344` bytes, SHA-256 `f5009076d148c32be60495945e1a3724963a730f842aec620dc48f378b5163c9`)
   - Free-threaded (`cp314t` / `cp315t`): `libtpu/sdk.so` (`38,134,304` bytes, SHA-256 `cc4c90043a916bfe1dd51cc07f399dbf277307d30f31eae42200e7bf4aba0252`)
@@ -25,105 +25,105 @@
 ### 2.1 PJRT & SDK Entrypoints
 | Symbol Name | Virtual Address | C Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `GetPjrtApi` | `0x06077048` | `const PJRT_Api* GetPjrtApi(void)` | Returns pointer to the 1,144-byte `PJRT_Api` vtable |
-| `GetLibtpuSdkApi` | `0x07fccb78` | `const LibtpuSdk_Api* GetLibtpuSdkApi(void)` | Returns pointer to the 144-byte `LibtpuSdk_Api` vtable |
+| `GetPjrtApi` | `0x060a6060` | `const PJRT_Api* GetPjrtApi(void)` | Returns pointer to the 1,144-byte `PJRT_Api` vtable |
+| `GetLibtpuSdkApi` | `0x0bfe1500` | `const LibtpuSdk_Api* GetLibtpuSdkApi(void)` | Returns pointer to the 144-byte `LibtpuSdk_Api` vtable |
 
 ### 2.2 Runtime Initialization & TensorFlow / StreamExecutor Hooks
 | Symbol Name | Virtual Address | C Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `TfTpu_Initialize` | `0x061f63d0` | `void TfTpu_Initialize(bool init_library, int num_args, const char* const* args)` | Initializes the TPU driver and applies CLI init flags |
-| `TF_InitKernel` | `0x061f63e0` | `void TF_InitKernel(void)` | TensorFlow kernel initialization hook |
-| `TFNPD_InitPlugin` | `0x06222e90` | `void TFNPD_InitPlugin(TFNPD_PluginParams* params, TpuStatus* status)` | TensorFlow NextPluggableDevice plugin entrypoint |
-| `SetGlobalTPUArrayOp_DoWork` | `0x0622a1d0` | `void SetGlobalTPUArrayOp_DoWork(size_t topology_len, const char* topology_proto, TpuStatus* status)` | Configures global TPU topology array state |
-| `TfTpu_GetTpuPartitionedCallParams` | `0x0622a2e0` | `void TfTpu_GetTpuPartitionedCallParams(TpuPartitionedCall_Params* params)` | Queries TPU partitioned call runtime parameters |
-| `TpuConfigurationApi_FreeCharArray` | `0x0622a2d0` | `void TpuConfigurationApi_FreeCharArray(char* ptr)` | Frees heap-allocated `char*` arrays returned by configuration APIs |
-| `TpuTransferManager_GetInfeedLayout` | `0x06da2eb0` | `void TpuTransferManager_GetInfeedLayout(const XLA_Shape* host_shape, XLA_Shape* infeed_shape)` | Computes on-device infeed layout for host tensor shapes |
-| `SparseCore_GetMaxIdsAndUniques` | `0x06e86a30` | `void SparseCore_GetMaxIdsAndUniques(const char* table_name, int64_t num_samples_per_sparse_core, int64_t feature_width, int64_t* max_ids_per_partition, int64_t* max_unique_ids_per_partition, TpuStatus* status)` | Calculates SparseCore max IDs and unique IDs per partition |
+| `TfTpu_Initialize` | `0x062360e0` | `void TfTpu_Initialize(bool init_library, int num_args, const char* const* args)` | Initializes the TPU driver and applies CLI init flags |
+| `TF_InitKernel` | `0x06236100` | `void TF_InitKernel(void)` | TensorFlow kernel initialization hook |
+| `TFNPD_InitPlugin` | `0x06266ad0` | `void TFNPD_InitPlugin(TFNPD_PluginParams* params, TpuStatus* status)` | TensorFlow NextPluggableDevice plugin entrypoint |
+| `SetGlobalTPUArrayOp_DoWork` | `0x0626ec50` | `void SetGlobalTPUArrayOp_DoWork(size_t topology_len, const char* topology_proto, TpuStatus* status)` | Configures global TPU topology array state |
+| `TfTpu_GetTpuPartitionedCallParams` | `0x0626ed80` | `void TfTpu_GetTpuPartitionedCallParams(TpuPartitionedCall_Params* params)` | Queries TPU partitioned call runtime parameters |
+| `TpuConfigurationApi_FreeCharArray` | `0x0626ed60` | `void TpuConfigurationApi_FreeCharArray(char* ptr)` | Frees heap-allocated `char*` arrays returned by configuration APIs |
+| `TpuTransferManager_GetInfeedLayout` | `0x06d81c80` | `void TpuTransferManager_GetInfeedLayout(const XLA_Shape* host_shape, XLA_Shape* infeed_shape)` | Computes on-device infeed layout for host tensor shapes |
+| `SparseCore_GetMaxIdsAndUniques` | `0x06e6a670` | `void SparseCore_GetMaxIdsAndUniques(const char* table_name, int64_t num_samples_per_sparse_core, int64_t feature_width, int64_t* max_ids_per_partition, int64_t* max_unique_ids_per_partition, TpuStatus* status)` | Calculates SparseCore max IDs and unique IDs per partition |
 
 ### 2.3 Ordinal Selector C API (`TfTpuOrdinalSelector_*`)
 | Symbol Name | Virtual Address | C Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `TfTpuOrdinalSelector_Create` | `0x062277d0` | `void TfTpuOrdinalSelector_Create(TfTpuOrdinalSelector** selector_out, int32_t num_cores)` | Allocates a round-robin / load-balanced TPU core ordinal selector |
-| `TfTpuOrdinalSelector_Destroy` | `0x06227940` | `void TfTpuOrdinalSelector_Destroy(TfTpuOrdinalSelector* selector)` | Frees an ordinal selector instance |
-| `TfTpuOrdinalSelector_GetOrdinal` | `0x06227a00` | `int32_t TfTpuOrdinalSelector_GetOrdinal(TfTpuOrdinalSelector* selector, uint64_t* seed, int64_t* req_id)` | Selects the next device ordinal for a given seed/request |
-| `TfTpuOrdinalSelector_DequeueFromCoreSelector` | `0x06227a20` | `void TfTpuOrdinalSelector_DequeueFromCoreSelector(TfTpuOrdinalSelector* selector, int32_t device_ordinal, int64_t req_id)` | Dequeues a reserved ordinal from the core selector |
+| `TfTpuOrdinalSelector_Create` | `0x0626b990` | `void TfTpuOrdinalSelector_Create(TfTpuOrdinalSelector** selector_out, int32_t num_cores)` | Allocates a round-robin / load-balanced TPU core ordinal selector |
+| `TfTpuOrdinalSelector_Destroy` | `0x0626bb10` | `void TfTpuOrdinalSelector_Destroy(TfTpuOrdinalSelector* selector)` | Frees an ordinal selector instance |
+| `TfTpuOrdinalSelector_GetOrdinal` | `0x0626bbd0` | `int32_t TfTpuOrdinalSelector_GetOrdinal(TfTpuOrdinalSelector* selector, uint64_t* seed, int64_t* req_id)` | Selects the next device ordinal for a given seed/request |
+| `TfTpuOrdinalSelector_DequeueFromCoreSelector` | `0x0626bc20` | `void TfTpuOrdinalSelector_DequeueFromCoreSelector(TfTpuOrdinalSelector* selector, int32_t device_ordinal, int64_t req_id)` | Dequeues a reserved ordinal from the core selector |
 
 ### 2.4 Status C API (`TpuStatus_*`)
 | Symbol Name | Virtual Address | C Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `TpuStatus_New` | `0x06da3440` | `TpuStatus* TpuStatus_New(void)` | Allocates an OK `TpuStatus` |
-| `TpuStatus_Create` | `0x06da3450` | `TpuStatus* TpuStatus_Create(int32_t code, const char* msg)` | Allocates a `TpuStatus` with explicit code and message |
-| `TpuStatus_Set` | `0x06da34a0` | `void TpuStatus_Set(TpuStatus* status, int32_t code, const char* msg, int32_t len)` | Mutates a `TpuStatus` with error code and message |
-| `TpuStatus_Free` | `0x06da3488` | `void TpuStatus_Free(TpuStatus* status)` | Destroys a `TpuStatus` instance |
-| `TpuStatus_Message` | `0x06da3490` | `const char* TpuStatus_Message(const TpuStatus* status)` | Returns `const char*` error message |
-| `TpuStatus_Code` | `0x06da3588` | `int32_t TpuStatus_Code(const TpuStatus* status)` | Returns integer `absl::StatusCode` (`0` = OK) |
-| `TpuStatus_Ok` | `0x06da3590` | `bool TpuStatus_Ok(const TpuStatus* status)` | Returns `bool` (`true` if status code == 0) |
+| `TpuStatus_New` | `0x06d82280` | `TpuStatus* TpuStatus_New(void)` | Allocates an OK `TpuStatus` |
+| `TpuStatus_Create` | `0x06d822a0` | `TpuStatus* TpuStatus_Create(int32_t code, const char* msg)` | Allocates a `TpuStatus` with explicit code and message |
+| `TpuStatus_Set` | `0x06d82330` | `void TpuStatus_Set(TpuStatus* status, int32_t code, const char* msg, int32_t len)` | Mutates a `TpuStatus` with error code and message |
+| `TpuStatus_Free` | `0x06d822f0` | `void TpuStatus_Free(TpuStatus* status)` | Destroys a `TpuStatus` instance |
+| `TpuStatus_Message` | `0x06d82310` | `const char* TpuStatus_Message(const TpuStatus* status)` | Returns `const char*` error message |
+| `TpuStatus_Code` | `0x06d82430` | `int32_t TpuStatus_Code(const TpuStatus* status)` | Returns integer `absl::StatusCode` (`0` = OK) |
+| `TpuStatus_Ok` | `0x06d82450` | `bool TpuStatus_Ok(const TpuStatus* status)` | Returns `bool` (`true` if status code == 0) |
 
 ### 2.5 Topology, HostLocation & CoreLocation C API (`TpuTopology_*`, `TpuHostLocation_*`, `TpuCoreLocation_*`, `TpuUtil_*`)
 | Symbol Name | Virtual Address | C Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `TpuUtil_GetTopologyPtr` | `0x06da3340` | `const TpuTopology* TpuUtil_GetTopologyPtr(void)` | Returns singleton `const TpuTopology*` |
-| `TpuUtil_GetXlaPadSizeFromTpuTopology` | `0x06da3420` | `int32_t TpuUtil_GetXlaPadSizeFromTpuTopology(void)` | Returns XLA minor-dimension alignment pad size |
-| `TpuTopology_LogicalDevicesPerHost` | `0x0679f2e0` | `int32_t TpuTopology_LogicalDevicesPerHost(const TpuTopology* topo, int32_t core_type)` | Number of logical devices per host |
-| `TpuTopology_LogicalDevicesPerChip` | `0x0679f300` | `int32_t TpuTopology_LogicalDevicesPerChip(const TpuTopology* topo, int32_t core_type)` | Number of logical devices per chip |
-| `TpuTopology_HostCount` | `0x0679f318` | `int32_t TpuTopology_HostCount(const TpuTopology* topo)` | Total number of hosts in the TPU slice |
-| `TpuTopology_ChipsPerHost` | `0x0679f31c` | `int32_t TpuTopology_ChipsPerHost(const TpuTopology* topo)` | Number of physical TPU chips per host |
-| `TpuTopology_ChipBounds_X` | `0x0679f320` | `int32_t TpuTopology_ChipBounds_X(const TpuTopology* topo)` | X-dimension bound of the chip mesh |
-| `TpuTopology_ChipBounds_Y` | `0x0679f324` | `int32_t TpuTopology_ChipBounds_Y(const TpuTopology* topo)` | Y-dimension bound of the chip mesh |
-| `TpuTopology_ChipBounds_Z` | `0x0679f328` | `int32_t TpuTopology_ChipBounds_Z(const TpuTopology* topo)` | Z-dimension bound of the chip mesh |
-| `TpuTopology_HasChip` | `0x0679f330` | `bool TpuTopology_HasChip(const TpuTopology* topo, int32_t x, int32_t y, int32_t z)` | Checks whether chip `(x, y, z)` exists in the topology |
-| `TpuTopology_CoreForId` | `0x0679f368` | `const TpuCoreLocation* TpuTopology_CoreForId(const TpuTopology* topo, int32_t core_type, int32_t id)` | Looks up `TpuCoreLocation` by global core ID |
-| `TpuTopology_Core` | `0x0679f370` | `const TpuCoreLocation* TpuTopology_Core(const TpuTopology* topo, int32_t core_type, int32_t x, int32_t y, int32_t z, int32_t index)` | Looks up `TpuCoreLocation` by `(core_type, x, y, z, index)` |
-| `TpuTopology_NumCores` | `0x0679f3b0` | `int32_t TpuTopology_NumCores(const TpuTopology* topo, int32_t core_type)` | Returns total number of cores of a given `TpuCoreTypeEnum` |
-| `TpuTopology_Cores` | `0x0679f3c0` | `void TpuTopology_Cores(const TpuTopology* topo, int32_t core_type, const TpuCoreLocation** cores_out)` | Copies pointers to all `TpuCoreLocation`s into caller array |
-| `TpuTopology_IdForHost` | `0x0679f490` | `int32_t TpuTopology_IdForHost(const TpuTopology* topo, int32_t x, int32_t y, int32_t z)` | Returns host ID for host coordinates `(x, y, z)` |
-| `TpuTopology_Version` | `0x0679f4d0` | `int32_t TpuTopology_Version(const TpuTopology* topo)` | Returns `TpuVersionEnum` |
-| `TpuTopology_AvailableCoreCount` | `0x06da3000` | `int32_t TpuTopology_AvailableCoreCount(const TpuMeshState* mesh_state, int32_t core_type)` | Queries available core count for mesh state |
-| `TpuTopology_AvailableCoresPerChip` | `0x06da3130` | `int32_t TpuTopology_AvailableCoresPerChip(int32_t core_type)` | Queries available cores per chip for `TpuCoreTypeEnum` |
-| `TpuTopology_MaybeAvailableSparseCoresPerLogicalDevice` | `0x06da31d0` | `int32_t TpuTopology_MaybeAvailableSparseCoresPerLogicalDevice(int32_t core_type)` | Queries SparseCore count per logical device |
-| `TpuCoreLocation_ChipCoordinates` | `0x0679f4f0` | `void TpuCoreLocation_ChipCoordinates(const TpuCoreLocation* loc, int32_t* x, int32_t* y, int32_t* z)` | Returns `(x, y, z)` chip coordinates of a core |
-| `TpuCoreLocation_HostCoordinates` | `0x0679f510` | `void TpuCoreLocation_HostCoordinates(const TpuCoreLocation* loc, int32_t* x, int32_t* y, int32_t* z)` | Returns `(x, y, z)` host coordinates of a core |
-| `TpuCoreLocation_Index` | `0x0679f550` | `int32_t TpuCoreLocation_Index(const TpuCoreLocation* loc)` | Returns core index on chip |
-| `TpuCoreLocation_Id` | `0x0679f558` | `int32_t TpuCoreLocation_Id(const TpuCoreLocation* loc)` | Returns global core ID |
-| `TpuHostLocation_Id` | `0x0679f560` | `int32_t TpuHostLocation_Id(const TpuCoreLocation* host)` | Returns host ID |
-| `TpuHostLocation_NumCores` | `0x0679f570` | `int32_t TpuHostLocation_NumCores(const TpuCoreLocation* host, int32_t core_type)` | Returns number of cores on host |
-| `TpuHostLocation_Cores` | `0x0679f580` | `void TpuHostLocation_Cores(const TpuCoreLocation* host, int32_t core_type, const TpuCoreLocation** cores_out)` | Copies core pointers on host into caller array |
+| `TpuUtil_GetTopologyPtr` | `0x06d82150` | `const TpuTopology* TpuUtil_GetTopologyPtr(void)` | Returns singleton `const TpuTopology*` |
+| `TpuUtil_GetXlaPadSizeFromTpuTopology` | `0x06d82250` | `int32_t TpuUtil_GetXlaPadSizeFromTpuTopology(void)` | Returns XLA minor-dimension alignment pad size |
+| `TpuTopology_LogicalDevicesPerHost` | `0x0682e100` | `int32_t TpuTopology_LogicalDevicesPerHost(const TpuTopology* topo, int32_t core_type)` | Number of logical devices per host |
+| `TpuTopology_LogicalDevicesPerChip` | `0x0682e130` | `int32_t TpuTopology_LogicalDevicesPerChip(const TpuTopology* topo, int32_t core_type)` | Number of logical devices per chip |
+| `TpuTopology_HostCount` | `0x0682e160` | `int32_t TpuTopology_HostCount(const TpuTopology* topo)` | Total number of hosts in the TPU slice |
+| `TpuTopology_ChipsPerHost` | `0x0682e180` | `int32_t TpuTopology_ChipsPerHost(const TpuTopology* topo)` | Number of physical TPU chips per host |
+| `TpuTopology_ChipBounds_X` | `0x0682e1a0` | `int32_t TpuTopology_ChipBounds_X(const TpuTopology* topo)` | X-dimension bound of the chip mesh |
+| `TpuTopology_ChipBounds_Y` | `0x0682e1c0` | `int32_t TpuTopology_ChipBounds_Y(const TpuTopology* topo)` | Y-dimension bound of the chip mesh |
+| `TpuTopology_ChipBounds_Z` | `0x0682e1e0` | `int32_t TpuTopology_ChipBounds_Z(const TpuTopology* topo)` | Z-dimension bound of the chip mesh |
+| `TpuTopology_HasChip` | `0x0682e200` | `bool TpuTopology_HasChip(const TpuTopology* topo, int32_t x, int32_t y, int32_t z)` | Checks whether chip `(x, y, z)` exists in the topology |
+| `TpuTopology_CoreForId` | `0x0682e250` | `const TpuCoreLocation* TpuTopology_CoreForId(const TpuTopology* topo, int32_t core_type, int32_t id)` | Looks up `TpuCoreLocation` by global core ID |
+| `TpuTopology_Core` | `0x0682e270` | `const TpuCoreLocation* TpuTopology_Core(const TpuTopology* topo, int32_t core_type, int32_t x, int32_t y, int32_t z, int32_t index)` | Looks up `TpuCoreLocation` by `(core_type, x, y, z, index)` |
+| `TpuTopology_NumCores` | `0x0682e2c0` | `int32_t TpuTopology_NumCores(const TpuTopology* topo, int32_t core_type)` | Returns total number of cores of a given `TpuCoreTypeEnum` |
+| `TpuTopology_Cores` | `0x0682e2e0` | `void TpuTopology_Cores(const TpuTopology* topo, int32_t core_type, const TpuCoreLocation** cores_out)` | Copies pointers to all `TpuCoreLocation`s into caller array |
+| `TpuTopology_IdForHost` | `0x0682e3c0` | `int32_t TpuTopology_IdForHost(const TpuTopology* topo, int32_t x, int32_t y, int32_t z)` | Returns host ID for host coordinates `(x, y, z)` |
+| `TpuTopology_Version` | `0x0682e410` | `int32_t TpuTopology_Version(const TpuTopology* topo)` | Returns `TpuVersionEnum` |
+| `TpuTopology_AvailableCoreCount` | `0x06d81e00` | `int32_t TpuTopology_AvailableCoreCount(const TpuMeshState* mesh_state, int32_t core_type)` | Queries available core count for mesh state |
+| `TpuTopology_AvailableCoresPerChip` | `0x06d81f30` | `int32_t TpuTopology_AvailableCoresPerChip(int32_t core_type)` | Queries available cores per chip for `TpuCoreTypeEnum` |
+| `TpuTopology_MaybeAvailableSparseCoresPerLogicalDevice` | `0x06d81fe0` | `int32_t TpuTopology_MaybeAvailableSparseCoresPerLogicalDevice(int32_t core_type)` | Queries SparseCore count per logical device |
+| `TpuCoreLocation_ChipCoordinates` | `0x0682e440` | `void TpuCoreLocation_ChipCoordinates(const TpuCoreLocation* loc, int32_t* x, int32_t* y, int32_t* z)` | Returns `(x, y, z)` chip coordinates of a core |
+| `TpuCoreLocation_HostCoordinates` | `0x0682e470` | `void TpuCoreLocation_HostCoordinates(const TpuCoreLocation* loc, int32_t* x, int32_t* y, int32_t* z)` | Returns `(x, y, z)` host coordinates of a core |
+| `TpuCoreLocation_Index` | `0x0682e4c0` | `int32_t TpuCoreLocation_Index(const TpuCoreLocation* loc)` | Returns core index on chip |
+| `TpuCoreLocation_Id` | `0x0682e4e0` | `int32_t TpuCoreLocation_Id(const TpuCoreLocation* loc)` | Returns global core ID |
+| `TpuHostLocation_Id` | `0x0682e500` | `int32_t TpuHostLocation_Id(const TpuCoreLocation* host)` | Returns host ID |
+| `TpuHostLocation_NumCores` | `0x0682e520` | `int32_t TpuHostLocation_NumCores(const TpuCoreLocation* host, int32_t core_type)` | Returns number of cores on host |
+| `TpuHostLocation_Cores` | `0x0682e540` | `void TpuHostLocation_Cores(const TpuCoreLocation* host, int32_t core_type, const TpuCoreLocation** cores_out)` | Copies core pointers on host into caller array |
 
 ### 2.6 MeshState & Profiler C API (`TpuMeshState_*`, `TpuProfiler_*`)
 | Symbol Name | Virtual Address | C Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `TpuMeshState_Create` | `0x131da720` | `TpuMeshState* TpuMeshState_Create(void)` | Allocates a `TpuMeshState` handle |
-| `TpuMeshState_Free` | `0x06e869d0` | `void TpuMeshState_Free(TpuMeshState* state)` | Frees a `TpuMeshState` handle |
-| `TpuMeshState_MeshCommonState` | `0x06e86a20` | `const void* TpuMeshState_MeshCommonState(const TpuMeshState* state)` | Returns internal mesh common state pointer |
-| `TpuProfiler_Create` | `0x0679f650` | `void TpuProfiler_Create(TpuProfiler** profiler_out, TpuStatus* status)` | Creates a `TpuProfiler` session |
-| `TpuProfiler_Destroy` | `0x0679f870` | `void TpuProfiler_Destroy(TpuProfiler* profiler)` | Destroys a `TpuProfiler` session |
-| `TpuProfiler_Start` | `0x0679f930` | `void TpuProfiler_Start(TpuProfiler* profiler, TpuStatus* status)` | Starts hardware & runtime trace collection |
-| `TpuProfiler_Stop` | `0x0679faf0` | `void TpuProfiler_Stop(TpuProfiler* profiler, TpuStatus* status)` | Stops hardware & runtime trace collection |
-| `TpuProfiler_CollectData` | `0x0679fc90` | `void TpuProfiler_CollectData(TpuProfiler* profiler, TpuStatus* status, uint8_t* buffer, size_t* size_in_bytes)` | Serializes collected `XSpace` protobuf into caller buffer |
+| `TpuMeshState_Create` | `0x14a37c90` | `TpuMeshState* TpuMeshState_Create(void)` | Allocates a `TpuMeshState` handle |
+| `TpuMeshState_Free` | `0x06e6a5c0` | `void TpuMeshState_Free(TpuMeshState* state)` | Frees a `TpuMeshState` handle |
+| `TpuMeshState_MeshCommonState` | `0x06e6a650` | `const void* TpuMeshState_MeshCommonState(const TpuMeshState* state)` | Returns internal mesh common state pointer |
+| `TpuProfiler_Create` | `0x0682e620` | `void TpuProfiler_Create(TpuProfiler** profiler_out, TpuStatus* status)` | Creates a `TpuProfiler` session |
+| `TpuProfiler_Destroy` | `0x0682e850` | `void TpuProfiler_Destroy(TpuProfiler* profiler)` | Destroys a `TpuProfiler` session |
+| `TpuProfiler_Start` | `0x0682e920` | `void TpuProfiler_Start(TpuProfiler* profiler, TpuStatus* status)` | Starts hardware & runtime trace collection |
+| `TpuProfiler_Stop` | `0x0682eb00` | `void TpuProfiler_Stop(TpuProfiler* profiler, TpuStatus* status)` | Stops hardware & runtime trace collection |
+| `TpuProfiler_CollectData` | `0x0682ecc0` | `void TpuProfiler_CollectData(TpuProfiler* profiler, TpuStatus* status, uint8_t* buffer, size_t* size_in_bytes)` | Serializes collected `XSpace` protobuf into caller buffer |
 
 ### 2.7 TPU Embedding Engine C API (`TpuEmbeddingEngine_*`)
 | Symbol Name | Virtual Address | C Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `TpuEmbeddingEngineState_Create` | `0x131da3a0` | `TpuEmbeddingEngineState* TpuEmbeddingEngineState_Create(void)` | Creates embedding engine state |
-| `TpuEmbeddingEngineState_Free` | `0x06e622f0` | `void TpuEmbeddingEngineState_Free(TpuEmbeddingEngineState* state)` | Frees embedding engine state |
-| `TpuEmbeddingEngineState_GetState` | `0x06e62330` | `const void* TpuEmbeddingEngineState_GetState(const TpuEmbeddingEngineState* state)` | Returns internal state pointer |
-| `TpuEmbeddingEngine_ExecutePartitioner` | `0x06da4830` | `void TpuEmbeddingEngine_ExecutePartitioner(TpuEmbeddingEngine_ExecutePartitioner_Params* params)` | Partitions embedding configuration across TPU shards |
-| `TpuEmbeddingEngine_ConfigureMemory` | `0x06da4a10` | `void TpuEmbeddingEngine_ConfigureMemory(TpuEmbeddingEngine_ConfigureMemory_Params* params)` | Allocates HBM for embedding tables |
-| `TpuEmbeddingEngine_CollateMemory` | `0x06da4c30` | `void TpuEmbeddingEngine_CollateMemory(TpuEmbeddingEngine_CollateMemory_Params* params)` | Collates HBM addresses across hosts |
-| `TpuEmbeddingEngine_ConfigureHost` | `0x06da4fb0` | `void TpuEmbeddingEngine_ConfigureHost(TpuEmbeddingEngine_ConfigureHost_Params* params)` | Configures host-side embedding subsystem |
-| `TpuEmbeddingEngine_ConnectHosts` | `0x06da5330` | `void TpuEmbeddingEngine_ConnectHosts(TpuEmbeddingEngine_ConnectHosts_Params* params)` | Establishes inter-host ICI/gRPC embedding channels |
-| `TpuEmbeddingEngine_Finalize` | `0x06da5620` | `void TpuEmbeddingEngine_Finalize(TpuEmbeddingEngine_Finalize_Params* params)` | Finalizes embedding engine initialization |
-| `TpuEmbeddingEngine_IsInitialized` | `0x06da5850` | `void TpuEmbeddingEngine_IsInitialized(TpuEmbeddingEngine_IsInitialized_Params* params)` | Checks whether embedding engine is initialized |
-| `TpuEmbeddingEngine_WriteParameters` | `0x06da59d0` | `void TpuEmbeddingEngine_WriteParameters(TpuEmbeddingEngine_WriteParameters_Params* params)` | Writes embedding table weights to HBM |
-| `TpuEmbeddingEngine_ReadParameters` | `0x06da5de0` | `void TpuEmbeddingEngine_ReadParameters(TpuEmbeddingEngine_ReadParameters_Params* params)` | Reads embedding table weights from HBM |
-| `TpuEmbeddingTensorBatchFixedState_Create` | `0x06da6310` | `TpuEmbeddingEngineState* TpuEmbeddingTensorBatchFixedState_Create(TpuStatus* status)` | Creates fixed state for tensor batch enqueue |
-| `TpuEmbeddingTensorBatchFixedState_Destroy` | `0x06da67c0` | `void TpuEmbeddingTensorBatchFixedState_Destroy(TpuEmbeddingEngineState* state)` | Destroys fixed state for tensor batch enqueue |
-| `TpuEmbeddingEngine_EnqueueTensorBatch` | `0x06da8280` | `void TpuEmbeddingEngine_EnqueueTensorBatch(TpuEmbeddingEngine_EnqueueTensorBatch_Params* params)` | Enqueues sparse embedding lookup batch |
-| `TpuEmbeddingEngine_RecvActivationsComputation` | `0x06e62980` | `void TpuEmbeddingEngine_RecvActivationsComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for receiving embedding activations |
-| `TpuEmbeddingEngine_RecvTPUEmbeddingDeduplicationDataComputation` | `0x06e632b0` | `void TpuEmbeddingEngine_RecvTPUEmbeddingDeduplicationDataComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for receiving deduplication data |
-| `TpuEmbeddingEngine_SendTPUEmbeddingGradientsComputation` | `0x06e63bf0` | `void TpuEmbeddingEngine_SendTPUEmbeddingGradientsComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for sending embedding gradients |
-| `TpuEmbeddingEngine_DedupDataSizeComputation` | `0x06e645e0` | `void TpuEmbeddingEngine_DedupDataSizeComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for deduplication data byte size |
-| `TpuEmbeddingEngine_DedupDataTupleMaskComputation` | `0x06e64a30` | `void TpuEmbeddingEngine_DedupDataTupleMaskComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for deduplication tuple mask |
+| `TpuEmbeddingEngineState_Create` | `0x14a37910` | `TpuEmbeddingEngineState* TpuEmbeddingEngineState_Create(void)` | Creates embedding engine state |
+| `TpuEmbeddingEngineState_Free` | `0x06e44e20` | `void TpuEmbeddingEngineState_Free(TpuEmbeddingEngineState* state)` | Frees embedding engine state |
+| `TpuEmbeddingEngineState_GetState` | `0x06e44ea0` | `const void* TpuEmbeddingEngineState_GetState(const TpuEmbeddingEngineState* state)` | Returns internal state pointer |
+| `TpuEmbeddingEngine_ExecutePartitioner` | `0x06d83850` | `void TpuEmbeddingEngine_ExecutePartitioner(TpuEmbeddingEngine_ExecutePartitioner_Params* params)` | Partitions embedding configuration across TPU shards |
+| `TpuEmbeddingEngine_ConfigureMemory` | `0x06d83a40` | `void TpuEmbeddingEngine_ConfigureMemory(TpuEmbeddingEngine_ConfigureMemory_Params* params)` | Allocates HBM for embedding tables |
+| `TpuEmbeddingEngine_CollateMemory` | `0x06d83c70` | `void TpuEmbeddingEngine_CollateMemory(TpuEmbeddingEngine_CollateMemory_Params* params)` | Collates HBM addresses across hosts |
+| `TpuEmbeddingEngine_ConfigureHost` | `0x06d83fe0` | `void TpuEmbeddingEngine_ConfigureHost(TpuEmbeddingEngine_ConfigureHost_Params* params)` | Configures host-side embedding subsystem |
+| `TpuEmbeddingEngine_ConnectHosts` | `0x06d84360` | `void TpuEmbeddingEngine_ConnectHosts(TpuEmbeddingEngine_ConnectHosts_Params* params)` | Establishes inter-host ICI/gRPC embedding channels |
+| `TpuEmbeddingEngine_Finalize` | `0x06d84650` | `void TpuEmbeddingEngine_Finalize(TpuEmbeddingEngine_Finalize_Params* params)` | Finalizes embedding engine initialization |
+| `TpuEmbeddingEngine_IsInitialized` | `0x06d84880` | `void TpuEmbeddingEngine_IsInitialized(TpuEmbeddingEngine_IsInitialized_Params* params)` | Checks whether embedding engine is initialized |
+| `TpuEmbeddingEngine_WriteParameters` | `0x06d84a10` | `void TpuEmbeddingEngine_WriteParameters(TpuEmbeddingEngine_WriteParameters_Params* params)` | Writes embedding table weights to HBM |
+| `TpuEmbeddingEngine_ReadParameters` | `0x06d84e70` | `void TpuEmbeddingEngine_ReadParameters(TpuEmbeddingEngine_ReadParameters_Params* params)` | Reads embedding table weights from HBM |
+| `TpuEmbeddingTensorBatchFixedState_Create` | `0x06d853f0` | `TpuEmbeddingEngineState* TpuEmbeddingTensorBatchFixedState_Create(TpuStatus* status)` | Creates fixed state for tensor batch enqueue |
+| `TpuEmbeddingTensorBatchFixedState_Destroy` | `0x06d858b0` | `void TpuEmbeddingTensorBatchFixedState_Destroy(TpuEmbeddingEngineState* state)` | Destroys fixed state for tensor batch enqueue |
+| `TpuEmbeddingEngine_EnqueueTensorBatch` | `0x06d87450` | `void TpuEmbeddingEngine_EnqueueTensorBatch(TpuEmbeddingEngine_EnqueueTensorBatch_Params* params)` | Enqueues sparse embedding lookup batch |
+| `TpuEmbeddingEngine_RecvActivationsComputation` | `0x06e45540` | `void TpuEmbeddingEngine_RecvActivationsComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for receiving embedding activations |
+| `TpuEmbeddingEngine_RecvTPUEmbeddingDeduplicationDataComputation` | `0x06e45f30` | `void TpuEmbeddingEngine_RecvTPUEmbeddingDeduplicationDataComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for receiving deduplication data |
+| `TpuEmbeddingEngine_SendTPUEmbeddingGradientsComputation` | `0x06e468f0` | `void TpuEmbeddingEngine_SendTPUEmbeddingGradientsComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for sending embedding gradients |
+| `TpuEmbeddingEngine_DedupDataSizeComputation` | `0x06e47360` | `void TpuEmbeddingEngine_DedupDataSizeComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for deduplication data byte size |
+| `TpuEmbeddingEngine_DedupDataTupleMaskComputation` | `0x06e477f0` | `void TpuEmbeddingEngine_DedupDataTupleMaskComputation(TpuEmbeddingEngine_Computation_Params* params)` | Builds XLA computation for deduplication tuple mask |
 
 ### 2.8 TPU Driver C API (`TpuDriver_*`)
 | Symbol Name | Virtual Address | C Signature | Description |

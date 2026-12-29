@@ -1607,21 +1607,21 @@ def test_examples_and_version_anchor_pre_commit_gates(
     (ws / "docs" / "reverse_engineering").mkdir(parents=True)
     (ws / "examples").mkdir(parents=True)
     (ws / "Cargo.toml").write_text(
-        '[workspace.package]\nversion = "0.0.54"\n[workspace.dependencies]\n'
-        'libtpu-core = { version = "0.0.54", path = "crates/libtpu-core" }\n',
+        '[workspace.package]\nversion = "0.0.55"\n[workspace.dependencies]\n'
+        'libtpu-core = { version = "0.0.55", path = "crates/libtpu-core" }\n',
         encoding="utf-8",
     )
-    (ws / "pyproject.toml").write_text('[project]\nversion = "0.0.54"\n', encoding="utf-8")
+    (ws / "pyproject.toml").write_text('[project]\nversion = "0.0.55"\n', encoding="utf-8")
     (ws / "crates" / "libtpu-core" / "src" / "lib.rs").write_text(
-        '//! Core.\npub const LIBTPU_PYPI_VERSION: &str = "0.0.54";\n',
+        '//! Core.\npub const LIBTPU_PYPI_VERSION: &str = "0.0.55";\n',
         encoding="utf-8",
     )
     (ws / "docs" / "reverse_engineering" / "golden_binary_manifest.json").write_text(
-        '{"version": "0.0.54", "libtpu_so": {"pjrt_api_version_minor": 119}}\n',
+        '{"version": "0.0.55", "libtpu_so": {"pjrt_api_version_minor": 120}}\n',
         encoding="utf-8",
     )
     (ws / "docs" / "reverse_engineering" / "golden_struct_layouts.json").write_text(
-        '{"version": "0.0.54", "pjrt_api_minor": 119}\n',
+        '{"version": "0.0.55", "pjrt_api_minor": 120}\n',
         encoding="utf-8",
     )
     (ws / "examples" / "demo.py").write_text(
@@ -1739,7 +1739,7 @@ def test_examples_and_version_anchor_pre_commit_gates(
     no_ver_ws = tmp_path / "no_ver_ws"
     (no_ver_ws / "docs" / "reverse_engineering").mkdir(parents=True)
     (no_ver_ws / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
-    (no_ver_ws / "pyproject.toml").write_text('[project]\nversion = "0.0.54"\n', encoding="utf-8")
+    (no_ver_ws / "pyproject.toml").write_text('[project]\nversion = "0.0.55"\n', encoding="utf-8")
     (no_ver_ws / "docs" / "reverse_engineering" / "golden_binary_manifest.json").write_text(
         "{}\n", encoding="utf-8"
     )
@@ -1763,7 +1763,7 @@ def test_dynamic_symbol_export_manifest_auditor(
     dummy_lib.write_bytes(b"\x7fELF")
 
     assert pc.is_sanctioned_exported_symbol("_GetPjrtApi")
-    assert pc.is_sanctioned_exported_symbol("GetPjrtApi@@LIBTPU_0.0.54")
+    assert pc.is_sanctioned_exported_symbol("GetPjrtApi@@LIBTPU_0.0.55")
     assert pc.is_sanctioned_exported_symbol("libtpu_rs_version")
     assert pc.is_sanctioned_exported_symbol("__bss_start")
     assert not pc.is_sanctioned_exported_symbol("_ZN6libtpu8internal4leakE")

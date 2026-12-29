@@ -82,3 +82,47 @@ mod slab_pool_alias_ephemeral_tests;
 /// Exhaustive unit tests for SPMD parameter shard stitching and output extraction.
 ///
 mod spmd_shard_stitching_tests;
+
+#[test]
+fn test_buffer_from_host_strided_gather_proto_positive_negative_and_error() -> LibTpuResult<()> {
+    let client = PjrtCoreClient::from_simulated(&TpuInitConfig::default());
+    let shape = Shape::new(ElementType::F32, vec![2, 2], None, None)?;
+    // Host allocation `[10.0, 20.0, 30.0, 40.0]`: gather rows in reverse (`offset = 8`, `strides = [-8, 4]`)
+    let host_bytes: Vec<u8> = [10.0_f32, 20.0, 30.0, 40.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let gather_ok = crate::proto::StridedGatherProto {
+        element_size: 4,
+        counts: vec![2, 2],
+        src_byte_offset: 8,
+        src_byte_size: 16,
+        src_byte_strides: vec![-8, 4],
+    };
+    let buf = client.buffer_from_host_strided_gather(
+        DeviceId(0),
+        shape.clone(),
+        &host_bytes,
+        &gather_ok,
+    )?;
+    let out = buf.to_host_bytes()?;
+    let expected: Vec<u8> = [30.0_f32, 40.0, 10.0, 20.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    assert_eq!(out, expected);
+
+    // Out-of-bounds negative gather (`src_byte_offset = 4`, `strides = [-8, 4]`) must fail with `StridedGatherPlanInvalid`
+    let gather_bad = crate::proto::StridedGatherProto {
+        element_size: 4,
+        counts: vec![2, 2],
+        src_byte_offset: 4,
+        src_byte_size: 16,
+        src_byte_strides: vec![-8, 4],
+    };
+    assert!(matches!(
+        client.buffer_from_host_strided_gather(DeviceId(0), shape, &host_bytes, &gather_bad),
+        Err(LibTpuError::StridedGatherPlanInvalid(_))
+    ));
+    Ok(())
+}

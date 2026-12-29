@@ -14,6 +14,9 @@ mod post_v054_error_tests;
 /// Unit tests covering strict hardware provenance, `dot_general` contract, and anti-emulation gate variants.
 ///
 mod provenance_audit_error_tests;
+/// Unit tests covering `libtpu==0.0.55` (`PJRT_Api` `v0.120`) strided gather, Mosaic version, and linker fixup variants.
+///
+mod v055_error_tests;
 /// Unit tests covering `WebGPU`, `WGSL`, and `WebAssembly` error variants and envelope payloads.
 ///
 mod web_wgsl_error_tests;

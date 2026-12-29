@@ -153,7 +153,7 @@ message SatParameters {
   optional bool cp_model_pure_sat_presolve = 360 [default = false];
   optional bool load_at_most_ones_in_sat_presolve = 335 [default = false];
   optional bool remove_fixed_variables_early = 310 [default = true];
-  optional bool detect_table_with_cost = 216 [default = false];
+  optional bool detect_table_with_cost = 216 [default = true];
   optional int32 table_compression_level = 217 [default = 2];
   optional bool expand_alldiff_constraints = 170 [default = false];
   optional int32 max_alldiff_domain_size = 320 [default = 256];
@@ -267,6 +267,9 @@ message SatParameters {
   optional bool optimize_with_core = 83 [default = false];
   optional bool optimize_with_lb_tree_search = 188 [default = false];
   optional bool save_lp_basis_in_lb_tree_search = 284 [default = false];
+  optional int32 lb_tree_search_num_initial_restarts = 381 [default = 10];
+  optional int32 lb_tree_search_num_dives = 382 [default = 2];
+  optional bool lb_tree_search_use_resolution = 383 [default = true];
   optional int32 binary_search_num_conflicts = 99 [default = -1];
   optional bool optimize_with_max_hs = 85 [default = false];
   optional bool use_feasibility_jump = 265 [default = true];
@@ -350,16 +353,19 @@ message SatParameters {
   optional bool add_cg_cuts = 117 [default = true];
   optional bool add_mir_cuts = 120 [default = true];
   optional bool add_zero_half_cuts = 169 [default = true];
+  optional bool add_flow_path_cuts = 380 [default = true];
   optional bool add_clique_cuts = 172 [default = true];
   optional bool add_rlt_cuts = 279 [default = true];
   optional int32 max_all_diff_cut_size = 148 [default = 64];
   optional bool add_lin_max_cuts = 152 [default = true];
   optional int32 max_integer_rounding_scaling = 119 [default = 600];
   optional bool use_tight_upper_implied_bounds_in_cuts = 376 [default = true];
+  optional bool is_primal_lp_worker = 387 [default = false];
   optional bool add_lp_constraints_lazily = 112 [default = true];
   optional int32 root_lp_iterations = 227 [default = 2000];
   optional double min_orthogonality_for_lp_constraints = 115 [default = 0.05];
-  optional int32 max_cut_rounds_at_level_zero = 154 [default = 1];
+  optional int32 min_cut_rounds_at_level_zero = 384 [default = 1];
+  optional int32 max_cut_rounds_at_level_zero = 154 [default = 25];
   optional int32 max_consecutive_inactive_count = 121 [default = 100];
   optional double cut_max_active_count_value = 155 [default = 10000000000];
   optional double cut_active_count_decay = 156 [default = 0.8];
@@ -367,6 +373,7 @@ message SatParameters {
   optional int32 new_constraints_batch_size = 122 [default = 50];
   optional bool exploit_integer_lp_solution = 94 [default = true];
   optional bool exploit_all_lp_solution = 116 [default = true];
+  optional int64 lp_branching_halving_min_domain_size = 385 [default = 1000];
   optional bool exploit_best_solution = 130 [default = false];
   optional bool exploit_relaxation_solution = 161 [default = false];
   optional bool exploit_objective = 131 [default = true];
@@ -382,6 +389,7 @@ message SatParameters {
   optional bool only_solve_ip = 222 [default = false];
   optional double mip_wanted_precision = 126 [default = 1e-06];
   optional int32 mip_max_activity_exponent = 127 [default = 53];
+  optional int32 mip_max_objective_activity_exponent = 386 [default = 60];
   optional double mip_check_precision = 128 [default = 1e-05];
   optional bool mip_compute_true_objective_bound = 198 [default = true];
   optional double mip_max_valid_magnitude = 199 [default = 1e+25];

@@ -1,4 +1,4 @@
-"""First-class TensorFlow (`2.22.0` / `tensorflow-tpu`) TPU showcase for `libtpu` (`0.0.54`).
+"""First-class TensorFlow (`2.22.1` / `tensorflow-tpu`) TPU showcase for `libtpu` (`0.0.55`).
 
 Demonstrates and validates:
 1. Pre-import `libtpu.configure_library_path(for_tensorflow=True)` and TPU cluster
@@ -206,7 +206,7 @@ class _PjrtHandleDestroyArgs(ctypes.Structure):
 
 
 class _PjrtClientCreateArgs(ctypes.Structure):
-    """`PJRT_Client_Create_Args` (`88` bytes, `PJRT_Api` `v0.119`)."""
+    """`PJRT_Client_Create_Args` (`88` bytes, `PJRT_Api` `v0.120`)."""
 
     _fields_ = [
         ("struct_size", ctypes.c_size_t),
@@ -263,7 +263,7 @@ class _PjrtClientCompileArgs(ctypes.Structure):
 
 
 class _PjrtExecuteOptions(ctypes.Structure):
-    """`PJRT_ExecuteOptions` (`136` bytes, `PJRT_Api` `v0.119`)."""
+    """`PJRT_ExecuteOptions` (`136` bytes, `PJRT_Api` `v0.120`)."""
 
     _fields_ = [
         ("struct_size", ctypes.c_size_t),
@@ -353,7 +353,7 @@ class _SymmetricPjrtStepSession:
         """Calls a `PJRT_Error* (*)(Args*)` slot on `self._api_ptr`, freeing any returned error.
 
         Args:
-            slot_offset: Byte offset inside `PJRT_Api` (`v0.119`).
+            slot_offset: Byte offset inside `PJRT_Api` (`v0.120`).
             args: `ctypes.Structure` argument block passed by reference.
 
         Returns:
@@ -934,7 +934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     cfg, emit_json = parse_example_cli_args(
         argv,
-        description="Run the libtpu 0.0.54 TensorFlow (2.22.0 / TPUStrategy) TPU showcase.",
+        description="Run the libtpu 0.0.55 TensorFlow (2.22.1 / TPUStrategy) TPU showcase.",
     )
     metrics = run_tensorflow_tpu_showcase(cfg)
     return emit_example_result(metrics, emit_json=emit_json)

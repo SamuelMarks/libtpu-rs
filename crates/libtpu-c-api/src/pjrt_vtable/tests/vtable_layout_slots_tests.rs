@@ -1,4 +1,4 @@
-//! Unit tests for `PJRT_Api` v0.119 1,144-byte vtable slot dispatch and struct-size checks.
+//! Unit tests for `PJRT_Api` v0.120 1,144-byte vtable slot dispatch and struct-size checks.
 #![allow(clippy::too_many_lines)]
 
 #[allow(clippy::wildcard_imports, unused_imports)]
@@ -9,11 +9,15 @@ use super::*;
 fn test_pjrt_vtable_slots_and_struct_size_validation() {
     let tup = abi_version_tuple();
     assert_eq!(tup.0, 0);
-    assert_eq!(tup.1, 119);
+    assert_eq!(tup.1, 120);
     assert_eq!(crate::pjrt_types::select_min_struct_size(None, 120, 96), 96);
     assert_eq!(
         crate::pjrt_types::select_min_struct_size(Some("bad"), 120, 96),
         96
+    );
+    assert_eq!(
+        crate::pjrt_types::select_min_struct_size(Some("120"), 120, 96),
+        120
     );
     assert_eq!(
         crate::pjrt_types::select_min_struct_size(Some("119"), 120, 96),
@@ -46,9 +50,15 @@ fn test_pjrt_vtable_slots_and_struct_size_validation() {
         ptr::addr_of!(GLOBAL_PJRT_API)
     );
     assert_eq!(
-        resolve_pjrt_api_for_env(Some("119")),
+        resolve_pjrt_api_for_env(Some("120")),
         ptr::addr_of!(GLOBAL_PJRT_API)
     );
+    let neg_ptr_119 = resolve_pjrt_api_for_env(Some("119"));
+    assert!(!neg_ptr_119.is_null());
+    // SAFETY: `neg_ptr_119` points to a leaked `'static PJRT_Api` instance.
+    unsafe {
+        assert_eq!((*neg_ptr_119).pjrt_api_version.minor_version, 119);
+    }
     let neg_ptr_54 = resolve_pjrt_api_for_env(Some("54"));
     let neg_ptr_89 = resolve_pjrt_api_for_env(Some("89"));
     let neg_ptr_54_again = resolve_pjrt_api_for_env(Some("54"));
@@ -73,7 +83,7 @@ fn test_pjrt_vtable_slots_and_struct_size_validation() {
     assert_eq!(api.struct_size, 1144);
     assert_eq!(api.pjrt_api_version.struct_size, 24);
     assert_eq!(api.pjrt_api_version.major_version, 0);
-    assert_eq!(api.pjrt_api_version.minor_version, 119);
+    assert_eq!(api.pjrt_api_version.minor_version, 120);
     assert!(!api.extension_start.is_null());
     assert_ne!(format!("{:?}", api.pjrt_api_version), "");
 

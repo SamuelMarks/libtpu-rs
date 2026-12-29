@@ -73,7 +73,7 @@ def _suggest_tcmalloc_preload(
     platform: str | None = ...,
     force_check: bool = ...,
 ) -> None:
-    """Emits a `libtpu==0.0.54`-compatible `UserWarning` tip when TCMalloc is absent.
+    """Writes a `libtpu==0.0.55`-compatible `sys.stderr` tip when TCMalloc is absent.
 
     Args:
         maps_path: Path to a Linux `/proc/self/maps`-formatted memory map file.

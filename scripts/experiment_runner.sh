@@ -361,9 +361,9 @@ show_help() {
   printf '%s\n' '  exec           Sync to VM, run command with live tee + background rsync loop + final pull.'
   printf '%s\n' '  build-remote            Build release libtpu-rs workspace, wheel, and CMake C11/C++20 tests in remote /dev/shm.'
   printf '%s\n' '  test-remote             Execute Rust, ABI, differential oracle, and Python/JAX hardware tests.'
-  printf '%s\n' '  setup-frameworks-remote Provision isolated JAX (0.12.1), TorchTPU (2.15.0+0.3.0), and TensorFlow (2.22.0) venvs with libtpu==0.0.54.'
-  printf '%s\n' '  run-examples            Execute JAX, TensorFlow, TorchTPU, DLPack interop, and Rust PJRT v0.119 showcase examples.'
-  printf '%s\n' '  diff-frameworks         Run live_framework_differential.py and live_jax_differential.py against official libtpu==0.0.54 vs libtpu-rs.'
+  printf '%s\n' '  setup-frameworks-remote Provision isolated JAX (0.12.2), TorchTPU (2.15.0+0.3.0), and TensorFlow (2.22.1/2.22.0) venvs with libtpu==0.0.55.'
+  printf '%s\n' '  run-examples            Execute JAX, TensorFlow, TorchTPU, DLPack interop, and Rust PJRT v0.120 showcase examples.'
+  printf '%s\n' '  diff-frameworks         Run live_framework_differential.py and live_jax_differential.py against official libtpu==0.0.55 vs libtpu-rs.'
   printf '%s\n' '  diff-jax                Run cold+warm differential JAX workloads twice against official libtpu.so and libtpu-rs.'
   printf '%s\n' '  diff-matrix    Provision, run cold+warm diff-jax, sync reports, update BENCHMARKS.md, and deprovision across accelerator matrix.'
   printf '%s\n' '  run-suites     Execute E0-E9 libtpu-pjrt benchmark suites with continuous rsync.'
@@ -2744,7 +2744,7 @@ if grep -q '0x1ae0' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
     fi
     uv python install 3.12
     uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
-    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy zstandard 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy zstandard 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy zstandard 'ml_dtypes>=0.5.0' 'jax==0.12.2' 'jaxlib==0.12.2' 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy zstandard 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
   else
     '${ER_REMOTE_ROOT}/.venv-jax/bin/python' -c 'import zstandard' 2>/dev/null || '${ER_REMOTE_ROOT}/.bin/uv' pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' zstandard >/dev/null 2>&1 || true
   fi
@@ -2876,7 +2876,7 @@ fi"
 }
 
 # ## er_action_setup_frameworks_remote
-# Idempotently provisions isolated Python 3.11/3.12 virtual environments on the Cloud TPU VM for JAX (`0.12.1`), PyTorch + TorchTPU (`torch==2.15.0` + `torch-tpu==0.3.0`), and TensorFlow (`2.22.0` / `tensorflow-tpu`) alongside official `libtpu==0.0.54`.
+# Idempotently provisions isolated Python 3.11/3.12 virtual environments on the Cloud TPU VM for JAX (`0.12.2`), PyTorch + TorchTPU (`torch==2.15.0` + `torch-tpu==0.3.0`), and TensorFlow (`2.22.1` / `2.22.0` / `tensorflow-tpu`) alongside official `libtpu==0.0.55`.
 er_action_setup_frameworks_remote() {
   _sf_cmd="set -e
 mkdir -p '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/.bin' '${ER_REMOTE_ROOT}/.uv-cache' '${ER_REMOTE_ROOT}/.uv-python'
@@ -2888,26 +2888,26 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 uv python install 3.12
 uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
-uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.2' 'jaxlib==0.12.2' 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
 
 uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax0122'
-uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax0122/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.2' 'jaxlib==0.12.2' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax0122/bin/python' numpy requests 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax0122/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.2' 'jaxlib==0.12.2' 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax0122/bin/python' numpy requests 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
 
 uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-torchtpu'
-uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match numpy 'ml_dtypes>=0.5.0' 'torch==2.15.0' 'torch-tpu==0.3.0' 'libtpu==0.0.54' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match numpy 'ml_dtypes>=0.5.0' torch torch-tpu 'libtpu==0.0.54' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match 'numpy>=2.0,<2.4' 'ml_dtypes>=0.5.0' 'torch==2.15.0' 'torch-tpu==0.3.0' 'libtpu==0.0.55' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match 'numpy>=2.0,<2.4' 'ml_dtypes>=0.5.0' torch torch-tpu 'libtpu==0.0.55' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
 
 uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-tf'
-uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' numpy 'tensorflow==2.22.0' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' numpy tensorflow 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' 'numpy>=2.0,<2.4' 'tensorflow==2.22.1' 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' 'numpy>=2.0,<2.4' 'tensorflow==2.22.0' 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' 'numpy>=2.0,<2.4' tensorflow 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
 
 for _v in '${ER_REMOTE_ROOT}/.venv-jax' '${ER_REMOTE_ROOT}/.venv-jax0122' '${ER_REMOTE_ROOT}/.venv-torchtpu' '${ER_REMOTE_ROOT}/.venv-tf'; do
   \"\${_v}/bin/python\" -c 'import sys; print(sys.executable, sys.version.split()[0])'
-done > '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_54.txt'
-cat '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_54.txt'"
+done > '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_55.txt'
+cat '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_55.txt'"
   er_exec_logged 'setup_frameworks_remote' "${_sf_cmd}"
 }
 
 # ## er_action_run_examples
-# Executes `jax_tpu_showcase.py`, `tensorflow_tpu_showcase.py`, `torchtpu_showcase.py`, `multi_framework_dlpack_interop.py`, and `cargo run --release -p libtpu-c-api --example pjrt_v0119_showcase` against `libtpu-rs` (`0.0.54`).
+# Executes `jax_tpu_showcase.py`, `tensorflow_tpu_showcase.py`, `torchtpu_showcase.py`, `multi_framework_dlpack_interop.py`, and `cargo run --release -p libtpu-c-api --example pjrt_v0120_showcase` against `libtpu-rs` (`0.0.55`).
 er_action_run_examples() {
   _re_boot=$(er_remote_rust_bootstrap_snippet)
   _re_cmd="set -e
@@ -2926,16 +2926,16 @@ _tf_py='${ER_REMOTE_ROOT}/.venv-tf/bin/python'
 _pt_py='${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python'
 [ -x \"\${_pt_py}\" ] || _pt_py='python3'
 
-CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_jax_py}\" examples/jax_tpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_jax_0_0_54.json'
-cat '${ER_REMOTE_ROOT}/results/example_jax_0_0_54.json'
-CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_tf_py}\" examples/tensorflow_tpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_tensorflow_0_0_54.json'
-cat '${ER_REMOTE_ROOT}/results/example_tensorflow_0_0_54.json'
-CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_pt_py}\" examples/torchtpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_torchtpu_0_0_54.json'
-cat '${ER_REMOTE_ROOT}/results/example_torchtpu_0_0_54.json'
-CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_jax_py}\" examples/multi_framework_dlpack_interop.py --json > '${ER_REMOTE_ROOT}/results/example_interop_0_0_54.json'
-cat '${ER_REMOTE_ROOT}/results/example_interop_0_0_54.json'
-CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' cargo run --release -p libtpu-c-api --example pjrt_v0119_showcase > '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0119_0_0_54.txt'
-cat '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0119_0_0_54.txt'"
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_jax_py}\" examples/jax_tpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_jax_0_0_55.json'
+cat '${ER_REMOTE_ROOT}/results/example_jax_0_0_55.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_tf_py}\" examples/tensorflow_tpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_tensorflow_0_0_55.json'
+cat '${ER_REMOTE_ROOT}/results/example_tensorflow_0_0_55.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_pt_py}\" examples/torchtpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_torchtpu_0_0_55.json'
+cat '${ER_REMOTE_ROOT}/results/example_torchtpu_0_0_55.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_jax_py}\" examples/multi_framework_dlpack_interop.py --json > '${ER_REMOTE_ROOT}/results/example_interop_0_0_55.json'
+cat '${ER_REMOTE_ROOT}/results/example_interop_0_0_55.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' cargo run --release -p libtpu-c-api --example pjrt_v0120_showcase > '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0120_0_0_55.txt'
+cat '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0120_0_0_55.txt'"
   er_exec_logged 'run_examples' "${_re_cmd}"
 }
 
@@ -3082,7 +3082,7 @@ PY"
 }
 
 # ## er_action_diff_frameworks
-# Runs `scripts/live_framework_differential.py` (`jax`, `tensorflow`, `torchtpu`) and `scripts/live_jax_differential.py` comparing official `libtpu==0.0.54` vs `libtpu-rs==0.0.54`, syncing all JSON reports back to `./logs/<vm_name>/results/`.
+# Runs `scripts/live_framework_differential.py` (`jax`, `tensorflow`, `torchtpu`) and `scripts/live_jax_differential.py` comparing official `libtpu==0.0.55` vs `libtpu-rs==0.0.55`, syncing all JSON reports back to `./logs/<vm_name>/results/`.
 er_action_diff_frameworks() {
   _df_boot=$(er_remote_rust_bootstrap_snippet)
   _df_prov_snip=$(er_remote_provenance_and_warm_gemm_snippet '_jax_py' '_rs_lib')
@@ -3116,7 +3116,7 @@ _tf_py='${ER_REMOTE_ROOT}/.venv-tf/bin/python'
 _pt_py='${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python'
 [ -x \"\${_pt_py}\" ] || _pt_py='python3'
 
-CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_framework_differential.py --rs-lib \"\${_rs_lib}\" --frameworks jax,tensorflow,torchtpu --jax-python \"\${_jax_py}\" --tensorflow-python \"\${_tf_py}\" --torchtpu-python \"\${_pt_py}\" --output '${ER_REMOTE_ROOT}/results/framework_differential_0_0_54.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_framework_differential.py --rs-lib \"\${_rs_lib}\" --frameworks jax,tensorflow,torchtpu --jax-python \"\${_jax_py}\" --tensorflow-python \"\${_tf_py}\" --torchtpu-python \"\${_pt_py}\" --output '${ER_REMOTE_ROOT}/results/framework_differential_0_0_55.json'
 CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_jax_differential.py --rs-lib \"\${_rs_lib}\" --rounds 2 ${_df_jax_flags} --python \"\${_jax_py}\" --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json'
 ${_df_prov_snip}
 ${_df_llm_cmd}"
@@ -3165,7 +3165,7 @@ if [ '${ER_LOCAL_MODE}' != '1' ]; then
     if ! command -v uv >/dev/null 2>&1; then
       curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='${ER_REMOTE_ROOT}/.bin' sh
     fi
-    if command -v uv >/dev/null 2>&1 && uv python install 3.12 && uv venv --clear --python 3.12 '${_dj_venv_dir}' && uv pip install --python '${_dj_venv_dir}/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==${_dj_jax_ver}' 'jaxlib==${_dj_jax_ver}' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html; then
+    if command -v uv >/dev/null 2>&1 && uv python install 3.12 && uv venv --clear --python 3.12 '${_dj_venv_dir}' && uv pip install --python '${_dj_venv_dir}/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==${_dj_jax_ver}' 'jaxlib==${_dj_jax_ver}' 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html; then
       _dj_py='${_dj_venv_dir}/bin/python'
     else
       if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import jax' >/dev/null 2>&1; then
@@ -3356,7 +3356,7 @@ if [ ! -x \"\${_py_bin}\" ] || ! \"\${_py_bin}\" -c 'import jax; assert tuple(in
     fi
     uv python install 3.12
     uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
-    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.2' 'jaxlib==0.12.2' 'libtpu==0.0.55' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
   fi
 fi"
   er_exec_logged 'diff_pod_collectives_prep' "${_dpc_prep_cmd}"

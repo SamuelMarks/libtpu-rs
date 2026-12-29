@@ -15,26 +15,24 @@ pub(super) fn lower_vxc_scalar_alu(slot: ScalarAluSlot) -> Option<vxc_pb::Tensor
     let y = Some(i32::from(slot.src1_sreg & 31));
     let inst = match DeepseaScalarOp::from_raw(slot.opcode) {
         DeepseaScalarOp::Nop => return None,
-        DeepseaScalarOp::Halt => sa::Inst::Halt(sa::Halt {}),
-        DeepseaScalarOp::MoveImm => sa::Inst::MoveY(sa::MoveY {
+        DeepseaScalarOp::Halt => sa::Inst::Halt(sa::Empty {}),
+        DeepseaScalarOp::MoveImm => sa::Inst::MoveY(sa::DestY {
             dest: dst,
             y: Some(CommonScalarY::Imm1Imm0 as i32),
         }),
         DeepseaScalarOp::BranchRelative | DeepseaScalarOp::BranchCond => {
-            sa::Inst::BranchRelative(sa::BranchRelative {})
+            sa::Inst::BranchRelative(sa::Empty {})
         }
-        DeepseaScalarOp::SyncWait => sa::Inst::Delay(sa::Delay {
+        DeepseaScalarOp::SyncWait => sa::Inst::Delay(sa::DelayCount {
             delay_count: Some(slot.imm32.max(1)),
         }),
-        DeepseaScalarOp::IntSub => {
-            sa::Inst::IntegerSubtractYX(sa::IntegerSubtractYx { dest: dst, y, x })
-        }
-        DeepseaScalarOp::BitwiseAnd => sa::Inst::BitwiseAnd(sa::BitwiseAnd { dest: dst, y, x }),
+        DeepseaScalarOp::IntSub => sa::Inst::IntegerSubtractYX(sa::DestYx { dest: dst, y, x }),
+        DeepseaScalarOp::BitwiseAnd => sa::Inst::BitwiseAnd(sa::DestYx { dest: dst, y, x }),
         DeepseaScalarOp::ShiftLeft => {
-            sa::Inst::LogicalShiftLeftXByYPlaces(sa::LogicalShiftLeftXByYPlaces { dest: dst, y, x })
+            sa::Inst::LogicalShiftLeftXByYPlaces(sa::DestYx { dest: dst, y, x })
         }
         DeepseaScalarOp::IntAdd | DeepseaScalarOp::HostTrap => {
-            sa::Inst::IntegerAdd(sa::IntegerAdd { dest: dst, y, x })
+            sa::Inst::IntegerAdd(sa::DestYx { dest: dst, y, x })
         }
     };
     Some(vxc_pb::TensorCoreScalarAlu {
@@ -61,113 +59,107 @@ pub(super) fn lower_vxc_vector_alu(slot: &VectorAluSlot) -> Option<vxc_pb::Tenso
     #[allow(clippy::cast_possible_truncation)]
     let op = TpuOpCode::from_byte(slot.opcode as u8).unwrap_or(TpuOpCode::AddF32);
     let inst = match op {
-        TpuOpCode::SubF32 => va::Inst::VectorFloatSubtract(va::VectorFloatSubtract {
+        TpuOpCode::SubF32 => va::Inst::VectorFloatSubtract(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::MulF32 => va::Inst::VectorFloatMultiply(va::VectorFloatMultiply {
+        TpuOpCode::MulF32 => va::Inst::VectorFloatMultiply(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::MaxF32 => va::Inst::VectorFloatMax(va::VectorFloatMax {
+        TpuOpCode::MaxF32 => va::Inst::VectorFloatMax(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::MinF32 => va::Inst::VectorFloatMin(va::VectorFloatMin {
+        TpuOpCode::MinF32 => va::Inst::VectorFloatMin(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::AddS32 => va::Inst::VectorIntegerAdd(va::VectorIntegerAdd {
+        TpuOpCode::AddS32 => va::Inst::VectorIntegerAdd(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::And => va::Inst::VectorBitwiseAnd(va::VectorBitwiseAnd {
+        TpuOpCode::And => va::Inst::VectorBitwiseAnd(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::Or => va::Inst::VectorBitwiseOr(va::VectorBitwiseOr {
+        TpuOpCode::Or => va::Inst::VectorBitwiseOr(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::XorBytes => va::Inst::VectorBitwiseXor(va::VectorBitwiseXor {
+        TpuOpCode::XorBytes => va::Inst::VectorBitwiseXor(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::ShiftLeft => va::Inst::VectorLogicalShiftLeft(va::VectorLogicalShiftLeft {
+        TpuOpCode::ShiftLeft => va::Inst::VectorLogicalShiftLeft(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::ShiftRightLogical => {
-            va::Inst::VectorLogicalShiftRight(va::VectorLogicalShiftRight {
-                dest,
-                x,
-                y_src: None,
-                y_vreg,
-            })
-        }
+        TpuOpCode::ShiftRightLogical => va::Inst::VectorLogicalShiftRight(va::DestXySrcYVreg {
+            dest,
+            x,
+            y_src: None,
+            y_vreg,
+        }),
         TpuOpCode::ShiftRightArithmetic => {
-            va::Inst::VectorArithmeticShiftRight(va::VectorArithmeticShiftRight {
+            va::Inst::VectorArithmeticShiftRight(va::DestXySrcYVreg {
                 dest,
                 x,
                 y_src: None,
                 y_vreg,
             })
         }
-        TpuOpCode::PopulationCount => {
-            va::Inst::VectorPopulationCount(va::VectorPopulationCount { dest, x })
-        }
-        TpuOpCode::CountLeadingZeros => {
-            va::Inst::VectorCountLeadingZeros(va::VectorCountLeadingZeros { dest, x })
-        }
+        TpuOpCode::PopulationCount => va::Inst::VectorPopulationCount(va::DestX { dest, x }),
+        TpuOpCode::CountLeadingZeros => va::Inst::VectorCountLeadingZeros(va::DestX { dest, x }),
         TpuOpCode::Convert => {
             if slot.element_type == (ElementType::F8E4M3Fn as u8) {
-                va::Inst::VectorConvertF32ToIf8(va::VectorConvertF32ToIf8 { dest, x })
+                va::Inst::VectorConvertF32ToIf8(va::DestX { dest, x })
             } else if slot.element_type == (ElementType::F8E5M2 as u8) {
-                va::Inst::VectorConvertF32ToBf8(va::VectorConvertF32ToBf8 { dest, x })
+                va::Inst::VectorConvertF32ToBf8(va::DestX { dest, x })
             } else if slot.element_type == (ElementType::Bf16 as u8) {
-                va::Inst::VectorConvertF32ToBf16(va::VectorConvertF32ToBf16 { dest, x })
+                va::Inst::VectorConvertF32ToBf16(va::DestX { dest, x })
             } else {
-                va::Inst::VectorConvertF32ToInt32(va::VectorConvertF32ToInt32 { dest, x })
+                va::Inst::VectorConvertF32ToInt32(va::DestX { dest, x })
             }
         }
-        TpuOpCode::Select => va::Inst::VectorSelectVmsk0(va::VectorSelectVmsk0 {
+        TpuOpCode::Select => va::Inst::VectorSelectVmsk0(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::Clamp => va::Inst::VectorClamp(va::VectorClamp {
+        TpuOpCode::Clamp => va::Inst::VectorClamp(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
             y_vreg,
         }),
-        TpuOpCode::Ceil => va::Inst::VectorCeiling(va::VectorCeiling { dest, x }),
-        TpuOpCode::Floor => va::Inst::VectorFloor(va::VectorFloor { dest, x }),
-        TpuOpCode::Rsqrt => va::Inst::ReciprocalSqrt(va::ReciprocalSqrt { x }),
-        TpuOpCode::ExpF32 => va::Inst::PowTwo(va::PowTwo { x }),
-        TpuOpCode::Log => va::Inst::LogTwo(va::LogTwo { x }),
-        TpuOpCode::TanhF32 => va::Inst::Tanh(va::Tanh { x }),
-        TpuOpCode::DivF32 => va::Inst::Reciprocal(va::Reciprocal { x }),
-        _ => va::Inst::VectorFloatAdd(va::VectorFloatAdd {
+        TpuOpCode::Ceil => va::Inst::VectorCeiling(va::DestX { dest, x }),
+        TpuOpCode::Floor => va::Inst::VectorFloor(va::DestX { dest, x }),
+        TpuOpCode::Rsqrt => va::Inst::ReciprocalSqrt(va::X { x }),
+        TpuOpCode::ExpF32 => va::Inst::PowTwo(va::X { x }),
+        TpuOpCode::Log => va::Inst::LogTwo(va::X { x }),
+        TpuOpCode::TanhF32 => va::Inst::Tanh(va::X { x }),
+        TpuOpCode::DivF32 => va::Inst::Reciprocal(va::X { x }),
+        _ => va::Inst::VectorFloatAdd(va::DestXySrcYVreg {
             dest,
             x,
             y_src: None,
@@ -237,38 +229,38 @@ pub fn lower_bundles_to_viperfish_program(
         let (vector_extended_0, vector_result_0) = if m0.opcode != 0 {
             use vxc_pb::tensor_core_vector_extended as ve;
             let vex_inst = if (m0.flags & 0x0002) != 0 {
-                ve::Inst::PushmatrixBf16(ve::PushmatrixBf16::default())
+                ve::Inst::PushmatrixBf16(ve::VexSourceMxuUnitTransposeTargetVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default())
             } else {
                 match m0.precision_mode {
-                    0 => ve::Inst::MatrixMultiplyBf16(ve::MatrixMultiplyBf16 {
+                    0 => ve::Inst::MatrixMultiplyBf16(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
                         mxu: Some(0),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyBf16::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
                     }),
-                    2 => ve::Inst::MatrixMultiplyS8(ve::MatrixMultiplyS8 {
+                    2 => ve::Inst::MatrixMultiplyS8(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
                         mxu: Some(0),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyS8::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
                     }),
-                    3 => ve::Inst::MatrixMultiplyIf8Bf16(ve::MatrixMultiplyIf8Bf16 {
+                    3 => ve::Inst::MatrixMultiplyIf8Bf16(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
                         mxu: Some(0),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyIf8Bf16::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
                     }),
-                    4 => ve::Inst::MatrixMultiplyBf8(ve::MatrixMultiplyBf8 {
+                    4 => ve::Inst::MatrixMultiplyBf8(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
                         mxu: Some(0),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyBf8::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
                     }),
-                    _ => ve::Inst::MatrixMultiplyF32Rounded(ve::MatrixMultiplyF32Rounded {
+                    _ => ve::Inst::MatrixMultiplyF32Rounded(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
                         mxu: Some(0),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyF32Rounded::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
                     }),
                 }
             };
@@ -292,13 +284,17 @@ pub fn lower_bundles_to_viperfish_program(
         } else if x0.opcode != 0 {
             use vxc_pb::tensor_core_vector_extended as ve;
             let vex_inst = if x0.perm_mode == 1 {
-                ve::Inst::TransposeStartEnd(ve::TransposeStartEnd::default())
+                ve::Inst::TransposeStartEnd(ve::VexSourceXluUnitMatrixWidthVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default())
             } else if x0.perm_mode == 2 {
-                ve::Inst::LaneRotate(ve::LaneRotate::default())
+                ve::Inst::LaneRotate(ve::VexSourceXluUnitRotateSpecifierVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default())
             } else if x0.perm_mode == 3 {
-                ve::Inst::XlaneAdd(ve::XlaneAdd::default())
+                ve::Inst::XlaneAdd(
+                    ve::VexSourceXluUnitVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
+                )
             } else {
-                ve::Inst::Permute(ve::Permute::default())
+                ve::Inst::Permute(
+                    ve::VexSourceXluUnitVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
+                )
             };
             let res_inst = if x0.perm_mode == 1 {
                 vxc_pb::tensor_core_vector_result::Inst::TransposeResult(
@@ -309,7 +305,7 @@ pub fn lower_bundles_to_viperfish_program(
                 )
             } else {
                 vxc_pb::tensor_core_vector_result::Inst::PopEupResult(
-                    vxc_pb::tensor_core_vector_result::PopEupResult {
+                    vxc_pb::tensor_core_vector_result::Dest {
                         dest: Some(u32::from(x0.dst_vreg)),
                     },
                 )
@@ -336,11 +332,11 @@ pub fn lower_bundles_to_viperfish_program(
                 Some(vxc_pb::TensorCoreVectorExtended {
                     inst: Some(
                         vxc_pb::tensor_core_vector_extended::Inst::MatrixMultiplyBf16(
-                            vxc_pb::tensor_core_vector_extended::MatrixMultiplyBf16 {
+                            vxc_pb::tensor_core_vector_extended::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
                                 mxu: Some(1),
                                 v0_x: Some(u32::from(m1.lhs_vreg)),
                                 v0_y_vreg: Some(u32::from(m1.rhs_vreg)),
-                                ..vxc_pb::tensor_core_vector_extended::MatrixMultiplyBf16::default()
+                                ..vxc_pb::tensor_core_vector_extended::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
                             },
                         ),
                     ),
@@ -365,29 +361,30 @@ pub fn lower_bundles_to_viperfish_program(
         let vector_load_0 =
             ((b.bundle_flags & 0x0100) != 0 || b.dma_slot.dst_space == 1).then(|| {
                 vxc_pb::TensorCoreVectorLoad {
-                    inst: Some(vxc_pb::tensor_core_vector_load::Inst::VectorLoad(
-                        vxc_pb::tensor_core_vector_load::VectorLoad {
-                            dest_vreg: Some(b.vector_slots[0].dst_vreg),
-                            ..vxc_pb::tensor_core_vector_load::VectorLoad::default()
-                        },
-                    )),
-                    latency: Some(2),
-                    ..vxc_pb::TensorCoreVectorLoad::default()
-                }
+                inst: Some(vxc_pb::tensor_core_vector_load::Inst::VectorLoad(
+                    vxc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset {
+                        dest_vreg: Some(b.vector_slots[0].dst_vreg),
+                        ..vxc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset::default(
+                        )
+                    },
+                )),
+                latency: Some(2),
+                ..vxc_pb::TensorCoreVectorLoad::default()
+            }
             });
 
         // Use vector_load_2 for SyncDone / AtomicRemoteAdd (Megacore barrier) / CoreInterrupt / Delay
         let vector_load_2 = if DeepseaScalarOp::from_raw(s0.opcode) == DeepseaScalarOp::HostTrap {
             Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::CoreInterrupt(
-                    vxc_pb::tensor_core_vector_load::CoreInterrupt { operand: Some(5) },
+                    vxc_pb::tensor_core_vector_load::Operand { operand: Some(5) },
                 )),
                 ..vxc_pb::TensorCoreVectorLoad::default()
             })
         } else if b.dma_slot.collective_op != 0 {
             Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::AtomicRemoteAdd(
-                    vxc_pb::tensor_core_vector_load::AtomicRemoteAdd {
+                    vxc_pb::tensor_core_vector_load::DestinationAddressOperand {
                         destination_address: None,
                         operand: Some(5),
                     },
@@ -397,7 +394,7 @@ pub fn lower_bundles_to_viperfish_program(
         } else if DeepseaScalarOp::from_raw(s0.opcode) == DeepseaScalarOp::SyncWait {
             Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::SyncDone(
-                    vxc_pb::tensor_core_vector_load::SyncDone {
+                    vxc_pb::tensor_core_vector_load::SyncFlagNumber {
                         sync_flag_number: None,
                     },
                 )),
@@ -406,7 +403,7 @@ pub fn lower_bundles_to_viperfish_program(
         } else if b.stall_cycles != 0 {
             Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::DelayShortImmediate(
-                    vxc_pb::tensor_core_vector_load::DelayShortImmediate {
+                    vxc_pb::tensor_core_vector_load::DelayCycles {
                         delay_cycles: Some(u32::from(b.stall_cycles)),
                     },
                 )),
@@ -420,9 +417,9 @@ pub fn lower_bundles_to_viperfish_program(
             ((b.bundle_flags & 0x0200) != 0 || b.dma_slot.src_space == 1).then(|| {
                 vxc_pb::TensorCoreVectorStore {
                     inst: Some(vxc_pb::tensor_core_vector_store::Inst::VectorStore(
-                        vxc_pb::tensor_core_vector_store::VectorStore {
+                        vxc_pb::tensor_core_vector_store::SourceVregStrideSublaneMaskOffset {
                             source_vreg: Some(b.vector_slots[0].src0_vreg),
-                            ..vxc_pb::tensor_core_vector_store::VectorStore::default()
+                            ..vxc_pb::tensor_core_vector_store::SourceVregStrideSublaneMaskOffset::default()
                         },
                     )),
                     latency: Some(2),
@@ -533,32 +530,28 @@ pub fn lower_bundles_to_ghostlite_program(
                 let y = Some(i32::from(sl.src1_sreg & 31));
                 let inst = match DeepseaScalarOp::from_raw(sl.opcode) {
                     DeepseaScalarOp::Nop => return None,
-                    DeepseaScalarOp::Halt => sa::Inst::Halt(sa::Halt {}),
-                    DeepseaScalarOp::MoveImm => sa::Inst::MoveY(sa::MoveY {
+                    DeepseaScalarOp::Halt => sa::Inst::Halt(sa::Empty {}),
+                    DeepseaScalarOp::MoveImm => sa::Inst::MoveY(sa::DestY {
                         dest: dst,
                         y: Some(CommonScalarY::Imm1Imm0 as i32),
                     }),
                     DeepseaScalarOp::BranchRelative | DeepseaScalarOp::BranchCond => {
-                        sa::Inst::BranchRelative(sa::BranchRelative {})
+                        sa::Inst::BranchRelative(sa::Empty {})
                     }
-                    DeepseaScalarOp::SyncWait => sa::Inst::Delay(sa::Delay {
+                    DeepseaScalarOp::SyncWait => sa::Inst::Delay(sa::DelayCount {
                         delay_count: Some(sl.imm32.max(1)),
                     }),
                     DeepseaScalarOp::IntSub => {
-                        sa::Inst::IntegerSubtractYX(sa::IntegerSubtractYx { dest: dst, y, x })
+                        sa::Inst::IntegerSubtractYX(sa::DestYx { dest: dst, y, x })
                     }
                     DeepseaScalarOp::BitwiseAnd => {
-                        sa::Inst::BitwiseAnd(sa::BitwiseAnd { dest: dst, y, x })
+                        sa::Inst::BitwiseAnd(sa::DestYx { dest: dst, y, x })
                     }
                     DeepseaScalarOp::ShiftLeft => {
-                        sa::Inst::LogicalShiftLeftXByYPlaces(sa::LogicalShiftLeftXByYPlaces {
-                            dest: dst,
-                            y,
-                            x,
-                        })
+                        sa::Inst::LogicalShiftLeftXByYPlaces(sa::DestYx { dest: dst, y, x })
                     }
                     DeepseaScalarOp::IntAdd | DeepseaScalarOp::HostTrap => {
-                        sa::Inst::IntegerAdd(sa::IntegerAdd { dest: dst, y, x })
+                        sa::Inst::IntegerAdd(sa::DestYx { dest: dst, y, x })
                     }
                 };
                 Some(glc_pb::TensorCoreScalarAlu {
@@ -588,46 +581,44 @@ pub fn lower_bundles_to_ghostlite_program(
             #[allow(clippy::cast_possible_truncation)]
             let op = TpuOpCode::from_byte(sl.opcode as u8).unwrap_or(TpuOpCode::AddF32);
             let inst = match op {
-                TpuOpCode::SubF32 => va::Inst::VectorF32Subtract(va::VectorF32Subtract {
+                TpuOpCode::SubF32 => va::Inst::VectorF32Subtract(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
                     y_vreg,
                 }),
-                TpuOpCode::MulF32 => va::Inst::VectorF32Multiply(va::VectorF32Multiply {
+                TpuOpCode::MulF32 => va::Inst::VectorF32Multiply(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
                     y_vreg,
                 }),
-                TpuOpCode::MaxF32 => va::Inst::VectorF32Max(va::VectorF32Max {
+                TpuOpCode::MaxF32 => va::Inst::VectorF32Max(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
                     y_vreg,
                 }),
-                TpuOpCode::MinF32 => va::Inst::VectorF32Min(va::VectorF32Min {
+                TpuOpCode::MinF32 => va::Inst::VectorF32Min(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
                     y_vreg,
                 }),
-                TpuOpCode::AddS32 => va::Inst::VectorS32Add(va::VectorS32Add {
+                TpuOpCode::AddS32 => va::Inst::VectorS32Add(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
                     y_vreg,
                 }),
-                TpuOpCode::Convert => {
-                    va::Inst::VectorConvertF32ToBf16(va::VectorConvertF32ToBf16 { dest, x })
-                }
-                TpuOpCode::Rsqrt => va::Inst::F32ReciprocalSqrt(va::F32ReciprocalSqrt { x }),
-                TpuOpCode::ExpF32 => va::Inst::F32PowTwo(va::F32PowTwo { x }),
-                TpuOpCode::Log => va::Inst::F32LogTwo(va::F32LogTwo { x }),
-                TpuOpCode::TanhF32 => va::Inst::F32Tanh(va::F32Tanh { x }),
-                TpuOpCode::Sine => va::Inst::F32Sinq(va::F32Sinq { x }),
-                TpuOpCode::Cosine => va::Inst::F32Cosq(va::F32Cosq { x }),
-                _ => va::Inst::VectorF32Add(va::VectorF32Add {
+                TpuOpCode::Convert => va::Inst::VectorConvertF32ToBf16(va::DestX { dest, x }),
+                TpuOpCode::Rsqrt => va::Inst::F32ReciprocalSqrt(va::X { x }),
+                TpuOpCode::ExpF32 => va::Inst::F32PowTwo(va::X { x }),
+                TpuOpCode::Log => va::Inst::F32LogTwo(va::X { x }),
+                TpuOpCode::TanhF32 => va::Inst::F32Tanh(va::X { x }),
+                TpuOpCode::Sine => va::Inst::F32Sinq(va::X { x }),
+                TpuOpCode::Cosine => va::Inst::F32Cosq(va::X { x }),
+                _ => va::Inst::VectorF32Add(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
@@ -646,28 +637,34 @@ pub fn lower_bundles_to_ghostlite_program(
         let (vector_extended_0, vector_result_0) = if m0.opcode != 0 {
             use glc_pb::tensor_core_vector_extended as ve;
             let vex_inst = if (m0.flags & 0x0002) != 0 {
-                ve::Inst::PushMatrixBf16(ve::PushMatrixBf16::default())
+                ve::Inst::PushMatrixBf16(ve::VexSourceMxuTransposeTargetVariantVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default())
             } else if m0.precision_mode == 3 {
-                ve::Inst::MatrixMultiplyIf8Bf16(ve::MatrixMultiplyIf8Bf16 {
-                    mxu: Some(false),
-                    v0_x: Some(u32::from(m0.lhs_vreg)),
-                    v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                    ..ve::MatrixMultiplyIf8Bf16::default()
-                })
+                ve::Inst::MatrixMultiplyIf8Bf16(
+                    ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
+                        mxu: Some(false),
+                        v0_x: Some(u32::from(m0.lhs_vreg)),
+                        v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
+                    },
+                )
             } else if m0.precision_mode == 0 {
-                ve::Inst::MatrixMultiplyBf16(ve::MatrixMultiplyBf16 {
-                    mxu: Some(false),
-                    v0_x: Some(u32::from(m0.lhs_vreg)),
-                    v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                    ..ve::MatrixMultiplyBf16::default()
-                })
+                ve::Inst::MatrixMultiplyBf16(
+                    ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
+                        mxu: Some(false),
+                        v0_x: Some(u32::from(m0.lhs_vreg)),
+                        v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
+                    },
+                )
             } else {
-                ve::Inst::MatrixMultiplyF32Rounded(ve::MatrixMultiplyF32Rounded {
-                    mxu: Some(false),
-                    v0_x: Some(u32::from(m0.lhs_vreg)),
-                    v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                    ..ve::MatrixMultiplyF32Rounded::default()
-                })
+                ve::Inst::MatrixMultiplyF32Rounded(
+                    ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
+                        mxu: Some(false),
+                        v0_x: Some(u32::from(m0.lhs_vreg)),
+                        v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
+                    },
+                )
             };
             (
                 Some(glc_pb::TensorCoreVectorExtended {
@@ -689,11 +686,15 @@ pub fn lower_bundles_to_ghostlite_program(
         } else if x0.opcode != 0 {
             use glc_pb::tensor_core_vector_extended as ve;
             let vex_inst = if x0.perm_mode == 1 {
-                ve::Inst::TransposeStartEnd(ve::TransposeStartEnd::default())
+                ve::Inst::TransposeStartEnd(ve::VexSourceXluUnitMatrixWidthVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default())
             } else if x0.perm_mode == 3 {
-                ve::Inst::XlaneAddF32(ve::XlaneAddF32::default())
+                ve::Inst::XlaneAddF32(
+                    ve::VexSourceXluUnitVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
+                )
             } else {
-                ve::Inst::Permute(ve::Permute::default())
+                ve::Inst::Permute(
+                    ve::VexSourceXluUnitVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
+                )
             };
             (
                 Some(glc_pb::TensorCoreVectorExtended {
@@ -719,24 +720,25 @@ pub fn lower_bundles_to_ghostlite_program(
         let vector_load_0 =
             ((b.bundle_flags & 0x0100) != 0 || b.dma_slot.dst_space == 1).then(|| {
                 glc_pb::TensorCoreVectorLoad {
-                    inst: Some(glc_pb::tensor_core_vector_load::Inst::VectorLoad(
-                        glc_pb::tensor_core_vector_load::VectorLoad {
-                            dest_vreg: Some(b.vector_slots[0].dst_vreg),
-                            ..glc_pb::tensor_core_vector_load::VectorLoad::default()
-                        },
-                    )),
-                    latency: Some(2),
-                    ..glc_pb::TensorCoreVectorLoad::default()
-                }
+                inst: Some(glc_pb::tensor_core_vector_load::Inst::VectorLoad(
+                    glc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset {
+                        dest_vreg: Some(b.vector_slots[0].dst_vreg),
+                        ..glc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset::default(
+                        )
+                    },
+                )),
+                latency: Some(2),
+                ..glc_pb::TensorCoreVectorLoad::default()
+            }
             });
 
         let vector_store =
             ((b.bundle_flags & 0x0200) != 0 || b.dma_slot.src_space == 1).then(|| {
                 glc_pb::TensorCoreVectorStore {
                     inst: Some(glc_pb::tensor_core_vector_store::Inst::VectorStore(
-                        glc_pb::tensor_core_vector_store::VectorStore {
+                        glc_pb::tensor_core_vector_store::SourceVregStrideSublaneMaskOffset {
                             source_vreg: Some(b.vector_slots[0].src0_vreg),
-                            ..glc_pb::tensor_core_vector_store::VectorStore::default()
+                            ..glc_pb::tensor_core_vector_store::SourceVregStrideSublaneMaskOffset::default()
                         },
                     )),
                     latency: Some(2),
@@ -747,14 +749,14 @@ pub fn lower_bundles_to_ghostlite_program(
         let vector_misc = if DeepseaScalarOp::from_raw(s0.opcode) == DeepseaScalarOp::HostTrap {
             Some(glc_pb::TensorCoreVectorMisc {
                 inst: Some(glc_pb::tensor_core_vector_misc::Inst::CoreInterrupt(
-                    glc_pb::tensor_core_vector_misc::CoreInterrupt { operand: Some(5) },
+                    glc_pb::tensor_core_vector_misc::Operand { operand: Some(5) },
                 )),
                 ..glc_pb::TensorCoreVectorMisc::default()
             })
         } else if b.dma_slot.collective_op != 0 {
             Some(glc_pb::TensorCoreVectorMisc {
                 inst: Some(glc_pb::tensor_core_vector_misc::Inst::AtomicRemoteAdd(
-                    glc_pb::tensor_core_vector_misc::AtomicRemoteAdd {
+                    glc_pb::tensor_core_vector_misc::DestinationAddressOperand {
                         destination_address: None,
                         operand: Some(5),
                     },
@@ -764,7 +766,7 @@ pub fn lower_bundles_to_ghostlite_program(
         } else if DeepseaScalarOp::from_raw(s0.opcode) == DeepseaScalarOp::SyncWait {
             Some(glc_pb::TensorCoreVectorMisc {
                 inst: Some(glc_pb::tensor_core_vector_misc::Inst::SyncDone(
-                    glc_pb::tensor_core_vector_misc::SyncDone {
+                    glc_pb::tensor_core_vector_misc::SyncFlagNumber {
                         sync_flag_number: None,
                     },
                 )),
@@ -773,7 +775,7 @@ pub fn lower_bundles_to_ghostlite_program(
         } else if b.stall_cycles != 0 {
             Some(glc_pb::TensorCoreVectorMisc {
                 inst: Some(glc_pb::tensor_core_vector_misc::Inst::DelayShortImmediate(
-                    glc_pb::tensor_core_vector_misc::DelayShortImmediate {
+                    glc_pb::tensor_core_vector_misc::DelayCycles {
                         delay_cycles: Some(u32::from(b.stall_cycles)),
                     },
                 )),
@@ -878,34 +880,30 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
                 let y = Some(i32::from(sl.src1_sreg & 31));
                 let inst = match DeepseaScalarOp::from_raw(sl.opcode) {
                     DeepseaScalarOp::Nop => return None,
-                    DeepseaScalarOp::Halt => sa::Inst::Halt(sa::Halt {}),
-                    DeepseaScalarOp::MoveImm => sa::Inst::MoveY(sa::MoveY {
+                    DeepseaScalarOp::Halt => sa::Inst::Halt(sa::Empty {}),
+                    DeepseaScalarOp::MoveImm => sa::Inst::MoveY(sa::DestY {
                         dest: dst,
                         y: Some(CommonScalarY::Imm1Imm0 as i32),
                     }),
                     DeepseaScalarOp::BranchRelative | DeepseaScalarOp::BranchCond => {
-                        sa::Inst::BranchRelative(sa::BranchRelative {
+                        sa::Inst::BranchRelative(sa::DelaySlots {
                             delay_slots: Some(3),
                         })
                     }
-                    DeepseaScalarOp::SyncWait => sa::Inst::Delay(sa::Delay {
+                    DeepseaScalarOp::SyncWait => sa::Inst::Delay(sa::DelayCount {
                         delay_count: Some(sl.imm32.max(1)),
                     }),
                     DeepseaScalarOp::IntSub => {
-                        sa::Inst::IntegerSubtractYX(sa::IntegerSubtractYx { dest: dst, y, x })
+                        sa::Inst::IntegerSubtractYX(sa::DestYx { dest: dst, y, x })
                     }
                     DeepseaScalarOp::BitwiseAnd => {
-                        sa::Inst::BitwiseAnd(sa::BitwiseAnd { dest: dst, y, x })
+                        sa::Inst::BitwiseAnd(sa::DestYx { dest: dst, y, x })
                     }
                     DeepseaScalarOp::ShiftLeft => {
-                        sa::Inst::LogicalShiftLeftXByYPlaces(sa::LogicalShiftLeftXByYPlaces {
-                            dest: dst,
-                            y,
-                            x,
-                        })
+                        sa::Inst::LogicalShiftLeftXByYPlaces(sa::DestYx { dest: dst, y, x })
                     }
                     DeepseaScalarOp::IntAdd | DeepseaScalarOp::HostTrap => {
-                        sa::Inst::IntegerAdd(sa::IntegerAdd { dest: dst, y, x })
+                        sa::Inst::IntegerAdd(sa::DestYx { dest: dst, y, x })
                     }
                 };
                 Some(gfc_pb::TensorCoreScalarAlu {
@@ -947,13 +945,13 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
             #[allow(clippy::cast_possible_truncation)]
             let op = TpuOpCode::from_byte(sl.opcode as u8).unwrap_or(TpuOpCode::AddF32);
             let inst = match op {
-                TpuOpCode::SubF32 => va::Inst::VectorF32Subtract(va::VectorF32Subtract {
+                TpuOpCode::SubF32 => va::Inst::VectorF32Subtract(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
                     y_vreg,
                 }),
-                TpuOpCode::MulF32 => va::Inst::VectorF32Multiply(va::VectorF32Multiply {
+                TpuOpCode::MulF32 => va::Inst::VectorF32Multiply(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
@@ -961,22 +959,22 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
                 }),
                 TpuOpCode::Convert => {
                     if sl.element_type == (ElementType::F4E2M1Fn as u8) {
-                        va::Inst::PackF32ToExmyCompressed(va::PackF32ToExmyCompressed {
+                        va::Inst::PackF32ToExmyCompressed(va::DestXySrcYVreg {
                             dest,
                             x,
                             y_src: None,
                             y_vreg,
                         })
                     } else if sl.element_type == (ElementType::F8E4M3Fn as u8) {
-                        va::Inst::VectorConvertF32ToE4m3(va::VectorConvertF32ToE4m3 { dest, x })
+                        va::Inst::VectorConvertF32ToE4m3(va::DestX { dest, x })
                     } else {
-                        va::Inst::VectorConvertF32ToBf16(va::VectorConvertF32ToBf16 { dest, x })
+                        va::Inst::VectorConvertF32ToBf16(va::DestX { dest, x })
                     }
                 }
-                TpuOpCode::Rsqrt => va::Inst::F32ReciprocalSqrt(va::F32ReciprocalSqrt { x }),
-                TpuOpCode::ExpF32 => va::Inst::F32PowTwo(va::F32PowTwo { x }),
-                TpuOpCode::TanhF32 => va::Inst::F32Tanh(va::F32Tanh { x }),
-                _ => va::Inst::VectorF32Add(va::VectorF32Add {
+                TpuOpCode::Rsqrt => va::Inst::F32ReciprocalSqrt(va::X { x }),
+                TpuOpCode::ExpF32 => va::Inst::F32PowTwo(va::X { x }),
+                TpuOpCode::TanhF32 => va::Inst::F32Tanh(va::X { x }),
+                _ => va::Inst::VectorF32Add(va::DestXySrcYVreg {
                     dest,
                     x,
                     y_src: None,
@@ -995,32 +993,32 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
         let (vector_extended_0, vector_result_0) = if m0.opcode != 0 {
             use gfc_pb::tensor_core_vector_extended as ve;
             let vex_inst = if (m0.flags & 0x0002) != 0 {
-                ve::Inst::PushMatrixBf16(ve::PushMatrixBf16::default())
+                ve::Inst::PushMatrixBf16(ve::VexSourceMxuTransposeTargetVariantVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default())
             } else {
                 match m0.precision_mode {
-                    0 => ve::Inst::MatrixMultiplyBf16(ve::MatrixMultiplyBf16 {
+                    0 => ve::Inst::MatrixMultiplyBf16(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest {
                         mxu: Some(false),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyBf16::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest::default()
                     }),
-                    3 | 5 => ve::Inst::MatrixMultiplyE4m3(ve::MatrixMultiplyE4m3 {
+                    3 | 5 => ve::Inst::MatrixMultiplyE4m3(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest {
                         mxu: Some(false),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyE4m3::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest::default()
                     }),
-                    4 => ve::Inst::MatrixMultiplyE5m2(ve::MatrixMultiplyE5m2 {
+                    4 => ve::Inst::MatrixMultiplyE5m2(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest {
                         mxu: Some(false),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyE5m2::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest::default()
                     }),
-                    _ => ve::Inst::MatrixMultiplyF32Rounded(ve::MatrixMultiplyF32Rounded {
+                    _ => ve::Inst::MatrixMultiplyF32Rounded(ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest {
                         mxu: Some(false),
                         v0_x: Some(u32::from(m0.lhs_vreg)),
                         v0_y_vreg: Some(u32::from(m0.rhs_vreg)),
-                        ..ve::MatrixMultiplyF32Rounded::default()
+                        ..ve::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVregMrbDest::default()
                     }),
                 }
             };
@@ -1045,9 +1043,11 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
         } else if x0.opcode != 0 {
             use gfc_pb::tensor_core_vector_extended as ve;
             let vex_inst = if x0.perm_mode == 1 {
-                ve::Inst::TransposeStartEnd(ve::TransposeStartEnd::default())
+                ve::Inst::TransposeStartEnd(ve::VexSourceXluUnitMatrixWidthVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default())
             } else {
-                ve::Inst::Permute(ve::Permute::default())
+                ve::Inst::Permute(
+                    ve::VexSourceXluUnitVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
+                )
             };
             (
                 Some(gfc_pb::TensorCoreVectorExtended {
@@ -1073,24 +1073,25 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
         let vector_load_0 =
             ((b.bundle_flags & 0x0100) != 0 || b.dma_slot.dst_space == 1).then(|| {
                 gfc_pb::TensorCoreVectorLoad {
-                    inst: Some(gfc_pb::tensor_core_vector_load::Inst::VectorLoad(
-                        gfc_pb::tensor_core_vector_load::VectorLoad {
-                            dest_vreg: Some(b.vector_slots[0].dst_vreg),
-                            ..gfc_pb::tensor_core_vector_load::VectorLoad::default()
-                        },
-                    )),
-                    latency: Some(2),
-                    ..gfc_pb::TensorCoreVectorLoad::default()
-                }
+                inst: Some(gfc_pb::tensor_core_vector_load::Inst::VectorLoad(
+                    gfc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset {
+                        dest_vreg: Some(b.vector_slots[0].dst_vreg),
+                        ..gfc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset::default(
+                        )
+                    },
+                )),
+                latency: Some(2),
+                ..gfc_pb::TensorCoreVectorLoad::default()
+            }
             });
 
         let vector_store =
             ((b.bundle_flags & 0x0200) != 0 || b.dma_slot.src_space == 1).then(|| {
                 gfc_pb::TensorCoreVectorStore {
                     inst: Some(gfc_pb::tensor_core_vector_store::Inst::VectorStore(
-                        gfc_pb::tensor_core_vector_store::VectorStore {
+                        gfc_pb::tensor_core_vector_store::SourceVregStrideSublaneMaskOffset {
                             source_vreg: Some(b.vector_slots[0].src0_vreg),
-                            ..gfc_pb::tensor_core_vector_store::VectorStore::default()
+                            ..gfc_pb::tensor_core_vector_store::SourceVregStrideSublaneMaskOffset::default()
                         },
                     )),
                     latency: Some(2),
@@ -1101,14 +1102,14 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
         let vector_misc = if DeepseaScalarOp::from_raw(s0.opcode) == DeepseaScalarOp::HostTrap {
             Some(gfc_pb::TensorCoreVectorMisc {
                 inst: Some(gfc_pb::tensor_core_vector_misc::Inst::CoreInterrupt(
-                    gfc_pb::tensor_core_vector_misc::CoreInterrupt { operand: Some(5) },
+                    gfc_pb::tensor_core_vector_misc::Operand { operand: Some(5) },
                 )),
                 ..gfc_pb::TensorCoreVectorMisc::default()
             })
         } else if b.dma_slot.collective_op != 0 {
             Some(gfc_pb::TensorCoreVectorMisc {
                 inst: Some(gfc_pb::tensor_core_vector_misc::Inst::AtomicRemoteAdd(
-                    gfc_pb::tensor_core_vector_misc::AtomicRemoteAdd {
+                    gfc_pb::tensor_core_vector_misc::DestinationAddressOperand {
                         destination_address: None,
                         operand: Some(5),
                     },
@@ -1118,14 +1119,14 @@ pub fn lower_bundles_to_ironwood_program(bundles: &[LloBundle]) -> IronwoodTenso
         } else if DeepseaScalarOp::from_raw(s0.opcode) == DeepseaScalarOp::SyncWait {
             Some(gfc_pb::TensorCoreVectorMisc {
                 inst: Some(gfc_pb::tensor_core_vector_misc::Inst::SyncDone(
-                    gfc_pb::tensor_core_vector_misc::SyncDone::default(),
+                    gfc_pb::tensor_core_vector_misc::DisableTraceSyncFlagNumber::default(),
                 )),
                 ..gfc_pb::TensorCoreVectorMisc::default()
             })
         } else if b.stall_cycles != 0 {
             Some(gfc_pb::TensorCoreVectorMisc {
                 inst: Some(gfc_pb::tensor_core_vector_misc::Inst::DelayShortImmediate(
-                    gfc_pb::tensor_core_vector_misc::DelayShortImmediate {
+                    gfc_pb::tensor_core_vector_misc::DelayCycles {
                         delay_cycles: Some(u32::from(b.stall_cycles)),
                     },
                 )),

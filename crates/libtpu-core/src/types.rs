@@ -11,5 +11,5 @@ pub use libtpu_types::types::element::{
 };
 pub use libtpu_types::types::*;
 pub use libtpu_types::types::{
-    address, element, enums, hardware, ids, provenance, shape, silicon, web_wgsl,
+    address, element, enums, hardware, ids, provenance, shape, silicon, v055, web_wgsl,
 };

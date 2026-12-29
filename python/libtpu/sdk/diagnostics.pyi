@@ -5,8 +5,8 @@ from typing import TypedDict
 
 from libtpu.sdk.tpumonitoring import PmuTelemetrySnapshot
 
-class CompilerMetadataReport(TypedDict):
-    """Sanitized compiler metadata dictionary returned by `read_compiler_metadata`."""
+class _CompilerMetadataRequired(TypedDict):
+    """Required fields of `CompilerMetadataReport`."""
 
     program_id: int
     replica_count: int
@@ -16,6 +16,11 @@ class CompilerMetadataReport(TypedDict):
     optimized_hlo_instruction_count: int
     module_name: str
     executable_fingerprint: str
+
+class CompilerMetadataReport(_CompilerMetadataRequired, total=False):
+    """Sanitized compiler metadata dictionary returned by `read_compiler_metadata` (`0.0.55`)."""
+
+    linker_fixup_kind: str
 
 class CoreIdentifierDict(TypedDict):
     """Parsed `TpuCoreIdentifier` dictionary in `CoreStateSummaryDict`."""
@@ -162,6 +167,17 @@ def riegeli_highwayhash64(data: bytes) -> int:
 
     Args:
         data: Input byte buffer to hash.
+    """
+    ...
+
+def decode_linker_fixup_options(data: bytes) -> str:
+    """Decodes a `0.0.55` `LinkerFixupOptions` (`compiler_metadata_options.proto`) submessage.
+
+    Args:
+        data: Wire-encoded `platforms_deepsea.jellyfish.xdb.LinkerFixupOptions` bytes.
+
+    Returns:
+        Canonical `LinkerFixupOptions.FixupKind` enum name.
     """
     ...
 
@@ -369,6 +385,7 @@ __all__ = [
     "StallSummaryReportDict",
     "StallTriggerInfoDict",
     "compute_torus_route_hops",
+    "decode_linker_fixup_options",
     "emit_proto_schema",
     "evaluate_stepwatch_pmu_stall_triggers",
     "get_host_simd_capabilities",

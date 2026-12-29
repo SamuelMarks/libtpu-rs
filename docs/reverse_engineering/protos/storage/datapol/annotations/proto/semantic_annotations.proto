@@ -2,7 +2,7 @@ syntax = "proto2";
 package datapol;
 import "storage/datapol/annotations/proto/retention_annotations.proto";
 import "storage/datapol/annotations/proto/datapol_classification.proto";
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 enum SemanticType {
   ST_NOT_SPECIFIED = 0;
   ST_NOT_REQUIRED = 999;

@@ -456,7 +456,7 @@ fn test_physical_chip_bringup_sequencer_golden_traces_and_all_error_branches() -
         let rep = seq.bring_up_chip(&replay)?;
         assert!(replay.is_complete());
         assert!(rep.sequencer_ready);
-        assert_eq!(rep.runtime_base_abi_version, 167);
+        assert_eq!(rep.runtime_base_abi_version, 168);
         assert!(rep.chip_config_version > 0);
         assert_eq!(rep.sku_code, generation.pcie_device_id());
         assert_eq!(

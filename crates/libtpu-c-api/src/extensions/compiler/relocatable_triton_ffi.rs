@@ -29,7 +29,7 @@ pub(super) fn build_relocatable_from_program(program: &CompiledProgram) -> *mut 
     let output_layouts = build_layout_handles_for_shapes(&program.output_shapes);
     let aliases = vec![-1_i64; param_types.len()];
     let mod_name = program.name.as_bytes().to_vec();
-    let build_id = format!("libtpu-0.0.54-{}", program.fingerprint).into_bytes();
+    let build_id = format!("libtpu-0.0.55-{}", program.fingerprint).into_bytes();
     let backend_cfg = format!("{{\"opcode\":\"{:?}\"}}", program.opcode).into_bytes();
     box_registered_handle(PJRT_Relocatable {
         name: mod_name,
@@ -782,7 +782,67 @@ pub unsafe extern "C" fn PJRT_PhaseCompile_DeserializeRelocatable(
     }
 }
 
-/// Strongly-typed handler for [`PJRT_PhaseCompile_LinkRelocatables`] (`0.0.54`).
+/// Applies `0.0.55` `LinkerFixupOptions` onto `program` during [`PJRT_PhaseCompile_LinkRelocatables`].
+///
+/// Supports `NO_REWRITE = 0`, `HLO_STRING = 1`, `HLO_INSTRUCTION_PROTO = 2`, and `HLO_MODULE_ID = 3`.
+///
+/// # Arguments
+///
+/// * `program` - Mutable [`CompiledProgram`] being linked.
+/// * `call_backend_config` - Optional JSON or wire `LinkerFixupOptionsProto` metadata attached to the [`PJRT_Relocatable`].
+/// * `module_index` - Zero-based index of the relocatable module in the link list.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::RelocatableLinkerFixupFailed`] if `call_backend_config` specifies an
+/// unsupported `LinkerFixupOptions.FixupKind` discriminant (`< 0` or `> 3`).
+pub(super) fn apply_relocatable_linker_fixup_options(
+    program: &mut CompiledProgram,
+    call_backend_config: &[u8],
+    module_index: usize,
+) -> Result<libtpu_core::types::LinkerFixupKind, LibTpuError> {
+    let raw_kind: i32 = if let Ok(text) = std::str::from_utf8(call_backend_config)
+        && let Some((_, after)) = text.split_once("\"linker_fixup\":")
+    {
+        let trimmed = after.trim_start();
+        let num_str: String = trimmed
+            .chars()
+            .take_while(|&c| c == '-' || c.is_ascii_digit())
+            .collect();
+        num_str.parse::<i32>().unwrap_or(-1)
+    } else if !call_backend_config.starts_with(b"{")
+        && !call_backend_config.is_empty()
+        && let Ok(pb) =
+            libtpu_core::proto::LinkerFixupOptionsProto::decode_proto(call_backend_config)
+    {
+        pb.fixup_kind.unwrap_or(0)
+    } else {
+        0
+    };
+    let kind = libtpu_core::types::LinkerFixupKind::try_from(raw_kind).map_err(|_| {
+        LibTpuError::relocatable_linker_fixup_failed(
+            program.name.clone(),
+            raw_kind,
+            format!("module_{module_index}"),
+            format!("Unsupported LinkerFixupOptions.FixupKind discriminant {raw_kind}"),
+        )
+    })?;
+    match kind {
+        libtpu_core::types::LinkerFixupKind::NoRewrite => {}
+        libtpu_core::types::LinkerFixupKind::HloString => {
+            program.name = format!("{}_linked_hlo_str_{module_index}", program.name);
+        }
+        libtpu_core::types::LinkerFixupKind::HloInstructionProto => {
+            program.name = format!("{}_linked_hlo_inst_{module_index}", program.name);
+        }
+        libtpu_core::types::LinkerFixupKind::HloModuleId => {
+            program.name = format!("{}_linked_mod_id_{module_index}", program.name);
+        }
+    }
+    Ok(kind)
+}
+
+/// Strongly-typed handler for [`PJRT_PhaseCompile_LinkRelocatables`] (`0.0.55`).
 ///
 /// # Arguments
 ///
@@ -790,7 +850,8 @@ pub unsafe extern "C" fn PJRT_PhaseCompile_DeserializeRelocatable(
 ///
 /// # Errors
 ///
-/// Returns [`LibTpuError`] if `relocatables` is empty/null or contains unregistered handles.
+/// Returns [`LibTpuError`] if `relocatables` is empty/null, contains unregistered handles, or
+/// fails `0.0.55` `LinkerFixupOptions` validation.
 ///
 /// # Safety
 ///
@@ -812,16 +873,25 @@ pub(super) unsafe fn handle_link_relocatables(
         parameter: "relocatables[0]",
         reason: String::from("null or unregistered PJRT_Relocatable handle"),
     })?;
-    for p in rel_iter {
-        if borrow_live_handle(p).is_none() {
-            return Err(LibTpuError::InvalidArgument {
-                parameter: "relocatables",
-                reason: String::from("unregistered PJRT_Relocatable handle in link list"),
-            });
-        }
+    let mut linked_program = first_rel.program.clone();
+    let _ = apply_relocatable_linker_fixup_options(
+        &mut linked_program,
+        &first_rel.call_backend_config,
+        0,
+    )?;
+    for (idx, p) in rel_iter.enumerate() {
+        let peer_rel = borrow_live_handle(p).ok_or_else(|| LibTpuError::InvalidArgument {
+            parameter: "relocatables",
+            reason: String::from("unregistered PJRT_Relocatable handle in link list"),
+        })?;
+        let _ = apply_relocatable_linker_fixup_options(
+            &mut linked_program,
+            &peer_rel.call_backend_config,
+            idx + 1,
+        )?;
     }
     args.executable = Box::into_raw(Box::new(PJRT_Executable::new(PjrtCoreExecutable::new(
-        first_rel.program.clone(),
+        linked_program,
     ))));
     Ok(())
 }
@@ -1095,3 +1165,70 @@ pub static GLOBAL_XLA_FFI_API: XLA_FFI_Api = XLA_FFI_Api {
     register_handler: PJRT_FFI_Register_Handler,
     register_type_id: PJRT_FFI_TypeID_Register,
 };
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod v055_linker_fixup_tests {
+    //! Unit tests for `0.0.55` `LinkerFixupOptions` (`NO_REWRITE`, `HLO_STRING`, `HLO_INSTRUCTION_PROTO`, `HLO_MODULE_ID`).
+
+    use super::*;
+    use libtpu_core::types::LinkerFixupKind;
+
+    /// Verifies all 4 valid `LinkerFixupOptions.FixupKind` arms (JSON & protobuf wire) and `RelocatableLinkerFixupFailed`.
+    #[test]
+    fn test_apply_relocatable_linker_fixup_options_all_arms() -> Result<(), LibTpuError> {
+        let mlir = b"module @m { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }";
+        let base_prog = CompiledProgram::compile("mlir", mlir, b"")?;
+
+        let mut p0 = base_prog.clone();
+        assert_eq!(
+            apply_relocatable_linker_fixup_options(&mut p0, br#"{"opcode":"Add"}"#, 0)?,
+            LinkerFixupKind::NoRewrite
+        );
+        let mut p1 = base_prog.clone();
+        assert_eq!(
+            apply_relocatable_linker_fixup_options(&mut p1, br#"{"linker_fixup": 1}"#, 0)?,
+            LinkerFixupKind::HloString
+        );
+        assert!(p1.name.contains("_linked_hlo_str_0"));
+
+        let mut p2 = base_prog.clone();
+        let pb2 = libtpu_core::proto::LinkerFixupOptionsProto {
+            fixup_kind: Some(2),
+        }
+        .encode_proto();
+        assert_eq!(
+            apply_relocatable_linker_fixup_options(&mut p2, &pb2, 1)?,
+            LinkerFixupKind::HloInstructionProto
+        );
+        assert!(p2.name.contains("_linked_hlo_inst_1"));
+
+        let mut p3 = base_prog.clone();
+        assert_eq!(
+            apply_relocatable_linker_fixup_options(&mut p3, br#"{"linker_fixup": 3}"#, 2)?,
+            LinkerFixupKind::HloModuleId
+        );
+        assert!(p3.name.contains("_linked_mod_id_2"));
+
+        let mut p_err = base_prog.clone();
+        assert!(matches!(
+            apply_relocatable_linker_fixup_options(&mut p_err, br#"{"linker_fixup": 99}"#, 0),
+            Err(LibTpuError::RelocatableLinkerFixupFailed(_))
+        ));
+        assert!(matches!(
+            apply_relocatable_linker_fixup_options(&mut p_err, br#"{"linker_fixup": -2}"#, 0),
+            Err(LibTpuError::RelocatableLinkerFixupFailed(_))
+        ));
+        let mut p_empty = base_prog.clone();
+        assert_eq!(
+            apply_relocatable_linker_fixup_options(&mut p_empty, &[], 0)?,
+            LinkerFixupKind::NoRewrite
+        );
+        let mut p_bad_utf8 = base_prog;
+        assert_eq!(
+            apply_relocatable_linker_fixup_options(&mut p_bad_utf8, &[0xFF, 0xFE], 0)?,
+            LinkerFixupKind::NoRewrite
+        );
+        Ok(())
+    }
+}

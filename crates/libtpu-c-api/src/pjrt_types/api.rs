@@ -1,8 +1,8 @@
-//! `#[repr(C)]` `PJRT_Api` vtable (`v0.119`, 1,144 bytes), `PJRT_Api_Version`, and `PJRT_Extension_Base`.
+//! `#[repr(C)]` `PJRT_Api` vtable (`v0.120`, 1,144 bytes), `PJRT_Api_Version`, and `PJRT_Extension_Base`.
 
 use crate::pjrt_types::PJRT_Error;
 
-/// Exact byte size of `PJRT_Api` in `libtpu-0.0.54` (`0x478` = 1,144 bytes on 64-bit targets;
+/// Exact byte size of `PJRT_Api` in `libtpu-0.0.55` (`0x478` = 1,144 bytes on 64-bit targets;
 /// `0x240` = 576 bytes on 32-bit `wasm32` targets).
 #[cfg(target_pointer_width = "64")]
 pub const PJRT_API_STRUCT_SIZE: usize = 1144;
@@ -22,8 +22,8 @@ pub const PJRT_API_VERSION_STRUCT_SIZE: usize = 16;
 /// Supported PJRT major API version (`0`).
 pub const PJRT_API_MAJOR: i32 = 0;
 
-/// Supported PJRT minor API version (`119` / `0x77`).
-pub const PJRT_API_MINOR: i32 = 119;
+/// Supported PJRT minor API version (`120` / `0x78`).
+pub const PJRT_API_MINOR: i32 = 120;
 
 /// Base header for all PJRT extension structures (`PJRT_Extension_Base`).
 #[repr(C)]
@@ -52,7 +52,7 @@ pub struct PJRT_Api_Version {
     pub extension_start: *const PJRT_Extension_Base,
     /// Major version number (`0`).
     pub major_version: i32,
-    /// Minor version number (`119`).
+    /// Minor version number (`120`).
     pub minor_version: i32,
 }
 
@@ -65,7 +65,7 @@ pub type PjrtFn = unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut PJRT_Error
 /// Void-returning PJRT function pointer signature (used by `PJRT_Error_Destroy` and `PJRT_Error_Message`).
 pub type PjrtVoidFn = unsafe extern "C" fn(*mut std::ffi::c_void);
 
-/// Exact 1,144-byte (`143 * 8`) `PJRT_Api` vtable matching `libtpu.so` v0.119 with all 138 slots named.
+/// Exact 1,144-byte (`143 * 8`) `PJRT_Api` vtable matching `libtpu.so` v0.120 with all 138 slots named.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Api {
@@ -73,7 +73,7 @@ pub struct PJRT_Api {
     pub struct_size: usize,
     /// Pointer to the head of the 18-node TPU PJRT extension linked list.
     pub extension_start: *const PJRT_Extension_Base,
-    /// Embedded 24-byte `PJRT_Api_Version` (`0.119`).
+    /// Embedded 24-byte `PJRT_Api_Version` (`0.120`).
     pub pjrt_api_version: PJRT_Api_Version,
     /// Slot 5 (`0x028`): `PJRT_Error_Destroy`.
     pub pjrt_error_destroy: PjrtVoidFn,

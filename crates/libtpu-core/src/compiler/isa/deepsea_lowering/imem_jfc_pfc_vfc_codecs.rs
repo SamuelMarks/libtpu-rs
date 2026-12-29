@@ -1006,31 +1006,31 @@ pub fn decode_imem_to_viperfish_program(
         } else if s0_tag != 0 {
             use vxc_pb::tensor_core_scalar_alu as sa;
             let inst = match s0_tag {
-                10 => sa::Inst::Halt(sa::Halt {}),
-                2 => sa::Inst::MoveY(sa::MoveY {
+                10 => sa::Inst::Halt(sa::Empty {}),
+                2 => sa::Inst::MoveY(sa::DestY {
                     dest: Some(s0_dst),
                     y: Some(CommonScalarY::Imm1Imm0 as i32),
                 }),
-                3 => sa::Inst::BranchRelative(sa::BranchRelative {}),
-                5 => sa::Inst::Delay(sa::Delay {
+                3 => sa::Inst::BranchRelative(sa::Empty {}),
+                5 => sa::Inst::Delay(sa::DelayCount {
                     delay_count: Some(imm0.max(1)),
                 }),
-                6 => sa::Inst::IntegerSubtractYX(sa::IntegerSubtractYx {
+                6 => sa::Inst::IntegerSubtractYX(sa::DestYx {
                     dest: Some(s0_dst),
                     x: Some(s0_x),
                     y: None,
                 }),
-                7 => sa::Inst::BitwiseAnd(sa::BitwiseAnd {
+                7 => sa::Inst::BitwiseAnd(sa::DestYx {
                     dest: Some(s0_dst),
                     x: Some(s0_x),
                     y: None,
                 }),
-                8 => sa::Inst::LogicalShiftLeftXByYPlaces(sa::LogicalShiftLeftXByYPlaces {
+                8 => sa::Inst::LogicalShiftLeftXByYPlaces(sa::DestYx {
                     dest: Some(s0_dst),
                     x: Some(s0_x),
                     y: None,
                 }),
-                _ => sa::Inst::IntegerAdd(sa::IntegerAdd {
+                _ => sa::Inst::IntegerAdd(sa::DestYx {
                     dest: Some(s0_dst),
                     x: Some(s0_x),
                     y: None,
@@ -1068,9 +1068,9 @@ pub fn decode_imem_to_viperfish_program(
                 Some(vxc_pb::TensorCoreVectorExtended {
                     inst: Some(
                         vxc_pb::tensor_core_vector_extended::Inst::MatrixMultiplyBf16(
-                            vxc_pb::tensor_core_vector_extended::MatrixMultiplyBf16 {
+                            vxc_pb::tensor_core_vector_extended::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg {
                                 mxu: Some(0),
-                                ..vxc_pb::tensor_core_vector_extended::MatrixMultiplyBf16::default()
+                                ..vxc_pb::tensor_core_vector_extended::VexSourceMxuVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default()
                             },
                         ),
                     ),
@@ -1090,7 +1090,7 @@ pub fn decode_imem_to_viperfish_program(
                 Some(vxc_pb::TensorCoreVectorExtended {
                     inst: Some(
                         vxc_pb::tensor_core_vector_extended::Inst::TransposeStartEnd(
-                            vxc_pb::tensor_core_vector_extended::TransposeStartEnd::default(),
+                            vxc_pb::tensor_core_vector_extended::VexSourceXluUnitMatrixWidthVstSourceV0yVregV0xv1yVregV1xv2yVregV2xv3yVreg::default(),
                         ),
                     ),
                     ..vxc_pb::TensorCoreVectorExtended::default()
@@ -1111,7 +1111,7 @@ pub fn decode_imem_to_viperfish_program(
         let vector_load_2 = match vld2_tag {
             1 => Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::SyncDone(
-                    vxc_pb::tensor_core_vector_load::SyncDone {
+                    vxc_pb::tensor_core_vector_load::SyncFlagNumber {
                         sync_flag_number: None,
                     },
                 )),
@@ -1119,19 +1119,19 @@ pub fn decode_imem_to_viperfish_program(
             }),
             2 => Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::AtomicRemoteAdd(
-                    vxc_pb::tensor_core_vector_load::AtomicRemoteAdd::default(),
+                    vxc_pb::tensor_core_vector_load::DestinationAddressOperand::default(),
                 )),
                 ..vxc_pb::TensorCoreVectorLoad::default()
             }),
             3 => Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::CoreInterrupt(
-                    vxc_pb::tensor_core_vector_load::CoreInterrupt { operand: Some(5) },
+                    vxc_pb::tensor_core_vector_load::Operand { operand: Some(5) },
                 )),
                 ..vxc_pb::TensorCoreVectorLoad::default()
             }),
             4 => Some(vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::DelayShortImmediate(
-                    vxc_pb::tensor_core_vector_load::DelayShortImmediate {
+                    vxc_pb::tensor_core_vector_load::DelayCycles {
                         delay_cycles: Some(vs3_stall.max(1)),
                     },
                 )),
@@ -1147,9 +1147,10 @@ pub fn decode_imem_to_viperfish_program(
             vector_result_0,
             vector_load_0: (vld0_tag != 0).then(|| vxc_pb::TensorCoreVectorLoad {
                 inst: Some(vxc_pb::tensor_core_vector_load::Inst::VectorLoad(
-                    vxc_pb::tensor_core_vector_load::VectorLoad {
+                    vxc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset {
                         dest_vreg: Some(imm2),
-                        ..vxc_pb::tensor_core_vector_load::VectorLoad::default()
+                        ..vxc_pb::tensor_core_vector_load::DestVregStrideSublaneMaskOffset::default(
+                        )
                     },
                 )),
                 ..vxc_pb::TensorCoreVectorLoad::default()
@@ -1157,7 +1158,7 @@ pub fn decode_imem_to_viperfish_program(
             vector_load_2,
             vector_store: (vst_tag != 0).then(|| vxc_pb::TensorCoreVectorStore {
                 inst: Some(vxc_pb::tensor_core_vector_store::Inst::VectorStore(
-                    vxc_pb::tensor_core_vector_store::VectorStore::default(),
+                    vxc_pb::tensor_core_vector_store::SourceVregStrideSublaneMaskOffset::default(),
                 )),
                 ..vxc_pb::TensorCoreVectorStore::default()
             }),

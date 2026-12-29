@@ -827,7 +827,7 @@ fn test_legacy_tf_and_tpu_driver_api_lifecycle() {
         TpuDriver_AddCallback(drv, ptr::null_mut(), None, ptr::null_mut());
         assert_eq!(
             std::ffi::CStr::from_ptr(TpuDriver_Version()).to_bytes(),
-            b"0.0.54"
+            b"0.0.55"
         );
 
         let st_reset_ok = TpuDriver_Reset(drv);

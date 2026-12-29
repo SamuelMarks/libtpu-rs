@@ -1,4 +1,4 @@
-"""First-class Keras 3 (`DeviceMesh` + `ModelParallel` `bfloat16`) TPU showcase (`0.0.54`).
+"""First-class Keras 3 (`DeviceMesh` + `ModelParallel` `bfloat16`) TPU showcase (`0.0.55`).
 
 Demonstrates and validates:
 1. Zero-code pre-import `libtpu.configure_library_path(for_jax=True, for_keras=True, ...)` setup.
@@ -7,7 +7,7 @@ Demonstrates and validates:
    `keras.distribution.LayoutMap`, and `keras.distribution.ModelParallel` (`KerasHub` API).
 3. Multi-step forward + backward + `AdamW` training verified against a deterministic `float64`
    NumPy reference (`max_abs_diff_vs_ref <= 1.0e-2` in `bf16`), `XPlane` profiler capture, and
-   an offline `libtpu.TpuClient` PJRT C-ABI (`v0.119`) fallback adapter.
+   an offline `libtpu.TpuClient` PJRT C-ABI (`v0.120`) fallback adapter.
 """
 
 from __future__ import annotations
@@ -284,7 +284,7 @@ class LiveKerasBackend:
 
 
 class NativePjrtKerasBackend:
-    """Offline `libtpu.TpuClient` PJRT C-ABI (`v0.119`) Keras 3 `bfloat16` showcase adapter."""
+    """Offline `libtpu.TpuClient` PJRT C-ABI (`v0.120`) Keras 3 `bfloat16` showcase adapter."""
 
     def execute_showcase(self, config: ExampleRunConfig, trace_dir: Path) -> KerasWorkloadOutcome:
         """Executes Keras-lowered Shardy `ModelParallel` + `Convert(F32 -> BF16) + DotGeneral` MLIR.

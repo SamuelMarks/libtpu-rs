@@ -849,7 +849,7 @@ impl PhysicalPodTopologyAssembler {
                 vendor_oui: vec![0x00, 0x1A, 0xE0],
                 vendor_name: String::from("GoogleDeepSea"),
                 vendor_part_number: format!("ICI-{generation:?}-P{p}"),
-                vendor_revision: String::from("0.0.54"),
+                vendor_revision: String::from("0.0.55"),
                 vendor_serial_number: format!("CHIP{global_chip_id}-PORT{p}"),
                 port_id: format!("ICI{p}"),
                 cable_type: ici_connector_info::CableType::Straight as i32,

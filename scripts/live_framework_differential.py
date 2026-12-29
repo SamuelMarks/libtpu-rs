@@ -1,9 +1,9 @@
-"""Live 3-framework Cloud TPU differential harness for `libtpu` (`0.0.54`).
+"""Live 3-framework Cloud TPU differential harness for `libtpu` (`0.0.55`).
 
-Orchestrates isolated subprocess runs comparing **(A) official PyPI `libtpu==0.0.54`**
-against **(B) `libtpu-rs==0.0.54`** across:
-- **JAX (`0.12.1+`)** (`examples/jax_tpu_showcase.py --json`)
-- **TensorFlow (`2.22.0` / `tensorflow-tpu`)** (`examples/tensorflow_tpu_showcase.py --json`)
+Orchestrates isolated subprocess runs comparing **(A) official PyPI `libtpu==0.0.55`**
+against **(B) `libtpu-rs==0.0.55`** across:
+- **JAX (`0.12.2+`)** (`examples/jax_tpu_showcase.py --json`)
+- **TensorFlow (`2.22.1` / `tensorflow-tpu`)** (`examples/tensorflow_tpu_showcase.py --json`)
 - **PyTorch (`2.15.0` + `TorchTPU` `0.3.0`)** (`examples/torchtpu_showcase.py --json`)
 - **Cross-Framework DLPack & AOT Interop** (`examples/multi_framework_dlpack_interop.py --json`)
 
@@ -54,7 +54,7 @@ class SubprocessRunRecord:
     """Captured JSON metrics and `is_device_owned` hygiene around one subprocess pass.
 
     Attributes:
-        label: Backend label (`"official_0_0_54"` or `"libtpu_rs_0_0_54"`).
+        label: Backend label (`"official_0_0_55"` or `"libtpu_rs_0_0_55"`).
         library_path: `TPU_LIBRARY_PATH` supplied to the subprocess.
         loaded_maps_library: Library path observed in `/proc/self/maps` by the worker.
         maps_isolated: Whether `/proc/self/maps` matched `library_path` (or non-Linux).
@@ -140,12 +140,12 @@ class SubprocessRunRecord:
 
 @dataclass(frozen=True)
 class FrameworkComparisonSummary:
-    """Head-to-head comparison between official `libtpu==0.0.54` and `libtpu-rs==0.0.54`.
+    """Head-to-head comparison between official `libtpu==0.0.55` and `libtpu-rs==0.0.55`.
 
     Attributes:
         framework: Framework key (`"jax"`, `"tensorflow"`, `"torchtpu"`, `"interop"`).
-        official: `SubprocessRunRecord` for official `libtpu==0.0.54`.
-        libtpu_rs: `SubprocessRunRecord` for `libtpu-rs==0.0.54`.
+        official: `SubprocessRunRecord` for official `libtpu==0.0.55`.
+        libtpu_rs: `SubprocessRunRecord` for `libtpu-rs==0.0.55`.
         max_loss_abs_delta: Max `|loss_official[i] - loss_rs[i]|` across training steps.
         warm_speedup_vs_official: Ratio `official.warm_step_median_ms / rs.warm_step_median_ms`.
         cold_speedup_vs_official: Ratio `official.cold_compile_ms / rs.cold_compile_ms`.
@@ -333,7 +333,7 @@ def run_single_framework_pass(
 
     Args:
         framework: Framework identifier (`"jax"`, `"tensorflow"`, `"torchtpu"`, `"interop"`).
-        label: Run label (`"official_0_0_54"` or `"libtpu_rs_0_0_54"`).
+        label: Run label (`"official_0_0_55"` or `"libtpu_rs_0_0_55"`).
         python_bin: Target Python interpreter executable.
         library_path: Explicit `TPU_LIBRARY_PATH` for this run.
         repo_root: Path to the `libtpu-rs` repository root.
@@ -476,8 +476,8 @@ def compare_framework_runs(
 
     Args:
         framework: Framework identifier (`"jax"`, `"tensorflow"`, `"torchtpu"`, `"interop"`).
-        official: Baseline `SubprocessRunRecord` against official `libtpu==0.0.54`.
-        libtpu_rs: Candidate `SubprocessRunRecord` against `libtpu-rs==0.0.54`.
+        official: Baseline `SubprocessRunRecord` against official `libtpu==0.0.55`.
+        libtpu_rs: Candidate `SubprocessRunRecord` against `libtpu-rs==0.0.55`.
         loss_tolerance: Maximum allowed elementwise `|Δ loss|` across steps.
 
     Returns:
@@ -535,12 +535,12 @@ def run_multi_framework_differential(
     sysfs_accel_root: Path = Path("/sys/class/accel"),
     runner: SubprocessRunnerFn = _default_subprocess_runner,
 ) -> dict[str, object]:
-    """Runs official `libtpu==0.0.54` vs `libtpu-rs==0.0.54` across all requested frameworks.
+    """Runs official `libtpu==0.0.55` vs `libtpu-rs==0.0.55` across all requested frameworks.
 
     Args:
         repo_root: Path to `libtpu-rs` repository root.
         rs_lib: Filesystem path to built `libtpu-rs` `libtpu.so` / `libtpu.dylib`.
-        official_lib: Optional explicit path to official `libtpu==0.0.54` `libtpu.so`
+        official_lib: Optional explicit path to official `libtpu==0.0.55` `libtpu.so`
             (auto-discovered per framework venv when `None`).
         frameworks: Ordered sequence of frameworks to test consecutively.
         python_bins: Optional per-framework Python interpreter mapping.
@@ -549,7 +549,7 @@ def run_multi_framework_differential(
         hidden_dim: Even hidden dimension per showcase subprocess.
         llm_hidden_dim: Optional LLM-scale hidden dimension override (`4096`, `8192`, or `16384`).
         loss_tolerance: Maximum allowed `|Δ loss|` between official and `libtpu-rs`.
-        output_json: Optional output path for `framework_differential_0_0_54.json`.
+        output_json: Optional output path for `framework_differential_0_0_55.json`.
         sysfs_accel_root: Optional `/sys/class/accel` root for `is_device_owned` checks.
         runner: Injectable subprocess execution callable.
 
@@ -573,7 +573,7 @@ def run_multi_framework_differential(
         )
         off_rec = run_single_framework_pass(
             framework=fw,
-            label="official_0_0_54",
+            label="official_0_0_55",
             python_bin=py_exec,
             library_path=active_official,
             repo_root=repo_root,
@@ -585,7 +585,7 @@ def run_multi_framework_differential(
         )
         rs_rec = run_single_framework_pass(
             framework=fw,
-            label="libtpu_rs_0_0_54",
+            label="libtpu_rs_0_0_55",
             python_bin=py_exec,
             library_path=rs_lib,
             repo_root=repo_root,
@@ -599,8 +599,8 @@ def run_multi_framework_differential(
 
     overall_passed = bool(summaries) and all(item.parity_passed for item in summaries)
     report: dict[str, object] = {
-        "target_version": "0.0.54",
-        "pjrt_api_version": "0.119",
+        "target_version": "0.0.55",
+        "pjrt_api_version": "0.120",
         "rs_library_path": rs_lib,
         "frameworks_tested": list(frameworks),
         "effective_hidden_dim": effective_hidden_dim,
@@ -629,13 +629,13 @@ def main(
         `0` when all requested frameworks achieve numerical and ownership parity, else `1`.
     """
     parser = argparse.ArgumentParser(
-        description="Run live 3-framework differential validation (official 0.0.54 vs libtpu-rs)."
+        description="Run live 3-framework differential validation (official 0.0.55 vs libtpu-rs)."
     )
     parser.add_argument("--rs-lib", required=True, help="Path to libtpu-rs libtpu.so/dylib.")
     parser.add_argument(
         "--official-lib",
         default=None,
-        help="Optional explicit path to official libtpu==0.0.54 libtpu.so.",
+        help="Optional explicit path to official libtpu==0.0.55 libtpu.so.",
     )
     parser.add_argument(
         "--frameworks",
@@ -678,7 +678,7 @@ def main(
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("results/framework_differential_0_0_54.json"),
+        default=Path("results/framework_differential_0_0_55.json"),
         help="Output JSON report path.",
     )
     parser.add_argument(

@@ -1,0 +1,15 @@
+syntax = "proto2";
+package platforms_deepsea.jellyfish.xdb;
+import "net/proto2/proto/descriptor.proto";
+message LinkerFixupOptions {
+  enum FixupKind {
+    NO_REWRITE = 0;
+    HLO_STRING = 1;
+    HLO_INSTRUCTION_PROTO = 2;
+    HLO_MODULE_ID = 3;
+  }
+  optional .platforms_deepsea.jellyfish.xdb.LinkerFixupOptions.FixupKind fixup_kind = 1;
+}
+extend .proto2.FieldOptions {
+  optional .platforms_deepsea.jellyfish.xdb.LinkerFixupOptions linker_fixup = 525000295;
+}

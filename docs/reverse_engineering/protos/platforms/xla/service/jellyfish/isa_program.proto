@@ -47,6 +47,9 @@ enum MemorySpaceProto {
   SPARSE_CORE_TILE_SMEM = 18;
   VIEW = 19;
   SPARSE_CORE_TILE_SPMEM = 21;
+  SC_SPMEM = 22;
+  SC_SEQUENCER_IMEM = 23;
+  SC_TILE_IMEM = 24;
 }
 enum LoadableSegmentPayloadProto {
   PAYLOAD_NONE = 0;
@@ -136,6 +139,7 @@ message CallTargetInfo {
   int32 removed_delay_slots = 5;
   .platforms_deepsea.jellyfish.xdb.MemorySizes allocation_offset_adjustment_bytes = 7;
   string call_instruction_annotation = 8;
+  string call_site_hlo_name = 10;
 }
 message IsaProgramProto {
   reserved 5;

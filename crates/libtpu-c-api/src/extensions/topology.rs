@@ -1363,6 +1363,11 @@ pub unsafe extern "C" fn PJRT_TpuTopology_GetSliceConfigs(
     }
 }
 
+/// `libtpu==0.0.55` `TpuPlatformConfig` builder (`num_compute_nodes` tag `5` & `host_dimensions` tag `6`).
+///
+pub mod v055_platform_config;
+pub use self::v055_platform_config::build_default_tpu_platform_config_proto;
+
 /// Strongly-typed handler for [`PJRT_TpuTopology_GetDefaultPlatformConfig`].
 ///
 /// # Arguments
@@ -1376,8 +1381,10 @@ unsafe fn handle_tpu_topology_default_platform_config(
     args: &mut PJRT_TpuTopology_GetDefaultPlatformConfig_Args,
 ) {
     // SAFETY: `args.topology` is null, a small sentinel, or a valid `PJRT_TopologyDescription*`.
-    let tpu_gen = unsafe { resolve_topology_spec(args.topology) }
-        .map_or_else(|| global_init_config().generation, |spec| spec.generation);
+    let spec_opt = unsafe { resolve_topology_spec(args.topology) };
+    let tpu_gen = spec_opt.map_or_else(|| global_init_config().generation, |spec| spec.generation);
+    let platform_pb = build_default_tpu_platform_config_proto(spec_opt);
+    let _ = platform_pb.num_compute_nodes;
     args.platform_config = usize::try_from(tpu_gen as i32).unwrap_or(5);
 }
 

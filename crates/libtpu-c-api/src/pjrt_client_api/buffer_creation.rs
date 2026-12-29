@@ -181,54 +181,101 @@ fn is_compact_row_major_strides(
     true
 }
 
-/// Validates non-negative `byte_strides` and checks `max_end <= isize::MAX` for strided H2D gathers.
+/// Builds a validated `0.0.55` `xla.StridedGatherProto` + [`libtpu_core::types::StridedGatherSpec`]
+/// plan for non-compact / signed-stride [`PJRT_Client_BufferFromHostBuffer`] transfers.
+///
+/// Supports negative `byte_strides` (where `data_ptr` points into the interior of the host allocation)
+/// as well as positive non-contiguous strides, returning `(window_base_ptr, StridedGatherSpec)`.
 ///
 /// # Arguments
 ///
+/// * `data_ptr` - Caller-supplied pointer to logical element `(0, 0, ...)`.
 /// * `dims_slice` - Logical tensor dimension extents.
 /// * `strides_slice` - Raw signed per-axis byte strides.
 /// * `elem_bytes` - Byte width of a single element (`>= 1`).
-fn validate_strided_host_bounds(
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::StridedGatherPlanInvalid`] on signed/unsigned stride overflow or
+/// base-pointer address underflow.
+fn plan_strided_host_gather_proto(
+    data_ptr: *const u8,
     dims_slice: &[i64],
     strides_slice: &[i64],
     elem_bytes: usize,
-) -> Result<Vec<usize>, LibTpuError> {
-    let mut validated_strides = Vec::with_capacity(strides_slice.len());
+) -> Result<(*const u8, libtpu_core::types::StridedGatherSpec), LibTpuError> {
+    use libtpu_core::proto::StridedGatherProtoExt as _;
+    let element_width_u64 = elem_bytes as u64;
+    let signed_elem_width = i64::try_from(elem_bytes).unwrap_or(1);
+    let fail = |reason: String| -> LibTpuError {
+        LibTpuError::strided_gather_plan_invalid(
+            element_width_u64,
+            0,
+            0,
+            dims_slice.to_vec(),
+            strides_slice.to_vec(),
+            0,
+            reason,
+        )
+    };
+    let mut normalized_strides = Vec::with_capacity(strides_slice.len());
+    let mut min_delta: i64 = 0;
+    let mut max_delta: i64 = 0;
     for (&dim, &stride) in dims_slice.iter().zip(strides_slice.iter()) {
         if dim <= 1 {
-            validated_strides.push(0_usize);
+            normalized_strides.push(0_i64);
         } else {
-            let stride_usize =
-                usize::try_from(stride).map_err(|_| LibTpuError::InvalidArgument {
-                    parameter: "byte_strides",
-                    reason: String::from(
-                        "Negative byte strides are not supported in PJRT_Client_BufferFromHostBuffer",
-                    ),
+            let steps = dim - 1;
+            let span = steps
+                .checked_mul(stride)
+                .ok_or_else(|| fail(String::from("Strided host buffer byte offset overflow")))?;
+            if span < 0 {
+                min_delta = min_delta.checked_add(span).ok_or_else(|| {
+                    fail(String::from(
+                        "Negative strided host buffer offset underflow",
+                    ))
                 })?;
-            validated_strides.push(stride_usize);
+            } else {
+                max_delta = max_delta.checked_add(span).ok_or_else(|| {
+                    fail(String::from("Positive strided host buffer offset overflow"))
+                })?;
+            }
+            normalized_strides.push(stride);
         }
     }
-    let mut max_end = elem_bytes;
-    for (&dim, &stride_usize) in dims_slice.iter().zip(validated_strides.iter()) {
-        let max_coord = usize::try_from(dim.saturating_sub(1)).unwrap_or(0);
-        max_end = max_end.saturating_add(max_coord.saturating_mul(stride_usize));
+    let back_i64 = min_delta
+        .checked_neg()
+        .ok_or_else(|| fail(String::from("Negative stride back-offset overflow")))?;
+    let back_usize = usize::try_from(back_i64).unwrap_or(0);
+    if back_usize > 0 && (data_ptr as usize) < back_usize {
+        return Err(fail(String::from(
+            "Negative byte stride underflows host data pointer address",
+        )));
     }
-    if isize::try_from(max_end).is_err() {
-        return Err(LibTpuError::InvalidArgument {
-            parameter: "byte_strides",
-            reason: String::from("Strided host buffer byte offset overflow"),
-        });
-    }
-    Ok(validated_strides)
+    let total_span_i64 = max_delta
+        .checked_add(back_i64)
+        .and_then(|s| s.checked_add(signed_elem_width))
+        .ok_or_else(|| fail(String::from("Strided host buffer span overflow")))?;
+    let total_span_usize = usize::try_from(total_span_i64).unwrap_or(0);
+    let proto = libtpu_core::proto::StridedGatherProto {
+        element_size: signed_elem_width,
+        counts: dims_slice.to_vec(),
+        src_byte_offset: back_i64,
+        src_byte_size: total_span_i64,
+        src_byte_strides: normalized_strides,
+    };
+    let spec = proto.to_validated_gather_spec(total_span_usize)?;
+    let window_base = data_ptr.wrapping_sub(back_usize);
+    Ok((window_base, spec))
 }
 
 /// Resolves host buffer bytes for [`PJRT_Client_BufferFromHostBuffer`], gathering non-contiguous strided views (`byte_strides`, e.g.
 ///
-/// `PyTorch` `TorchTPU` transposed or sliced views) into dense row-major storage while taking a zero-allocation borrowed slice for contiguous inputs.
+/// `PyTorch` `TorchTPU` or `NumPy`/`JAX` transposed, sliced, or negative-stride views) into dense row-major storage via `0.0.55` `xla.StridedGatherProto` / [`libtpu_core::types::StridedGatherSpec`] while taking a zero-allocation borrowed slice for contiguous inputs.
 ///
 /// # Arguments
 ///
-/// * `data_ptr` - Base pointer to host element storage.
+/// * `data_ptr` - Base pointer to host element storage (may point into the interior when `byte_strides` has negative entries).
 /// * `elem_type` - [`ElementType`] of the buffer.
 /// * `dims_slice` - Validated non-negative tensor dimensions.
 /// * `byte_len` - Dense unpadded byte size of the target shape.
@@ -238,7 +285,7 @@ fn validate_strided_host_bounds(
 /// # Errors
 ///
 /// Returns [`LibTpuError::InvalidArgument`] if `num_byte_strides` does not match `dims_slice.len()`
-/// or if a non-trivial axis (`dim > 1`) specifies a negative byte stride or overflowing byte offset.
+/// or [`LibTpuError::StridedGatherPlanInvalid`] if a stride overflows or underflows the host pointer.
 ///
 /// # Safety
 ///
@@ -288,6 +335,8 @@ unsafe fn resolve_host_buffer_bytes<'a>(
     // SAFETY: `byte_strides_ptr` points to `num_byte_strides` `i64` strides.
     let strides_slice = unsafe { std::slice::from_raw_parts(byte_strides_ptr, num_byte_strides) };
     if elem_bits % 8 != 0 {
+        // Sub-byte packed elements (`F4E2M1FN`, `Int4`, `U4`, `Int2`, `U2`): reject negative or overflowing strides.
+        let _ = plan_strided_host_gather_proto(data_ptr, dims_slice, strides_slice, 1)?;
         // SAFETY: Sub-byte packed buffer of `byte_len` bytes.
         return Ok(std::borrow::Cow::Borrowed(unsafe {
             std::slice::from_raw_parts(data_ptr, byte_len)
@@ -300,45 +349,32 @@ unsafe fn resolve_host_buffer_bytes<'a>(
             std::slice::from_raw_parts(data_ptr, byte_len)
         }));
     }
-    let validated_strides = validate_strided_host_bounds(dims_slice, strides_slice, elem_bytes)?;
-    let mut gathered = vec![0_u8; byte_len];
-    if let ([rows_i64, cols_i64], [row_stride, col_stride]) =
-        (dims_slice, validated_strides.as_slice())
+    let (window_base, spec) =
+        plan_strided_host_gather_proto(data_ptr, dims_slice, strides_slice, elem_bytes)?;
+    if spec.src_byte_offset == 0
+        && let ([rows, cols], [row_stride_isize, col_stride_isize]) =
+            (spec.counts.as_slice(), spec.src_byte_strides.as_slice())
     {
-        let rows = usize::try_from(*rows_i64).unwrap_or(0);
-        let cols = usize::try_from(*cols_i64).unwrap_or(0);
-        // SAFETY: `max_end <= isize::MAX` was validated upfront for `(rows, cols, row_stride, col_stride)`.
+        let row_stride = usize::try_from(*row_stride_isize).unwrap_or(0);
+        let col_stride = usize::try_from(*col_stride_isize).unwrap_or(0);
+        let mut gathered = vec![0_u8; byte_len];
+        // SAFETY: `spec.src_byte_size <= isize::MAX` was validated upfront for `(rows, cols, row_stride, col_stride)`.
         unsafe {
             gather_strided_2d_fast(
                 data_ptr,
-                rows,
-                cols,
-                *row_stride,
-                *col_stride,
+                *rows,
+                *cols,
+                row_stride,
+                col_stride,
                 elem_bytes,
                 &mut gathered,
             );
         }
         return Ok(std::borrow::Cow::Owned(gathered));
     }
-    let mut coords = vec![0_i64; dims_slice.len()];
-    for dst_chunk in gathered.chunks_exact_mut(elem_bytes) {
-        let mut src_offset = 0_usize;
-        for (&coord, &stride_usize) in coords.iter().zip(validated_strides.iter()) {
-            let coord_usize = usize::try_from(coord).unwrap_or(0);
-            src_offset = src_offset.saturating_add(coord_usize.saturating_mul(stride_usize));
-        }
-        // SAFETY: `src_offset + elem_bytes <= isize::MAX` was verified upfront and addresses the caller's strided host tensor.
-        let src_chunk = unsafe { std::slice::from_raw_parts(data_ptr.add(src_offset), elem_bytes) };
-        dst_chunk.copy_from_slice(src_chunk);
-        for (coord_ref, &dim) in coords.iter_mut().rev().zip(dims_slice.iter().rev()) {
-            *coord_ref += 1;
-            if *coord_ref < dim {
-                break;
-            }
-            *coord_ref = 0;
-        }
-    }
+    // SAFETY: Caller's strided host buffer spans `[window_base, window_base + spec.src_byte_size)`.
+    let host_window = unsafe { std::slice::from_raw_parts(window_base, spec.src_byte_size) };
+    let gathered = spec.gather_into_contiguous(host_window)?;
     Ok(std::borrow::Cow::Owned(gathered))
 }
 
@@ -1035,7 +1071,7 @@ mod tests {
             )?;
             assert_eq!(out_u8.len(), 6);
 
-            // 5. 3D non-compact strided gather (falls through 2D fast path to N-D `coords` gather)
+            // 5. 3D non-compact strided gather (routes through `StridedGatherSpec::gather_into_contiguous`)
             let dims_3d = [2_i64, 2_i64, 2_i64];
             let strides_3d = [4_i64, 8_i64, 16_i64];
             let out_3d = resolve_host_buffer_bytes(
@@ -1047,6 +1083,57 @@ mod tests {
                 3,
             )?;
             assert_eq!(out_3d.len(), 32);
+
+            // 6. Negative-stride 2D gather (`data_ptr` pointing to interior element `[0, 0]` at `+16`)
+            let neg_src: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+            let neg_dims = [2_i64, 2_i64];
+            let neg_strides_2d = [-8_i64, 4_i64];
+            let out_neg = resolve_host_buffer_bytes(
+                neg_src.as_ptr().add(2).cast::<u8>(),
+                ElementType::F32,
+                &neg_dims,
+                16,
+                neg_strides_2d.as_ptr(),
+                2,
+            )?;
+            let expected_neg: Vec<u8> = [3.0_f32, 4.0, 1.0, 2.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            assert_eq!(out_neg.as_ref(), expected_neg.as_slice());
+
+            // 7. Negative stride underflowing low synthetic pointer & overflowing i64::MIN / i64::MAX
+            let low_ptr = std::ptr::without_provenance::<u8>(4);
+            assert!(matches!(
+                plan_strided_host_gather_proto(low_ptr, &neg_dims, &neg_strides_2d, 4),
+                Err(LibTpuError::StridedGatherPlanInvalid(_))
+            ));
+            assert!(matches!(
+                plan_strided_host_gather_proto(arena.as_ptr(), &[3_i64], &[i64::MIN], 4),
+                Err(LibTpuError::StridedGatherPlanInvalid(_))
+            ));
+            assert!(matches!(
+                plan_strided_host_gather_proto(
+                    arena.as_ptr(),
+                    &[2_i64, 2_i64],
+                    &[-i64::MAX, -i64::MAX],
+                    4
+                ),
+                Err(LibTpuError::StridedGatherPlanInvalid(_))
+            ));
+            assert!(matches!(
+                plan_strided_host_gather_proto(
+                    arena.as_ptr(),
+                    &[2_i64, 2_i64],
+                    &[i64::MAX, i64::MAX],
+                    4
+                ),
+                Err(LibTpuError::StridedGatherPlanInvalid(_))
+            ));
+            assert!(matches!(
+                plan_strided_host_gather_proto(arena.as_ptr(), &[2_i64], &[i64::MAX], 4),
+                Err(LibTpuError::StridedGatherPlanInvalid(_))
+            ));
         }
 
         // Phase 2 §5.2 `ingest_async_h2d_file_slice_p2p` null + valid file slice ingestion

@@ -8,8 +8,8 @@ ratcheted line-count ceiling while enforcing:
    (supporting both stable `+simd128` and nightly `-Z build-std` `+atomics,+bulk-memory`).
 3. `wasm32-wasip1` and `wasm32-wasip2` (`+simd128`) strict `cargo clippy -- -D warnings` across
    `libtpu-core` and `libtpu-c-api`.
-4. Release `libtpu_web.wasm` Brotli-11 compression verification enforcing `<= 6.0 MiB`
-   (`6,291,456` bytes) while retaining all `741` `.proto` descriptors and `194,929` CSR entries.
+4. Release `libtpu_web.wasm` Brotli-11 compression verification enforcing `<= 5.5 MiB`
+   (`5,767,168` bytes) while retaining all `745` `.proto` descriptors and `194,929` CSR entries.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
-MAX_WASM_BROTLI_BYTES: Final[int] = 6 * 1024 * 1024
+MAX_WASM_BROTLI_BYTES: Final[int] = int(5.5 * 1024 * 1024)
 WASM_SIMD128_RUSTFLAGS: Final[str] = "-C target-feature=+simd128"
 WASM_THREADS_ATOMICS_RUSTFLAGS: Final[str] = (
     "-C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals"
@@ -91,7 +91,7 @@ def verify_wasm_brotli_budget(
 
     Args:
         wasm_path: Path to the compiled release `libtpu_web.wasm` binary.
-        max_brotli_bytes: Maximum allowed Brotli-11 byte size (defaults to `6.0 MiB`).
+        max_brotli_bytes: Maximum allowed Brotli-11 byte size (defaults to `5.5 MiB`).
         compressor: Optional injectable Brotli compression function for deterministic testing.
 
     Returns:
@@ -295,7 +295,7 @@ def run_pre_commit_wasm_gates(
     compressor: WasmBrotliCompressor | None = None,
     target_probe: WasmTargetProbe | None = None,
 ) -> tuple[int, int]:
-    """Executes all `wasm32` `clippy` gates and verifies `libtpu_web.wasm.br <= 6.0 MiB`.
+    """Executes all `wasm32` `clippy` gates and verifies `libtpu_web.wasm.br <= 5.5 MiB`.
 
     Args:
         repo_root: Workspace root directory.
@@ -352,6 +352,6 @@ def run_pre_commit_wasm_gates(
     br_mib = br_len / (1024.0 * 1024.0)
     print(
         f"==> [wasm-size] Verified libtpu_web.wasm ({raw_mib:.2f} MiB raw) -> "
-        f"libtpu_web.wasm.br ({br_mib:.2f} MiB <= 6.00 MiB budget)."
+        f"libtpu_web.wasm.br ({br_mib:.2f} MiB <= 5.50 MiB budget)."
     )
     return raw_len, br_len

@@ -461,7 +461,7 @@ set "ER_INSTANCE=!_DM_BASE_VM!"
 exit /b !_DM_RC!
 
 :: ## do_setup_frameworks_remote
-:: Provisions isolated JAX (0.12.1), TorchTPU (2.15.0 + 0.3.0), and TensorFlow (2.22.0) virtualenvs with official libtpu==0.0.54 on the Cloud TPU VM.
+:: Provisions isolated JAX (0.12.2), TorchTPU (2.15.0 + 0.3.0), and TensorFlow (2.22.1/2.22.0) virtualenvs with official libtpu==0.0.55 on the Cloud TPU VM.
 :do_setup_frameworks_remote
 set "_SF_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && ./scripts/experiment_runner.sh setup-frameworks-remote --local --remote-root=!ER_REMOTE_ROOT!"
 gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!_SF_CMD!" > "!ER_HOST_LOG_DIR!\streams\setup_frameworks_remote.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\setup_frameworks_remote.stderr.log"
@@ -470,7 +470,7 @@ type "!ER_HOST_LOG_DIR!\streams\setup_frameworks_remote.stdout.log"
 exit /b !_sf_rc!
 
 :: ## do_run_examples
-:: Executes jax_tpu_showcase.py, tensorflow_tpu_showcase.py, torchtpu_showcase.py, multi_framework_dlpack_interop.py, and pjrt_v0119_showcase on the Cloud TPU VM.
+:: Executes jax_tpu_showcase.py, tensorflow_tpu_showcase.py, torchtpu_showcase.py, multi_framework_dlpack_interop.py, and pjrt_v0120_showcase on the Cloud TPU VM.
 :do_run_examples
 set "_RE_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && ./scripts/experiment_runner.sh run-examples --local --remote-root=!ER_REMOTE_ROOT!"
 gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!_RE_CMD!" > "!ER_HOST_LOG_DIR!\streams\run_examples.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\run_examples.stderr.log"
@@ -480,7 +480,7 @@ call :do_sync_from
 exit /b !_re_rc!
 
 :: ## do_diff_frameworks
-:: Executes scripts/live_framework_differential.py and scripts/live_jax_differential.py comparing official libtpu==0.0.54 vs libtpu-rs==0.0.54 and syncs results.
+:: Executes scripts/live_framework_differential.py and scripts/live_jax_differential.py comparing official libtpu==0.0.55 vs libtpu-rs==0.0.55 and syncs results.
 :do_diff_frameworks
 set "_DF_EXTRA=--warm-runs=!ER_WARM_RUNS!"
 set "_DF_LLM_SWEEP="
@@ -488,7 +488,7 @@ if "!ER_INCLUDE_LLM_SCALE!"=="1" (
     set "_DF_EXTRA=!_DF_EXTRA! --include-llm-scale"
     set "_DF_LLM_SWEEP= && for _hdim in 4096 8192 16384; do PYTHONPATH=.:python !ER_REMOTE_ROOT!/.venv-jax/bin/python scripts/live_framework_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --frameworks jax,tensorflow,torchtpu --steps 2 --batch-size 4 --llm-hidden-dim ${_hdim} --jax-python !ER_REMOTE_ROOT!/.venv-jax/bin/python --tensorflow-python !ER_REMOTE_ROOT!/.venv-tf/bin/python --torchtpu-python !ER_REMOTE_ROOT!/.venv-torchtpu/bin/python --output !ER_REMOTE_ROOT!/results/framework_differential_llm_${_hdim}.json || exit 1; done"
 )
-set "_DF_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && PYTHONPATH=.:python !ER_REMOTE_ROOT!/.venv-jax/bin/python scripts/live_framework_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --frameworks jax,tensorflow,torchtpu --jax-python !ER_REMOTE_ROOT!/.venv-jax/bin/python --tensorflow-python !ER_REMOTE_ROOT!/.venv-tf/bin/python --torchtpu-python !ER_REMOTE_ROOT!/.venv-torchtpu/bin/python --output !ER_REMOTE_ROOT!/results/framework_differential_0_0_54.json && PYTHONPATH=.:python !ER_REMOTE_ROOT!/.venv-jax/bin/python scripts/live_jax_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --rounds 2 !_DF_EXTRA! --python !ER_REMOTE_ROOT!/.venv-jax/bin/python --output !ER_REMOTE_ROOT!/results/jax_differential_report.json!_DF_LLM_SWEEP!"
+set "_DF_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && PYTHONPATH=.:python !ER_REMOTE_ROOT!/.venv-jax/bin/python scripts/live_framework_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --frameworks jax,tensorflow,torchtpu --jax-python !ER_REMOTE_ROOT!/.venv-jax/bin/python --tensorflow-python !ER_REMOTE_ROOT!/.venv-tf/bin/python --torchtpu-python !ER_REMOTE_ROOT!/.venv-torchtpu/bin/python --output !ER_REMOTE_ROOT!/results/framework_differential_0_0_55.json && PYTHONPATH=.:python !ER_REMOTE_ROOT!/.venv-jax/bin/python scripts/live_jax_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --rounds 2 !_DF_EXTRA! --python !ER_REMOTE_ROOT!/.venv-jax/bin/python --output !ER_REMOTE_ROOT!/results/jax_differential_report.json!_DF_LLM_SWEEP!"
 gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!_DF_CMD!" > "!ER_HOST_LOG_DIR!\streams\diff_frameworks.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\diff_frameworks.stderr.log"
 set "_df_rc=!errorlevel!"
 type "!ER_HOST_LOG_DIR!\streams\diff_frameworks.stdout.log"

@@ -697,6 +697,33 @@ impl PjrtCoreClient {
         )
     }
 
+    /// Gathers non-compact / signed-stride host elements via `0.0.55` [`crate::proto::StridedGatherProto`]
+    /// into dense major-to-minor storage and allocates a [`PjrtCoreBuffer`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device.
+    /// * `shape` - Validated logical destination tensor shape.
+    /// * `host_allocation` - Backing host memory slice spanning `0..gather_proto.src_byte_size`.
+    /// * `gather_proto` - `xla.StridedGatherProto` specifying `element_size`, `counts`, `src_byte_offset`, `src_byte_size`, and `src_byte_strides`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::StridedGatherPlanInvalid`] if `gather_proto` fails bounds or overflow validation,
+    /// or [`LibTpuError`] if device allocation/upload fails.
+    pub fn buffer_from_host_strided_gather(
+        &self,
+        device_id: DeviceId,
+        shape: Shape,
+        host_allocation: &[u8],
+        gather_proto: &crate::proto::StridedGatherProto,
+    ) -> LibTpuResult<PjrtCoreBuffer> {
+        use crate::proto::StridedGatherProtoExt as _;
+        let spec = gather_proto.to_validated_gather_spec(host_allocation.len())?;
+        let gathered = spec.gather_into_contiguous(host_allocation)?;
+        self.buffer_from_host(device_id, shape, &gathered)
+    }
+
     /// Creates a [`PjrtCoreBuffer`] from `host_data` honoring `PJRT_HostBufferSemantics`
     /// (`ZeroCopyBorrowed`, `ParallelHugepagePinned`, or `BounceSlabStaged`).
     ///

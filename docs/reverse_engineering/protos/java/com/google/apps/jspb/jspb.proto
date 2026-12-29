@@ -1,6 +1,6 @@
 syntax = "proto2";
 package jspb;
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 enum JsType {
   INT52 = 0;
   NUMBER = 1;

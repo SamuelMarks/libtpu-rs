@@ -13,6 +13,8 @@ message TransferInfo {
   reserved 7;
   message Transfer {
     reserved 4;
+    reserved 6;
+    reserved 8;
     message Peer {
       string key = 1;
       .xla.megascale.runtime.Endpoint destination = 2;

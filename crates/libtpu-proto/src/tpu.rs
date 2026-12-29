@@ -38,7 +38,8 @@ pub use super::descriptor::generated_prost_schemas::platforms_deepsea::jellyfish
 };
 pub use super::descriptor::generated_prost_schemas::platforms_deepsea::jellyfish::xdb::{
     AllocationMetadata as XdbAllocationMetadataProto, CompilerMetadata as CompilerMetadataProto,
-    SymbolTable as CompilerSymbolTableProto,
+    LinkerFixupOptions as LinkerFixupOptionsProto, SymbolTable as CompilerSymbolTableProto,
+    linker_fixup_options,
 };
 pub use super::descriptor::generated_prost_schemas::tensorflow::tf2xla::{
     Config as Tf2XlaConfigProto, Feed as Tf2XlaFeedProto, Fetch as Tf2XlaFetchProto,
@@ -110,11 +111,13 @@ pub use super::descriptor::generated_prost_schemas::xla::jellyfish::{
     TpuCompilationEnvironment as TpuCompilationEnvironmentProto, auto_proto, llo_pacchetto_trace,
 };
 pub use super::descriptor::generated_prost_schemas::xla::tools::stepwatch::{
+    Distribution as StepwatchDistributionProto,
     MetricWindowDelta as StepwatchMetricWindowDeltaProto,
     ReportStepWatchRequest as ReportStepwatchRequestProto,
     ReportStepWatchResponse as ReportStepwatchResponseProto,
     StepWatchConfig as StepwatchConfigProto, StepWatchCulprit as StepwatchCulpritProto,
-    StepWatchDiagnosis as StepwatchDiagnosisProto, step_watch_config,
+    StepWatchDiagnosis as StepwatchDiagnosisProto, distribution as stepwatch_distribution,
+    metric_window_delta as stepwatch_metric_window_delta, step_watch_config,
 };
 pub use super::descriptor::generated_prost_schemas::xla::memory_space_assignment::{
     ExpandedScopedAlternateMemoryMode, HloOperandFilter as MsaHloOperandFilterProto,
@@ -182,7 +185,7 @@ pub struct JellyfishCompilationEnvFieldSpec {
 }
 
 /// Validated table of core `xla.jellyfish.TpuCompilationEnvironment` and runtime CLI flags.
-pub static JELLYFISH_COMPILATION_ENV_FIELD_SPECS: [JellyfishCompilationEnvFieldSpec; 26] = [
+pub static JELLYFISH_COMPILATION_ENV_FIELD_SPECS: [JellyfishCompilationEnvFieldSpec; 33] = [
     JellyfishCompilationEnvFieldSpec {
         tag: 2,
         name: "xla_tpu_sdc_checker_instrument_megacore_fusion",
@@ -338,6 +341,48 @@ pub static JELLYFISH_COMPILATION_ENV_FIELD_SPECS: [JellyfishCompilationEnvFieldS
         name: "xla_tpu_num_sparse_cores_for_copy_offloading",
         wire_type: "auto_u32",
         default_value: "0",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1391,
+        name: "xla_sc_use_agentic_copy_cost_model",
+        wire_type: "auto_bool",
+        default_value: "false",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1393,
+        name: "xla_tpu_enable_partial_group_all_reduce_scatter_fusion",
+        wire_type: "auto_bool",
+        default_value: "true",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1394,
+        name: "xla_sc_allow_id_dropping",
+        wire_type: "auto_bool",
+        default_value: "false",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1397,
+        name: "xla_tpu_buffer_assignment_non_sequential_algorithm",
+        wire_type: "auto_enum",
+        default_value: "DEFAULT",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1398,
+        name: "xla_tpu_enable_fp8xn_rewrite",
+        wire_type: "auto_bool",
+        default_value: "true",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1399,
+        name: "xla_tpu_llo_linter_track_strided_dmas",
+        wire_type: "auto_bool",
+        default_value: "true",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1402,
+        name: "xla_tpu_lhs_respect_sc_hbm_temporaries",
+        wire_type: "auto_bool",
+        default_value: "true",
     },
 ];
 
@@ -536,7 +581,17 @@ impl TpuCompilationEnvironmentProtoExt for TpuCompilationEnvironmentProto {
                                         Value::Bool(v) => v.to_string(),
                                         Value::I64(v) => v.to_string(),
                                         Value::U64(v) => v.to_string(),
-                                        Value::I32(v) => v.to_string(),
+                                        Value::EnumNumber(v)
+                                            if af.name()
+                                                == "assignment_algorithm_for_computations_without_ordering" =>
+                                        {
+                                            String::from(if *v == 1 {
+                                                "FAST_MERGE"
+                                            } else {
+                                                "SPATIAL"
+                                            })
+                                        }
+                                        Value::I32(v) | Value::EnumNumber(v) => v.to_string(),
                                         Value::U32(v) => v.to_string(),
                                         Value::F64(v) => v.to_string(),
                                         Value::F32(v) => v.to_string(),
@@ -626,18 +681,33 @@ impl TpuCompilationEnvironmentProtoExt for TpuCompilationEnvironmentProto {
                     {
                         let mut auto_msg = DynamicMessage::new(sub_desc.clone());
                         let trimmed = raw_value.trim();
-                        let (target_name, target_val) = if matches!(trimmed, "true" | "false") {
-                            ("b", Value::Bool(trimmed == "true"))
+                        let is_auto_bool = Self::lookup_jellyfish_field_spec(clean)
+                            .is_some_and(|s| s.wire_type == "auto_bool");
+                        let target_opt = if trimmed.eq_ignore_ascii_case("auto") {
+                            None
+                        } else if matches!(trimmed, "true" | "false")
+                            || (is_auto_bool && matches!(trimmed, "1" | "0"))
+                        {
+                            Some(("b", Value::Bool(matches!(trimmed, "true" | "1"))))
+                        } else if clean == "xla_tpu_buffer_assignment_non_sequential_algorithm"
+                            && matches!(trimmed, "SPATIAL" | "FAST_MERGE")
+                        {
+                            Some((
+                                "assignment_algorithm_for_computations_without_ordering",
+                                Value::EnumNumber(i32::from(trimmed == "FAST_MERGE")),
+                            ))
                         } else if let Ok(iv) = trimmed.parse::<i64>() {
-                            ("i64", Value::I64(iv))
+                            Some(("i64", Value::I64(iv)))
                         } else if let Ok(dv) = trimmed.parse::<f64>() {
-                            ("d", Value::F64(dv))
+                            Some(("d", Value::F64(dv)))
                         } else {
-                            ("s", Value::String(String::from(trimmed)))
+                            Some(("s", Value::String(String::from(trimmed))))
                         };
-                        for af in sub_desc.fields() {
-                            if af.name() == target_name {
-                                auto_msg.set_field(&af, target_val.clone());
+                        if let Some((target_name, target_val)) = target_opt {
+                            for af in sub_desc.fields() {
+                                if af.name() == target_name {
+                                    auto_msg.set_field(&af, target_val.clone());
+                                }
                             }
                         }
                         Some(Value::Message(auto_msg))

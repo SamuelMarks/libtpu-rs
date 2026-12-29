@@ -1,0 +1,7 @@
+syntax = "proto3";
+package xla.gpu;
+enum SymmetricMemoryTypeProto {
+  SYMMETRIC_MEMORY_TYPE_NONE = 0;
+  SYMMETRIC_MEMORY_TYPE_LOAD_STORE_ACCESSIBLE = 1;
+  SYMMETRIC_MEMORY_TYPE_XLA_RENDEZVOUS = 2;
+}

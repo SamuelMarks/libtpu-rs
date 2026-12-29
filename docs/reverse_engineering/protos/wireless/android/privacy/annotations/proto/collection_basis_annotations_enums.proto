@@ -403,6 +403,7 @@ enum CollectionBasis {
   CB_AGENTIC_PASSWORD_SIGN_IN = 88;
   CB_PRESENCE_SENSING = 89;
   CB_DIGITAL_WELLBEING_FLIP_TO_SHHH = 90;
+  CB_FAST_SWITCH_SYNC = 91;
 }
 enum EligibleUseCase {
   EC_NONE = 0;

@@ -224,14 +224,14 @@ pub const fn build_code_segment_region_proto(
     }
 }
 
-/// Packages a [`CompiledProgram`] into a wire-exact [`TpuExecutableProto`] (`base_abi_version = 167`)
+/// Packages a [`CompiledProgram`] into a wire-exact [`TpuExecutableProto`] (`base_abi_version = 168`)
 /// paired with its [`LloDebugProto`] source map (§10.1).
 ///
 /// Populates:
 /// - `TpuMemorySegmentSetProto` across `IMEM` (`CODE`), `CMEM` (`DATA`), `HBM` (`NOBITS`), and `SPMEM` (`NOBITS`)
 ///   with configurable [`TpuCompressionTypeProto`] (`None` or `Zstd`).
 /// - `TpuSequencerProgramProto` with the generation-exact `DeepSea` `TensorCoreProgram` `entry_point`.
-/// - `TpuCoreProgramAbiProto` (`base_abi_version = 167`, `DEEPSEA_COMPILER_HASH_0_0_54`, `host_command_abi_versions`).
+/// - `TpuCoreProgramAbiProto` (`base_abi_version = 168`, `DEEPSEA_COMPILER_HASH_0_0_55`, `host_command_abi_versions`).
 /// - Optional `sparse_core_program` (`SCS` + `TAC` + `TEC` or `BarnaCore`) when sparse ops are present.
 /// - `TargetArgumentsProto`, `HloModuleProtoWithConfig`, `HostTransferProto` / `HostExecutionProto`, and `CompilerMetadata`.
 ///
@@ -275,9 +275,9 @@ pub fn build_wire_exact_tpu_executable_proto(
     let fp_bytes = riegeli_highwayhash64(&combined_init).to_le_bytes().to_vec();
 
     let mut abi: TpuCoreProgramAbiProto = build_tpu_core_program_abi_proto(generation);
-    abi.base_abi_version = TPU_RUNTIME_BASE_ABI_VERSION_0_0_54;
-    abi.required_compiler_hash = String::from(DEEPSEA_COMPILER_HASH_0_0_54);
-    abi.host_command_abi_versions = default_host_command_abi_versions_0_0_54();
+    abi.base_abi_version = TPU_RUNTIME_BASE_ABI_VERSION_0_0_55;
+    abi.required_compiler_hash = String::from(DEEPSEA_COMPILER_HASH_0_0_55);
+    abi.host_command_abi_versions = default_host_command_abi_versions_0_0_55();
 
     let entry_point = match ds_env {
         DeepseaProgramEnvelope::Jellyfish(p) | DeepseaProgramEnvelope::Dragonfish(p) => {
@@ -353,7 +353,7 @@ pub fn build_wire_exact_tpu_executable_proto(
         abi: Some(abi),
         platform_type: TpuPlatformTypeProto::TpuPlatformTypeHardware as i32,
         fingerprint: fp_bytes,
-        compilation_id: 0x0054_0167,
+        compilation_id: 0x0055_0168,
         memory_segments,
         concurrent_program_hbm_stack_size: 65_536,
         has_concurrent_program: false,
@@ -467,7 +467,7 @@ pub fn serialize_wire_exact_riegeli_executable(
 
 /// Deserializes a [`TpuExecutableProto`] from an optional 16-byte `IFRT` header, a Riegeli-framed container, or raw protobuf wire bytes,
 ///
-/// validating `TpuCoreProgramAbiProto.base_abi_version == 167`.
+/// validating `TpuCoreProgramAbiProto.base_abi_version` (`166..=168`).
 ///
 /// # Arguments
 ///
@@ -519,7 +519,7 @@ pub fn deserialize_wire_exact_tpu_executable(payload: &[u8]) -> LibTpuResult<Tpu
     };
     if let Some(abi) = &cp.abi
         && abi.base_abi_version != 0
-        && abi.base_abi_version != TPU_RUNTIME_BASE_ABI_VERSION_0_0_54
+        && !crate::types::TpuRuntimeBaseAbiVersion(abi.base_abi_version).is_backward_compatible()
     {
         return Err(LibTpuError::executable_relocation_segment_error(
             String::from("ABI"),
@@ -527,7 +527,7 @@ pub fn deserialize_wire_exact_tpu_executable(payload: &[u8]) -> LibTpuResult<Tpu
             0,
             0,
             format!(
-                "Incompatible TpuCoreProgramAbiProto.base_abi_version {} (expected 167)",
+                "Incompatible TpuCoreProgramAbiProto.base_abi_version {} (expected 166..=168)",
                 abi.base_abi_version
             ),
         ));

@@ -20,6 +20,7 @@ pub mod ids;
 pub mod provenance;
 pub mod shape;
 pub mod silicon;
+pub mod v055;
 pub mod web_wgsl;
 
 pub use self::address::{
@@ -123,6 +124,11 @@ pub use self::silicon::{
     PhysicalHbmOffset, PufferfishBundleBytes, ReservedHbmWordOffset, VIPERFISH_BUNDLE_SIZE_BYTES,
     VfioContainerFd, VfioDeviceFd, VfioGroupFd, VfioPciRegionKind, VfioRegionIndex,
     ViperfishBundleBytes,
+};
+pub use self::v055::{
+    DeepSeaCompilerHash, DmaLocalityScope, LinkerFixupKind, MosaicDialectVersion,
+    StepwatchAttributedCause, StridedGatherSpec, TpuPlatformHostDimensions,
+    TpuRuntimeBaseAbiVersion,
 };
 pub use self::web_wgsl::{
     BASELINE_WGSL_WORKGROUP_VMEM_BYTES, MAX_WASM_WORKER_THREADS, MAX_WGSL_WORKGROUP_INVOCATIONS,

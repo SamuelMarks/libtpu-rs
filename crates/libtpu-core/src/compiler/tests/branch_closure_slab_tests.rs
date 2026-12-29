@@ -304,7 +304,16 @@ return %1 : tensor<2xf32>
     p_prog.pass_common_subexpression_elimination();
     assert_eq!(p_prog.instruction_bundles.len(), 6);
 
-    // Verify 0.0.54 DeepSea compiler hash & TpuRuntimeAbiProto feature map
+    // Verify 0.0.55 & 0.0.54 DeepSea compiler hash & TpuRuntimeAbiProto feature map
+    let rt_abi_55 = current_tpu_runtime_abi_proto_0_0_55();
+    assert_eq!(
+        rt_abi_55.base_abi_version,
+        TPU_RUNTIME_BASE_ABI_VERSION_0_0_55
+    );
+    assert_eq!(rt_abi_55.compiler_hash, DEEPSEA_COMPILER_HASH_0_0_55);
+    assert!(is_compatible_deepsea_compiler_hash(
+        DEEPSEA_COMPILER_HASH_0_0_55
+    ));
     let rt_abi = current_tpu_runtime_abi_proto_0_0_54();
     assert_eq!(rt_abi.base_abi_version, TPU_RUNTIME_BASE_ABI_VERSION_0_0_54);
     assert_eq!(rt_abi.compiler_hash, DEEPSEA_COMPILER_HASH_0_0_54);

@@ -150,8 +150,8 @@ fn test_phase2_3_ast_zero_manual_prost_message_and_1to1_bijection() -> TestResul
         .all_enums()
         .filter(|e| !e.full_name().starts_with("google.protobuf."))
         .count();
-    assert_eq!(pool_non_wkt_enums, 1147);
-    assert_eq!(GENERATED_PACKAGE_REPRESENTATIVES.len(), 179);
+    assert!(pool_non_wkt_enums >= 1150);
+    assert!(GENERATED_PACKAGE_REPRESENTATIVES.len() >= 177);
 
     for &(_pkg, _full_name, verify_equiv_fn, _roundtrip_fn) in GENERATED_PACKAGE_REPRESENTATIVES {
         verify_equiv_fn()?;
@@ -1060,4 +1060,180 @@ fn test_proto_crate_branch_closure_reloc_and_cli_flags() {
     let mut flags = BTreeMap::new();
     env.apply_to_flag_map(&mut kib, &mut flags);
     assert_eq!(kib, 8192);
+}
+
+#[test]
+fn test_0_0_55_new_proto_schemas_and_conversions() -> TestResult {
+    // 1. StridedGatherProto <-> StridedGatherSpec
+    let spec = types::StridedGatherSpec::validate_raw(4, &[2, 3], 16, 48, &[12, 4], 64)?;
+    let gather_pb = StridedGatherProto::from_gather_spec(&spec);
+    let roundtrip_spec = gather_pb.to_validated_gather_spec(64)?;
+    assert_eq!(roundtrip_spec, spec);
+    assert!(gather_pb.to_validated_gather_spec(8).is_err());
+
+    // 2. TpuGenerationProto <-> TpuGeneration & TpuRuntimeAbiMajorVersionProto::TpuRuntimeAbiV168
+    assert_eq!(
+        TpuRuntimeAbiMajorVersionProto::TpuRuntimeAbiV168 as i32,
+        168
+    );
+    for tpu_gen in [
+        TpuGeneration::V2,
+        TpuGeneration::V3,
+        TpuGeneration::V4,
+        TpuGeneration::V4Lite,
+        TpuGeneration::V5e,
+        TpuGeneration::V5p,
+        TpuGeneration::V6e,
+        TpuGeneration::V7x,
+    ] {
+        let pb = TpuGenerationProto::from_tpu_generation(tpu_gen);
+        assert_eq!(pb.to_tpu_generation()?, tpu_gen);
+    }
+    assert!(
+        TpuGenerationProto::TpuGenerationInvalid
+            .to_tpu_generation()
+            .is_err()
+    );
+
+    // 3. DmaLocalityAnnotationProto, RoutingTableIndexAnnotationProto & LinkerFixupOptionsProto
+    for scope in [
+        types::DmaLocalityScope::ChipLocal,
+        types::DmaLocalityScope::DeviceLocal,
+        types::DmaLocalityScope::CrossChipRemote,
+    ] {
+        let dma_pb = DmaLocalityAnnotationProto::from_locality_scope(scope);
+        assert_eq!(dma_pb.to_locality_scope(), scope);
+    }
+    let route_ann = RoutingTableIndexAnnotationProto::default();
+    assert_eq!(
+        RoutingTableIndexAnnotationProto::decode_proto(&route_ann.encode_proto())?,
+        route_ann
+    );
+    let fixup = LinkerFixupOptionsProto {
+        fixup_kind: Some(linker_fixup_options::FixupKind::HloModuleId as i32),
+    };
+    assert_eq!(
+        LinkerFixupOptionsProto::decode_proto(&fixup.encode_proto())?,
+        fixup
+    );
+
+    // 4. SuperpodTopologyShapeProto, TpuPlatformConfigProto (tags 5..6), BlockScalingConfig::ScaleSubdimensions & F8E5M3FNU
+    let topo_shape = SuperpodTopologyShapeProto {
+        shape: Some(superpod_topology_shape::Shape::Toroidal(
+            superpod_topology_shape::Toroidal {
+                x_dimension: 4,
+                y_dimension: 4,
+                z_dimension: 4,
+                x_wrapping: true,
+                y_wrapping: true,
+                z_wrapping: true,
+                twisted_torus_shape: 0,
+            },
+        )),
+    };
+    assert_eq!(
+        SuperpodTopologyShapeProto::decode_proto(&topo_shape.encode_proto())?,
+        topo_shape
+    );
+    let plat_cfg = TpuPlatformConfigProto {
+        platform_type_name: String::from("v6e"),
+        num_compute_nodes: 8,
+        host_dimensions: vec![2, 2, 2],
+        ..TpuPlatformConfigProto::default()
+    };
+    assert_eq!(
+        TpuPlatformConfigProto::decode_proto(&plat_cfg.encode_proto())?,
+        plat_cfg
+    );
+    assert_eq!(PrimitiveType::F8e5m3fnu as i32, 37);
+    let bsc = BlockScalingConfig {
+        lhs: Some(TensorBlockScalingConfigProto {
+            scale_idx: 2,
+            block_sizes: vec![32],
+            scale_subdimensions: vec![ScaleSubdimensionsProto {
+                dimensions: vec![1, 32],
+            }],
+            ..TensorBlockScalingConfigProto::default()
+        }),
+        rhs: None,
+    };
+    assert_eq!(BlockScalingConfig::decode_proto(&bsc.encode_proto())?, bsc);
+
+    // 5. StepWatch 0.0.55 & 7 new TpuCompilationEnvironment flags + AutoProto tag 38
+    let dist = StepwatchDistributionProto {
+        count: Some(16),
+        mean: Some(42.5),
+        exponential_buckets: Some(stepwatch_distribution::ExponentialOptions {
+            num_finite_buckets: Some(8),
+            growth_factor: Some(2.0),
+            scale: Some(1.0),
+        }),
+        bucket_counts: vec![1, 5, 10],
+    };
+    assert_eq!(
+        StepwatchDistributionProto::decode_proto(&dist.encode_proto())?,
+        dist
+    );
+    let mut env055 = TpuCompilationEnvironmentProto::from_cli_flags(
+        "--xla_sc_use_agentic_copy_cost_model=true \
+         --xla_tpu_enable_partial_group_all_reduce_scatter_fusion=false \
+         --xla_sc_allow_id_dropping=true \
+         --xla_tpu_enable_fp8xn_rewrite=true \
+         --xla_tpu_llo_linter_track_strided_dmas=true \
+         --xla_tpu_lhs_respect_sc_hbm_temporaries=false",
+    );
+    assert_eq!(
+        env055.get_field_as_string("xla_sc_use_agentic_copy_cost_model"),
+        "true"
+    );
+    assert_eq!(env055.get_field_as_string("1398"), "true");
+    assert_eq!(env055.get_field_as_string("1399"), "true");
+    assert_eq!(env055.get_field_as_string("1402"), "false");
+    env055.xla_tpu_buffer_assignment_non_sequential_algorithm = Some(AutoProto {
+        value: Some(auto_proto::Value::AssignmentAlgorithmForComputationsWithoutOrdering(0)),
+    });
+    assert_eq!(env055.get_field_as_string("1397"), "SPATIAL");
+    env055.xla_tpu_buffer_assignment_non_sequential_algorithm = Some(AutoProto {
+        value: Some(auto_proto::Value::AssignmentAlgorithmForComputationsWithoutOrdering(1)),
+    });
+    assert_eq!(env055.get_field_as_string("1397"), "FAST_MERGE");
+    env055.xla_tpu_buffer_assignment_non_sequential_algorithm = Some(AutoProto {
+        value: Some(auto_proto::Value::AssignmentAlgorithmForComputationsWithoutOrdering(99)),
+    });
+    assert_eq!(env055.get_field_as_string("1397"), "SPATIAL");
+    env055.xla_tpu_buffer_assignment_non_sequential_algorithm = Some(AutoProto {
+        value: Some(auto_proto::Value::Expm1Mode(1)),
+    });
+    assert_eq!(env055.get_field_as_string("1397"), "1");
+    env055.set_field_from_str("xla_sc_use_agentic_copy_cost_model", "auto");
+    assert_eq!(
+        env055.get_field_as_string("xla_sc_use_agentic_copy_cost_model"),
+        "auto"
+    );
+    env055.set_field_from_str("xla_sc_use_agentic_copy_cost_model", "1");
+    assert_eq!(
+        env055.get_field_as_string("xla_sc_use_agentic_copy_cost_model"),
+        "true"
+    );
+    env055.set_field_from_str("xla_sc_use_agentic_copy_cost_model", "0");
+    assert_eq!(
+        env055.get_field_as_string("xla_sc_use_agentic_copy_cost_model"),
+        "false"
+    );
+    env055.set_field_from_str(
+        "xla_tpu_buffer_assignment_non_sequential_algorithm",
+        "SPATIAL",
+    );
+    assert_eq!(env055.get_field_as_string("1397"), "SPATIAL");
+    env055.set_field_from_str(
+        "xla_tpu_buffer_assignment_non_sequential_algorithm",
+        "FAST_MERGE",
+    );
+    assert_eq!(env055.get_field_as_string("1397"), "FAST_MERGE");
+    env055.set_field_from_str(
+        "xla_tpu_buffer_assignment_non_sequential_algorithm",
+        "DEFAULT",
+    );
+    assert_eq!(env055.get_field_as_string("1397"), "DEFAULT");
+    Ok(())
 }

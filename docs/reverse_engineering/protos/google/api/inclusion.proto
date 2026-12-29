@@ -1,7 +1,7 @@
 syntax = "proto2";
 package google.api;
 import "google/api/visibility.proto";
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 message ApiInclusion {
   repeated string scopes = 1;
 }

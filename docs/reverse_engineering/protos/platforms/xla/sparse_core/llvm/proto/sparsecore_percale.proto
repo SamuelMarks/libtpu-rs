@@ -1,6 +1,7 @@
 syntax = "proto3";
 package xla.sparsecore.proto;
 import "perftools/accelerators/xprof/contrib/llo_debug/source_map.proto";
+import "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto";
 import "platforms/xla/service/jellyfish/target_arguments.proto";
 message Module {
   .xla.TargetArgumentsProto target_arguments = 1;

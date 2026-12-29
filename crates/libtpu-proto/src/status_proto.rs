@@ -9,6 +9,9 @@ mod post_v054_envelopes;
 /// Strict hardware provenance, `dot_general`, and anti-emulation gate `SiliconErrorEnvelopeProto` wire codecs.
 ///
 mod provenance_audit_envelopes;
+/// `libtpu==0.0.55` (`PJRT_Api` `v0.120`) `SiliconErrorEnvelopeProto` bidirectional wire codecs.
+///
+mod v055_envelopes;
 /// `WebGPU`, `WGSL`, and `WebAssembly` `SiliconErrorEnvelopeProto` bidirectional wire encoders and decoders.
 ///
 mod web_wgsl_envelopes;
@@ -540,14 +543,22 @@ impl LibTpuErrorStatusProtoExt for LibTpuError {
         } else {
             payload.formatted_digest.clone()
         };
-        let is_hang = event
+        let first_err = event
             .metadata
             .as_ref()
-            .is_some_and(|m| m.first_error_type == "DEADLINE_EXCEEDED");
+            .map_or("", |m| m.first_error_type.as_str());
+        let is_hang = first_err == "DEADLINE_EXCEEDED";
+        let is_retryable = first_err == "RETRYABLE_ERROR" || first_err == "UNAVAILABLE";
         Err(Self::MegascaleRuntimeFault {
             slice_id: 0,
             task_id: 0,
-            error_type: if is_hang { 1 } else { 2 },
+            error_type: if is_hang {
+                1
+            } else if is_retryable {
+                4 // 0.0.55 MegaScaleRuntimeError::ErrorType::RETRYABLE_ERROR
+            } else {
+                2
+            },
             hang_error_type: i32::from(is_hang),
             message: summary,
         })
@@ -574,3 +585,10 @@ mod post_v054_tests;
 #[allow(clippy::indexing_slicing)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod provenance_audit_tests;
+
+/// Unit tests for `libtpu==0.0.55` (`PJRT_Api` `v0.120`) `SiliconErrorEnvelopeProto` roundtrips.
+///
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod v055_tests;

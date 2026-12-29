@@ -197,6 +197,16 @@ message LoadLmrInstructionDataProto {
   uint32 lmr_width = 2;
   .xla.jellyfish.MsrProto msr = 3;
 }
+message DmaMetadataProto {
+  .xla.jellyfish.MemorySpaceProto source_memory_space = 1;
+  .xla.jellyfish.MemorySpaceProto dest_memory_space = 2;
+  uint32 inner_vector_length = 3;
+  uint32 stride_level_count = 4;
+  uint32 priority_thread_select = 5;
+  bool trace_enabled = 6;
+  bool execution_order_required = 7;
+  bool is_vmem_broadcast = 8;
+}
 message BundlePackerInfoProto {
   uint32 point_of_no_return_index = 1;
   uint32 operand_latency_dep_index = 2;
@@ -237,6 +247,7 @@ message LloInstructionProto {
     bool treat_copy_as_opaque = 28;
     .xla.jellyfish.PseudoKindProto pseudo_kind = 29;
     .xla.jellyfish.ImmRelocationKindProto relocation_kind = 31;
+    .xla.jellyfish.DmaMetadataProto dma_metadata = 35;
   }
   int32 ordinal = 1;
   .xla.jellyfish.LloOpcodeProto opcode = 2;

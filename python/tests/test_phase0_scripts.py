@@ -279,12 +279,17 @@ def test_resolve_download_inspect_and_diff_wheels(tmp_path: Path) -> None:
         },
     }
     with pytest.raises(fa.ArtifactFetchError, match="PyPI SHA-256 mismatch"):
-        fa.resolve_pypi_wheels(reader=lambda _u: json.dumps(tampered_doc).encode("utf-8"))
+        fa.resolve_pypi_wheels(
+            version="0.0.54",
+            reader=lambda _u: json.dumps(tampered_doc).encode("utf-8"),
+        )
 
-    # Test resolve_pinned_wheels & --dry-run across 0.0.53.1, 0.0.53.2, and 0.0.54
+    # Test resolve_pinned_wheels & --dry-run across 0.0.53.1..0.0.55
     assert len(fa.resolve_pinned_wheels("0.0.53.1", python_tag=None, cache_dir=None)) == 7
     assert len(fa.resolve_pinned_wheels("0.0.53.2", python_tag=None, cache_dir=None)) == 7
+    assert len(fa.resolve_pinned_wheels("0.0.53.3", python_tag=None, cache_dir=None)) == 7
     assert len(fa.resolve_pinned_wheels("0.0.54", python_tag=None, cache_dir=None)) == 7
+    assert len(fa.resolve_pinned_wheels("0.0.55", python_tag=None, cache_dir=None)) == 7
     pin_cache = tmp_path / "pin_cache"
     pin_cache.mkdir()
     sample_whl_bytes = b"pinned-wheel"
@@ -527,7 +532,7 @@ def test_sync_oss_anchors_full_coverage(tmp_path: Path) -> None:
     pin = oa.get_pin_by_key("linux_uapi")
     assert (
         oa.build_raw_github_url(pin, "include/uapi/linux/vfio.h")
-        == "https://raw.githubusercontent.com/torvalds/linux/v6.12/include/uapi/linux/vfio.h"
+        == f"https://raw.githubusercontent.com/torvalds/linux/{pin.commit}/include/uapi/linux/vfio.h"
     )
 
     with pytest.raises(oa.OssAnchorError, match="Unknown OSS anchor key"):

@@ -1,6 +1,6 @@
 syntax = "proto2";
 package proto_compare;
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 enum FieldDisposition {
   FD_UNSPECIFIED = 0;
   FD_INCLUDE = 1;
@@ -18,11 +18,6 @@ enum ExcludeReason {
   ER_SIGNATURE = 6;
   ER_STREAMED_DATA = 7;
   ER_CONTROL_PARAMETERS = 8;
-}
-enum FileUseCase {
-  FILE_USE_CASE_UNSPECIFIED = 0;
-  FILE_USE_CASE_INTERNAL_TPC = 1;
-  FILE_USE_CASE_EXTERNAL_TPC = 2;
 }
 enum TpcType {
   TT_UNSPECIFIED = 0;
@@ -70,6 +65,7 @@ message RedactionOptions {
   optional double min_double_value = 9;
   optional double max_double_value = 10;
   optional string field_reference = 11;
+  optional int32 max_bytes_length = 12;
 }
 extend .proto2.FieldOptions {
   optional .proto_compare.FieldDisposition disposition = 484519953;
@@ -78,10 +74,6 @@ extend .proto2.FieldOptions {
   optional .proto_compare.RedactionOptions redaction = 485077330;
   repeated .proto_compare.RedactionOptions redactions_by_reference = 425736634;
   optional string comment = 486375988;
-}
-extend .proto2.FileOptions {
-  optional string file_vetting_status = 501006184;
-  repeated .proto_compare.FileUseCase file_use_case = 525000016;
 }
 extend .proto2.MethodOptions {
   optional .proto_compare.TpcType tpc_type = 520991498;

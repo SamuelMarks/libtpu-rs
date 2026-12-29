@@ -36,7 +36,7 @@ pub use super::descriptor::generated_prost_schemas::xla::{
     PjRtDeviceDimensionsProto, PjRtExecutableAbiVersionProto,
     PjRtExecutableMetadata as PjRtExecutableMetadataProto, PjRtPartialProgramProto,
     PjRtRuntimeAbiVersionProto, PjRtTopologyDescriptionProto, PjRtValueTypeProto,
-    TritonGemmConfigsProto, pj_rt_value_type_proto,
+    StridedGatherProto, TritonGemmConfigsProto, pj_rt_value_type_proto,
 };
 
 /// Alias for `PjRtRuntimeAbiVersionProto` generated from `pjrt_abi_version.proto`.
@@ -147,5 +147,66 @@ impl GlobalTopologyProto {
     /// Returns [`crate::error::LibTpuError::ProtobufDecodeError`] if `bytes` cannot be decoded.
     pub fn decode(bytes: &[u8]) -> LibTpuResult<Self> {
         Self::decode_proto(bytes)
+    }
+}
+
+/// Bidirectional `0.0.55` conversions between [`StridedGatherProto`] and [`crate::types::StridedGatherSpec`].
+pub trait StridedGatherProtoExt: Sized {
+    /// Encodes a validated [`crate::types::StridedGatherSpec`] into an `xla.StridedGatherProto`.
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Validated strided host-buffer gather specification.
+    #[must_use]
+    fn from_gather_spec(spec: &crate::types::StridedGatherSpec) -> Self;
+
+    /// Validates this [`StridedGatherProto`] against a host buffer of length `host_buffer_len`.
+    ///
+    /// # Arguments
+    ///
+    /// * `host_buffer_len` - Total accessible byte length of the source host buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError::StridedGatherPlanInvalid`] if any field is negative,
+    /// overflows, or reaches outside `0..=host_buffer_len`.
+    fn to_validated_gather_spec(
+        &self,
+        host_buffer_len: usize,
+    ) -> LibTpuResult<crate::types::StridedGatherSpec>;
+}
+
+impl StridedGatherProtoExt for StridedGatherProto {
+    fn from_gather_spec(spec: &crate::types::StridedGatherSpec) -> Self {
+        Self {
+            element_size: i64::try_from(spec.element_size.get()).unwrap_or(i64::MAX),
+            counts: spec
+                .counts
+                .iter()
+                .map(|&c| i64::try_from(c).unwrap_or(i64::MAX))
+                .collect(),
+            src_byte_offset: i64::try_from(spec.src_byte_offset).unwrap_or(0),
+            src_byte_size: i64::try_from(spec.src_byte_size).unwrap_or(i64::MAX),
+            src_byte_strides: spec
+                .src_byte_strides
+                .iter()
+                .map(|&s| i64::try_from(s).unwrap_or(0))
+                .collect(),
+        }
+    }
+
+    fn to_validated_gather_spec(
+        &self,
+        host_buffer_len: usize,
+    ) -> LibTpuResult<crate::types::StridedGatherSpec> {
+        let elem_u64 = u64::try_from(self.element_size).unwrap_or(0);
+        crate::types::StridedGatherSpec::validate_raw(
+            elem_u64,
+            &self.counts,
+            self.src_byte_offset,
+            self.src_byte_size,
+            &self.src_byte_strides,
+            host_buffer_len,
+        )
     }
 }

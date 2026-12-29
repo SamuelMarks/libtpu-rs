@@ -265,7 +265,8 @@ impl PhysicalProgramLoader {
         };
         if let Some(abi) = &core_prog.abi
             && abi.base_abi_version != 0
-            && abi.base_abi_version != TPU_RUNTIME_BASE_ABI_VERSION_0_0_54
+            && !crate::types::TpuRuntimeBaseAbiVersion(abi.base_abi_version)
+                .is_backward_compatible()
         {
             return Err(LibTpuError::executable_relocation_segment_error(
                 String::from("ABI"),

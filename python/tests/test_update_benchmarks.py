@@ -344,7 +344,7 @@ def test_parse_warm_gemm_log_and_ingest_diff_report_branches(tmp_path: Path) -> 
     populated_artifacts = tmp_path / "artifacts"
     populated_artifacts.mkdir()
     (populated_artifacts / "libtpu.so").write_bytes(b"x" * 1024)
-    (populated_artifacts / "libtpu-0.0.54-cp39-abi3-linux_x86_64.whl").write_bytes(b"w" * 512)
+    (populated_artifacts / "libtpu-0.0.55-cp39-abi3-linux_x86_64.whl").write_bytes(b"w" * 512)
 
     updated_full = ub.ingest_cloud_tpu_diff_report(
         base,
@@ -743,7 +743,7 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
     assert "**3.00x**" in rendered_table
     assert "0.50x" in rendered_table
 
-    # Multi-framework `0.0.54` differential ingestion, rendering, and error branches
+    # Multi-framework `0.0.55` differential ingestion, rendering, and error branches
     missing_fw_json = tmp_path / "missing_fw.json"
     with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading framework diff report"):
         ub.ingest_framework_diff_report(_sample_manifest(), missing_fw_json)
@@ -1857,7 +1857,7 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
     full_107["multi_framework_differential"] = [
         {
             "framework": fw,
-            "framework_version": "0.0.54",
+            "framework_version": "0.0.55",
             "device_count": 4,
             "device_kind": "TPU v6 lite",
             "og_cold_ms": 900.0,
@@ -1876,7 +1876,7 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
             "sku": sku,
             "hidden_dim": hdim,
             "framework": fw,
-            "framework_version": "0.0.54",
+            "framework_version": "0.0.55",
             "device_count": 4,
             "device_kind": "TPU",
             "og_cold_ms": 1800.0,

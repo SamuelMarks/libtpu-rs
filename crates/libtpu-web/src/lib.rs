@@ -2,7 +2,7 @@
 //! and Zero-Header `wasm32` `simd128` + Opt-In `SharedArrayBuffer` Web Workers.
 //!
 //! Exports [`LibTpuWebClient`], [`LibTpuWebExecutable`], [`LibTpuWebBuffer`], and
-//! [`LibTpuRawImemExecutionResult`] via `wasm-bindgen` while keeping all `741` `.proto` descriptors
+//! [`LibTpuRawImemExecutionResult`] via `wasm-bindgen` while keeping all `745` `.proto` descriptors
 //! and `194,929` hardware CSR entries accessible in ~`4–5.5 MiB` Brotli-compressed `.wasm`.
 
 #![recursion_limit = "256"]
@@ -172,7 +172,7 @@ module @web_sdk_test {
             r.output_buffers_core().len() == 1 && r.summary_json().contains("tcBundlesRetired")
         }));
 
-        // CSR catalog, 741-proto reflection, ProtoJSON transcoding, telemetry, XSpace & CPU fallback
+        // CSR catalog, 745-proto reflection, ProtoJSON transcoding, telemetry, XSpace & CPU fallback
         assert!(lookup_csr_json_core("v6e", "").is_ok_and(|s| s.starts_with('[')));
         assert!(
             emit_proto_schema_core("libtpu.ext.tpu.WgslExecutableBundleProto")

@@ -1,6 +1,6 @@
 syntax = "proto2";
 package boundary_proxy.proto_modifier;
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 message AlterationOptions {
   optional bool remove_entirely = 1;
   optional bool sort_ef5bb7_tag_string = 2;

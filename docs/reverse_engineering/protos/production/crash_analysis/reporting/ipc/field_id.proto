@@ -1,6 +1,6 @@
 syntax = "proto2";
 package crash_analysis.ipc;
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 import "production/crash_analysis/proto/crash_source.proto";
 enum FieldID {
   END = 0;

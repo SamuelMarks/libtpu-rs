@@ -216,7 +216,7 @@ fn test_libtpu_rs_ffi_telemetry_megascale_and_sensors() {
             libtpu_rs_verify_all_293_protodesc_catalog(ptr::addr_of_mut!(cat_cnt)).code,
             0
         );
-        assert_eq!(cat_cnt, 735);
+        assert_eq!(cat_cnt, 739);
 
         libtpu_rs_status_free(libtpu_rs_multicore_vm_execute(
             ptr::null(),
@@ -606,19 +606,24 @@ fn test_libtpu_rs_ffi_telemetry_megascale_and_sensors() {
             0
         );
 
-        assert_eq!(crate::VERSION, "0.0.54");
+        libtpu_rs_executable_destroy(rem_exec);
+        libtpu_rs_client_destroy(rem_client);
+
+        assert_eq!(crate::VERSION, "0.0.55");
         assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(
             CStr::from_ptr(libtpu_rs_version()).to_str(),
             Ok(libtpu_core::LIBTPU_PYPI_VERSION)
         );
-        let showcase_summary = run_pjrt_v0119_showcase().unwrap_or_default();
-        assert!(showcase_summary.contains("libtpu=0.0.54 pjrt=v0.119 (1144B)"));
+        let showcase_summary = run_pjrt_v0120_showcase().unwrap_or_default();
+        assert!(showcase_summary.contains("libtpu=0.0.55 pjrt=v0.120 (1144B)"));
         assert!(showcase_summary.contains("out=[2.0, 6.0, 12.0, 20.0]"));
+        assert_eq!(
+            run_pjrt_v0119_showcase().unwrap_or_default(),
+            showcase_summary
+        );
+        assert!(run_pjrt_v0120_showcase_with_program("").is_err());
         assert!(run_pjrt_v0119_showcase_with_program("").is_err());
-
-        libtpu_rs_executable_destroy(rem_exec);
-        libtpu_rs_client_destroy(rem_client);
 
         // Cover `libtpu_rs_buffer_is_deleted` non-null branch and `libtpu_rs_execute_with_options`
         // zero-input and non-donatable index branches:

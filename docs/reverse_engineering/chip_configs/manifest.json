@@ -1,33 +1,33 @@
 {
   "6acc60406_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1976,
-    "sha256": "ba1098f3d5451a49098148f52fd54ba14739d0c976665176f6ac5e4f66e2705c",
-    "md5": "f7a22db9f5fc4781c97ce58785cd694e"
+    "size_bytes": 1966,
+    "sha256": "7761d28029e72a8c1ac014ea4b09bccabf0b903685d8fb4b9a09d043ccd7cfdc",
+    "md5": "03c1db307f70303b90231b93e7a2d668"
   },
   "6acc60406_chip_configs_legacy.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 2040,
-    "sha256": "b1b971f85ef75ad669865c40d228464e5d216907246f9d78586ba608593bd689",
-    "md5": "f3957c738077c3f4eee2ad4d56d80c89"
+    "size_bytes": 2030,
+    "sha256": "5cc07921d79490b06858f7bd4a10a74fdaa6c33555ee09add4d9d3357faf21d4",
+    "md5": "dc347b79e4f72709ea83cb0f05897dc7"
   },
   "6acc60406_chip_configs_legacy_sparse_core.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1833,
-    "sha256": "c0361bbdf060c2c7e9a816709c1eb3c1c1fdd52fc6e8ea007494e7233518a4dd",
-    "md5": "df59ca7530af77f29482da74390e35de"
+    "size_bytes": 1823,
+    "sha256": "acc2e0d773ec90026d2c8693b52b54061d731b375275ce5c597e80ef3f3e9c0c",
+    "md5": "8a87d011d5ee14b0d701bf9bc1c8ec4e"
   },
   "6acc60406_chip_configs_megachip.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 2040,
-    "sha256": "b1b971f85ef75ad669865c40d228464e5d216907246f9d78586ba608593bd689",
-    "md5": "f3957c738077c3f4eee2ad4d56d80c89"
+    "size_bytes": 2030,
+    "sha256": "5cc07921d79490b06858f7bd4a10a74fdaa6c33555ee09add4d9d3357faf21d4",
+    "md5": "dc347b79e4f72709ea83cb0f05897dc7"
   },
   "6acc60406_chip_configs_mpmd.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1977,
-    "sha256": "d19925cfc49271f1e0d55b141cef087496c0d7e88f632762e38dd4979ee49e30",
-    "md5": "e3ae9924bc6489eeab00f1e5af7a5bfa"
+    "size_bytes": 1967,
+    "sha256": "3de47bcf50b828c55c6ad36e2927f8b526abc99f3769aa8d6f5776cac75c8828",
+    "md5": "1be2efb2a9b1862bf8c0754d68d24515"
   },
   "6acc60406_chip_parts.binarypb": {
     "category": "chip_parts",
@@ -38,20 +38,20 @@
   "current_tpu_runtime_abi.binarypb": {
     "category": "runtime_abi_and_platform_configs",
     "size_bytes": 972,
-    "sha256": "813f6c4c3c933d0301fbca3aa15db1da20fa6bbaa73f7a2a7848faa380d5f3a8",
-    "md5": "c62452e068551fca4a6f20ccbc354d72"
+    "sha256": "f31b0718ed716203f4af664121bcab5ef0b077cabce5aef53d359a1a4fd73966",
+    "md5": "868a784794f5cea44673274ca7f39e14"
   },
   "dragonfish_chip_configs_default.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 935,
-    "sha256": "dd3dec35cf8c2513d4965188acc41a57edd58fbab23ee716622fe4ac4553711d",
-    "md5": "ce0e2b97bb4d108c6cc0c61f0d8cbd7f"
+    "size_bytes": 926,
+    "sha256": "b3e38186d35a1e8a06b9f587844b808dbbd94962587964742db0f735fb3d7103",
+    "md5": "fe3ab969a90d6e5ed9a3c735f61d71c1"
   },
   "dragonfish_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 825,
-    "sha256": "111945034367ef3465041e1caba1048dd62e01024285d8f9ff6eb721d6e3594c",
-    "md5": "c2936dd3b49f5906359608660bdf6b4f"
+    "size_bytes": 816,
+    "sha256": "c9088c8eea8ac200e93697303ada38d5a356e86e579e9599adbf074c692c11e2",
+    "md5": "19b6dd31685d191098f3cb605506dc16"
   },
   "dragonfish_chip_parts.binarypb": {
     "category": "chip_parts",
@@ -61,33 +61,33 @@
   },
   "ghostlite_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1313,
-    "sha256": "439bf06afb377679b3509fb2a5505b2223ce184adef3225772bfd4374894127f",
-    "md5": "39684954614b7340b1491c1de4c82c11"
+    "size_bytes": 1303,
+    "sha256": "13a0a5f01a4ff02280064bcff43c7a0b6abdd6826553550b20e20d5a2da9287d",
+    "md5": "f58b4f4993a2621352cbe7cb262d462d"
   },
   "ghostlite_chip_configs_legacy.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1356,
-    "sha256": "0cd9d968e069fe462531461741e266568c5abc411298fb9fe4de7f066ec476b9",
-    "md5": "583f894cfe015b9366fb95d71f4872bc"
+    "size_bytes": 1346,
+    "sha256": "c21e1e60a27b0389c9143686a62f375d16778d41750c3a23900e71f3cd4fc0b2",
+    "md5": "f5228aa1b606b9bc78a8ae6ac645dd87"
   },
   "ghostlite_chip_configs_legacy_sparse_core.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1224,
-    "sha256": "f77c64d7e7fd90052e1382139e27cd9f14fbb4d456752b6512297a2e19209bce",
-    "md5": "b9155ecd4bf326dd86d17f085de4cf5f"
+    "size_bytes": 1214,
+    "sha256": "3707597186be0bd8231ba4e84fdc13bf26fd1f85a9a6325e702ca155742e1cee",
+    "md5": "203f0aea4092457490567b908c94373b"
   },
   "ghostlite_chip_configs_megachip.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1356,
-    "sha256": "0cd9d968e069fe462531461741e266568c5abc411298fb9fe4de7f066ec476b9",
-    "md5": "583f894cfe015b9366fb95d71f4872bc"
+    "size_bytes": 1346,
+    "sha256": "c21e1e60a27b0389c9143686a62f375d16778d41750c3a23900e71f3cd4fc0b2",
+    "md5": "f5228aa1b606b9bc78a8ae6ac645dd87"
   },
   "ghostlite_chip_configs_mpmd.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1312,
-    "sha256": "1c6a3e0ddb5674dfa7d9e398815fb9b81b802b17568525008a44db1bb2f94605",
-    "md5": "e6490a24a60ec21d343fd69525adb18c"
+    "size_bytes": 1302,
+    "sha256": "ec73d84bced73903699411d4618e52fd0500bc97dd8354dc4ccf7c658d55ecdb",
+    "md5": "33b401a5a202cd6f64c1963d3c0e8b60"
   },
   "ghostlite_chip_parts.binarypb": {
     "category": "chip_parts",
@@ -97,15 +97,15 @@
   },
   "jellyfish_chip_configs_default.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 865,
-    "sha256": "61c84f08dc548540f6c4cd80c58c0a3602d097aa657a838717695ba6a02e280c",
-    "md5": "5af1b034164b8ba4f6694386eb1c9ff8"
+    "size_bytes": 856,
+    "sha256": "368e4f26ea2a250f8305d14a180b50634456e05124873fdd265bb77cc304ae89",
+    "md5": "db8022970faa9cd18a9753af8cc43688"
   },
   "jellyfish_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 755,
-    "sha256": "866af32fc6c01b4c69418c7ff55feb10595faa90b1b9bdfb6c9f60cd1d059164",
-    "md5": "95642acec9c5ff0455a1c2369d4e30fd"
+    "size_bytes": 746,
+    "sha256": "42d05b35471a7009e3515d7cf48d93ec024dd1e1dec5fe1886e78b55108a1cc0",
+    "md5": "776034000463d6d50d0cdd930e5cda1f"
   },
   "jellyfish_chip_parts.binarypb": {
     "category": "chip_parts",
@@ -115,45 +115,45 @@
   },
   "pufferfish_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 829,
-    "sha256": "865ce083bdc778345a702dd7b0ac2ac4333ae6853b44a3276fa18e30f6812691",
-    "md5": "fc1f420c2aa7b2b98c84bd6e888f38dd"
+    "size_bytes": 819,
+    "sha256": "08d9300797d0a69ea6b626f04b4b77a23e5fe1455993af763d7d86f9d5c2c790",
+    "md5": "98261645f75e7f686fe9fdda574500e6"
   },
   "pufferfish_chip_configs_legacy.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1014,
-    "sha256": "17bee87eb8d493ca2422a8d9e8e5b36d96afb7477e741fb7357e149f97223d1d",
-    "md5": "d921e6e5dc1f07537fc2d5f03fc4dc39"
+    "size_bytes": 1004,
+    "sha256": "734cc684713de7ae6c084116f120863d1e2eee862d0d64bdd7bb29df4221fda3",
+    "md5": "f46c902e26aadd95a76749798b65c5bc"
   },
   "pufferfish_chip_configs_legacy_dense.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 888,
-    "sha256": "9d66299d741b6467ee69b2dd3f98ed0209dffe4535b847b3bfeed28852c2a62d",
-    "md5": "e56162164385c08742165053998596a0"
+    "size_bytes": 878,
+    "sha256": "4754c07bea30c625711bfea9f2a9e51431a154a22c9d7acacb842c397ec238c6",
+    "md5": "4116548403f4203ee7420cc7998ac836"
   },
   "pufferfish_chip_configs_legacy_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 829,
-    "sha256": "865ce083bdc778345a702dd7b0ac2ac4333ae6853b44a3276fa18e30f6812691",
-    "md5": "fc1f420c2aa7b2b98c84bd6e888f38dd"
+    "size_bytes": 819,
+    "sha256": "08d9300797d0a69ea6b626f04b4b77a23e5fe1455993af763d7d86f9d5c2c790",
+    "md5": "98261645f75e7f686fe9fdda574500e6"
   },
   "pufferfish_chip_configs_megacore.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 963,
-    "sha256": "52a05592c811eb7902735b230feb39670f3f5d44c256cab3d8ba2e00b29a58a3",
-    "md5": "489556029627c3267c8b7156a7fb53d8"
+    "size_bytes": 953,
+    "sha256": "fdedf0cade3d7234c36588d6a971f062a6bfe1ef106196dd07bd2ab133738f73",
+    "md5": "f52c8aad18602d03768603fd062f6df1"
   },
   "pufferfish_chip_configs_megacore_dense.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 837,
-    "sha256": "238ec30dacad81b125b77dc7047780d484e8415c09f6eafb4039ea93265e2ae0",
-    "md5": "8036f658b1c32fd6f0dc0fa59536f060"
+    "size_bytes": 827,
+    "sha256": "8de24668e57da710c8a21aec720697bbfb455f93371b520141689ae0671894f3",
+    "md5": "4488c5adb7fd0579a96d73ecb6e0356c"
   },
   "pufferfish_chip_configs_megacore_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 804,
-    "sha256": "8b236a2b622b1683ef024978517274ef96f8abea825c760ab336d8e6f55f2c8c",
-    "md5": "df863b1017dddefc5e80993ca97da1c7"
+    "size_bytes": 794,
+    "sha256": "ea4fc723c179e54b52d790c3e61d62b502d2e18addfd6195fb76a295b14ff95b",
+    "md5": "89320c52c64b2754869c8cbfc5f8edbb"
   },
   "pufferfish_chip_parts.binarypb": {
     "category": "chip_parts",
@@ -163,15 +163,15 @@
   },
   "pufferfish_lite_chip_configs_default.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 679,
-    "sha256": "dfc7830a26d60d63e9c92b8ad16844ec4e38347a41ac814f2efb00f750184f04",
-    "md5": "da7eec53efd59e854649ae1a081a9ae1"
+    "size_bytes": 669,
+    "sha256": "1e66c38781eabf948c016feb0e2fcae153bf663ce75a82ea42af646ee21f413e",
+    "md5": "e8c1c33d404655718a7e429060b2fe1f"
   },
   "pufferfish_lite_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 646,
-    "sha256": "13e23c9911a978ee8a2a945e2c31df6125ec5990a95e897a75f0dbafa5dbd39b",
-    "md5": "92f342d82818b97770398444c0a95785"
+    "size_bytes": 636,
+    "sha256": "18ff84282bc2568bd2098cff24e9c81ebe39cede2a545a3ab8c470208a1237cf",
+    "md5": "d863aaaaf2af58ff415d91c1d8ab8995"
   },
   "pufferfish_lite_chip_parts.binarypb": {
     "category": "chip_parts",
@@ -181,33 +181,33 @@
   },
   "viperfish_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1464,
-    "sha256": "22a593d27c32841573a69ef14a4e37ebc7f4715b5531aad7c772594b3d55df4d",
-    "md5": "7d34e4aa95babdf3809d3e7b447a30ad"
+    "size_bytes": 1454,
+    "sha256": "141035fe7eb1196f4b62ffb71955b63094a1020aded6ae0d698da921d42e9cda",
+    "md5": "fff10a81c1ec7e35c2f11bbca717c3da"
   },
   "viperfish_chip_configs_legacy.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1542,
-    "sha256": "4da72e71afaa480636d7b91e24a59e1f69667857dc363bce932d20da198901fd",
-    "md5": "bfd9624657b70be9f57e74d09ac770f4"
+    "size_bytes": 1532,
+    "sha256": "5bf86145dd1c656020f5fbfcdaee9bd1a8481b9356b7b061c23fabbb4ec6f713",
+    "md5": "ed2ba2a17941521097974d1d7634fc0e"
   },
   "viperfish_chip_configs_legacy_sparse_core.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1334,
-    "sha256": "77ca844b4aa1ccaccc0fb854b101b6a2fa086b86ac1596fd1eb84c930a08c8bf",
-    "md5": "6ac2026b5c9977ce69f3447bb04c7244"
+    "size_bytes": 1324,
+    "sha256": "016c43426c508fa36484f47b5788acbfca072781abda6bfdd428cb4f43ee5d2d",
+    "md5": "3b1795632c9679b86ed7f50043c698b7"
   },
   "viperfish_chip_configs_megacore.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1507,
-    "sha256": "dd21f1e70bc2d8669b1e3fe5316a730f33178406e066f8bbd2ef559b1ea9c5a3",
-    "md5": "f96041d2574a8ad0736286dcf84e9fe7"
+    "size_bytes": 1497,
+    "sha256": "91901fab8a63ad106ac638a38286c19e934a158e7bf098f686e71ee810798a31",
+    "md5": "377f0454681a30fa9d477508dfe39a91"
   },
   "viperfish_chip_configs_mpmd.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 1463,
-    "sha256": "59f68558205e69ca8f084a249abd525e379b56ef91eca2111eac94dabacc2058",
-    "md5": "ccaf503c5a1b00d0ed20c6200755bbf8"
+    "size_bytes": 1453,
+    "sha256": "41c6e38c3188398c9bf998861a70d0b847e6a1daf5a22505978135d8468e39f5",
+    "md5": "4fdaf47704e121e3f5640da24eb9c367"
   },
   "viperfish_chip_parts.binarypb": {
     "category": "chip_parts",
@@ -217,15 +217,15 @@
   },
   "viperfish_lite_chip_configs_default.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 627,
-    "sha256": "2b4aee91612c4770ad0505673c49c99fd139acfa8b2c63a7769cc8d0426ac0d9",
-    "md5": "4fd0de61aceee49efd4317f6eb28362d"
+    "size_bytes": 617,
+    "sha256": "2f7437dbb424ab99ae95d1b426cb37454eaf295f4e6ad32166ae199114aa5960",
+    "md5": "98670b820fbaf35d617209aa2b2ca54f"
   },
   "viperfish_lite_chip_configs_inference.binarypb": {
     "category": "chip_configs",
-    "size_bytes": 586,
-    "sha256": "62a64a593bda3bc97484d690baff54e6b4a39488af9683f0849b8f249d455edd",
-    "md5": "fe9734f4a6e231d6e2af643a34e7e357"
+    "size_bytes": 576,
+    "sha256": "19f8c2cf27f9a60e616c781235be9359775ab30f4eac4922866d49f745ca9851",
+    "md5": "8f4bc76ee28c03b0197467ae8df8f339"
   },
   "viperfish_lite_chip_parts.binarypb": {
     "category": "chip_parts",

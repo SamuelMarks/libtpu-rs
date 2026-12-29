@@ -11,6 +11,8 @@ message TpuPlatformConfig {
   repeated .pjrt.tpu_topology_extension.SliceConfig slice_configs = 2;
   int64 num_chips_per_tray = 3;
   int64 num_trays = 4;
+  int64 num_compute_nodes = 5;
+  repeated int32 host_dimensions = 6;
 }
 message TpuPlatformConfigs {
   repeated .pjrt.tpu_topology_extension.TpuPlatformConfig platform_configs = 1;

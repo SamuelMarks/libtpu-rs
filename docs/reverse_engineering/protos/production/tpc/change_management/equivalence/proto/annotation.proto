@@ -1,6 +1,6 @@
 syntax = "proto2";
 package proto_equiv;
-import "n2a/p4r2d3/proto/descriptor.proto";
+import "net/proto2/proto/descriptor.proto";
 extend .proto2.FieldOptions {
   optional string transform = 218657202;
   optional bool dynamic_exclude = 535801280;

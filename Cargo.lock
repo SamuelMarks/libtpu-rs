@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-c-api"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "libc",
  "libtpu-core",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-compiler"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "libtpu-hal",
  "libtpu-proto",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-core"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-distributed"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "bitflags 2.13.2",
  "brotli",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-elf"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "blake3",
  "brotli",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-hal"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "brotli",
  "heck",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s0"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "heck",
  "prost",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s1"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s2"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s3"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s4"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s5"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-py"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "libtpu-core",
  "parking_lot 0.13.0",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-types"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",
@@ -1011,7 +1011,7 @@ dependencies = [
  "goblin",
  "half",
  "lexopt",
- "libtpu-proto-s4",
+ "libtpu-proto-s2",
  "num-complex",
  "num_enum",
  "object",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-web"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "bytemuck",
  "js-sys",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-wgpu"
-version = "0.0.54"
+version = "0.0.55"
 dependencies = [
  "bitflags 2.13.2",
  "blake3",

@@ -488,6 +488,8 @@ pub(super) fn try_emit_mosaic_custom_call(
     next_tmp: &mut usize,
     out: &mut String,
 ) -> Option<bool> {
+    let _ = crate::compiler::v055_lowering::validate_mosaic_backend_config_version(backend_config)
+        .ok()?;
     let (_, after_body) = backend_config.split_once("\"body\":")?;
     let quote_start = after_body.find('"')?;
     let tail = after_body.get(quote_start + 1..)?;
@@ -798,9 +800,13 @@ pub(super) fn parse_mlir_bytecode_container_checked(
                 return Ok(None);
             };
             let vlen = usize::try_from(vlen_u64).unwrap_or(usize::MAX);
-            let Some(next_s1) = s1.get(vlen..) else {
+            let Some((ver_blob, next_s1)) = s1.split_at_checked(vlen) else {
                 return Ok(None);
             };
+            if raw_d == "tpu" {
+                let _ =
+                    crate::compiler::v055_lowering::validate_mosaic_dialect_version_blob(ver_blob)?;
+            }
             s1 = next_s1;
         }
         raw_dialects.push(raw_d);
@@ -1487,5 +1493,36 @@ mod mosaic_container_cov_tests {
         };
         let rendered = render_v6_module_text(&tables, &root_op);
         assert!(rendered.contains("func.func private @helper_cast(%arg0: f32) -> i32"));
+    }
+
+    /// Verifies Section-1 `"tpu"` Mosaic dialect version checking (`v23` accepted, `v25` rejected).
+    #[test]
+    fn test_section1_tpu_mosaic_dialect_version_validation() -> LibTpuResult<()> {
+        let build_container = |mosaic_ver: u8| -> Vec<u8> {
+            let mut blob = Vec::new();
+            blob.extend_from_slice(MLIR_BYTECODE_MAGIC);
+            blob.push((6_u8 << 1) | 1);
+            blob.extend_from_slice(b"MLIR20\0");
+            // Section 0 (`id = 0`, `len = 5`): 1 string `"tpu"` (`len = 3`)
+            blob.extend_from_slice(&[0_u8, (5_u8 << 1) | 1, (1_u8 << 1) | 1, (3_u8 << 1) | 1]);
+            blob.extend_from_slice(b"tpu");
+            // Section 1 (`id = 1`, `len = 5`): 1 dialect (`dv = 1` -> `sidx = 0, has_ver = 1`), `vlen = 1`, `ver`, `n_ops = 0`
+            blob.extend_from_slice(&[
+                1_u8,
+                (5_u8 << 1) | 1,
+                (1_u8 << 1) | 1,
+                (1_u8 << 1) | 1,
+                (1_u8 << 1) | 1,
+                (mosaic_ver << 1) | 1,
+                1_u8,
+            ]);
+            blob
+        };
+        assert!(parse_mlir_bytecode_container_checked(&build_container(23), true, None)?.is_none());
+        assert!(matches!(
+            parse_mlir_bytecode_container_checked(&build_container(25), true, None),
+            Err(LibTpuError::MosaicDialectVersionUnsupported(_))
+        ));
+        Ok(())
     }
 }

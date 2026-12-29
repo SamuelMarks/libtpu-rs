@@ -6,10 +6,10 @@
 
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
 
-/// Upstream `PyPI` PEP 440 version string targeted by `libtpu-rs` (`"0.0.54"`).
-pub const LIBTPU_PYPI_VERSION: &str = "0.0.54";
+/// Upstream `PyPI` PEP 440 version string targeted by `libtpu-rs` (`"0.0.55"`).
+pub const LIBTPU_PYPI_VERSION: &str = "0.0.55";
 
-/// Semantic release version string of `libtpu-core` (`"0.0.54"`).
+/// Semantic release version string of `libtpu-core` (`"0.0.55"`).
 pub const VERSION: &str = LIBTPU_PYPI_VERSION;
 
 pub mod compiler;
@@ -50,8 +50,8 @@ mod tests {
 
     #[test]
     fn test_workspace_rust_doc_coverage_audit() {
-        assert_eq!(crate::VERSION, "0.0.54");
-        assert_eq!(crate::LIBTPU_PYPI_VERSION, "0.0.54");
+        assert_eq!(crate::VERSION, "0.0.55");
+        assert_eq!(crate::LIBTPU_PYPI_VERSION, "0.0.55");
         assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION"));
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let crates_dir = manifest_dir.parent().unwrap_or(manifest_dir);

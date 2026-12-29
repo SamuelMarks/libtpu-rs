@@ -8,7 +8,7 @@
 //! - **§10.1 Wire-Exact `xla.TpuExecutableProto` & `tpu.TpuCoreProgramProto` Packaging**:
 //!   Lowers [`crate::compiler::CompiledProgram`] into authentic `DeepSea` `TensorCore` (`jfc`/`dfc`/`pfc`/`vfc`/`glc`/`gfc`)
 //!   and `SparseCore` (`SCS`/`TAC`/`TEC` & `BarnaCore`) binary `CODE`, `DATA`, and `NOBITS` segments across
-//!   `IMEM`, `CMEM`, `HBM`, and `SPMEM` with `TpuCompressionTypeProto` (`None` & `Zstd`), `base_abi_version = 167`,
+//!   `IMEM`, `CMEM`, `HBM`, and `SPMEM` with `TpuCompressionTypeProto` (`None` & `Zstd`), `base_abi_version = 168`,
 //!   `CompilerMetadata`, and `xprof.tpu.llo_debug.LloDebugProto` (`SourceMapProto`) HLO-to-PC source maps.
 //! - **§10.2 `PhysicalProgramLoader` & `PhysicalExecutionDispatcher`**:
 //!   Uploads `CODE` and `DATA` into physical HBM once per loaded executable, updates only parameter/output
@@ -37,8 +37,9 @@ use crate::compiler::isa::{
     DeepseaProgramEnvelope, encode_deepsea_program_to_imem, lower_bundles_for_generation,
 };
 use crate::compiler::serialization::{
-    DEEPSEA_COMPILER_HASH_0_0_54, TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
-    default_host_command_abi_versions_0_0_54,
+    DEEPSEA_COMPILER_HASH_0_0_54, DEEPSEA_COMPILER_HASH_0_0_55,
+    TPU_RUNTIME_BASE_ABI_VERSION_0_0_54, TPU_RUNTIME_BASE_ABI_VERSION_0_0_55,
+    default_host_command_abi_versions_0_0_54, default_host_command_abi_versions_0_0_55,
 };
 use crate::compiler::sparsecore::{
     EmbeddingCombiner, SparseCoreGradientOptimizer, SparseCoreOptimizerConfig,

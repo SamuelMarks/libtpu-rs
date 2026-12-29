@@ -86,11 +86,14 @@ impl LibTpuError {
             | Self::PipelinedLargeCollectiveChunkError(_)
             | Self::WgslShaderLoweringError(_)
             | Self::WgslVliwBitstreamTrap(_)
-            | Self::DotGeneralDimensionContractMismatch(_) => PjrtErrorCode::InvalidArgument,
+            | Self::DotGeneralDimensionContractMismatch(_)
+            | Self::StridedGatherPlanInvalid(_)
+            | Self::RelocatableLinkerFixupFailed(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_)
-            | Self::WasmRuntimeUnsupported(_) => PjrtErrorCode::Unimplemented,
+            | Self::WasmRuntimeUnsupported(_)
+            | Self::MosaicDialectVersionUnsupported(_) => PjrtErrorCode::Unimplemented,
             Self::DeviceNotFound { .. }
             | Self::ChipNotFound { .. }
             | Self::HostNotFound { .. }

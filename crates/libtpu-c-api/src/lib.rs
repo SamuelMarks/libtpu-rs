@@ -1,4 +1,4 @@
-//! C ABI drop-in replacement for `libtpu.so` (`v0.0.54`, `PJRT_Api` `v0.119`).
+//! C ABI drop-in replacement for `libtpu.so` (`v0.0.55`, `PJRT_Api` `v0.120`).
 //!
 //! Exports `GetPjrtApi`, `GetLibtpuSdkApi`, `TfTpu_Initialize`, `TpuStatus_*`,
 //! `TpuTopology_*`, `TpuCoreLocation_*`, `TpuHostLocation_*`, `TpuMeshState_*`,
@@ -18,7 +18,7 @@
     clippy::if_not_else
 )]
 
-/// Semantic release version string of `libtpu-c-api` (`"0.0.54"`).
+/// Semantic release version string of `libtpu-c-api` (`"0.0.55"`).
 pub const VERSION: &str = libtpu_core::VERSION;
 
 /// Serializes parallel unit tests that mutate or assert process-global compiler cache keys.

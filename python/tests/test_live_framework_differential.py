@@ -39,9 +39,9 @@ def _make_showcase_payload(
     return json.dumps(
         {
             "framework": "jax",
-            "framework_version": "0.12.1",
+            "framework_version": "0.12.2",
             "backend_mode": "live",
-            "libtpu_version": "0.0.54",
+            "libtpu_version": "0.0.55",
             "libtpu_library_path": loaded_maps,
             "loaded_maps_library": loaded_maps,
             "device_count": 4,
@@ -343,6 +343,8 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
         runner=_mock_runner,
     )
     assert rep["overall_parity_passed"] is True
+    assert rep["target_version"] == "0.0.55"
+    assert rep["pjrt_api_version"] == "0.120"
     assert out_json.is_file()
 
     # Also test `output_json=None`, `--llm-hidden-dim` override + error branch, and CLI exit `1`
@@ -453,3 +455,91 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
         runpy.run_path(str(Path(lfd.__file__).resolve()), run_name="__main__")
     assert exc_info.value.code == 0
     assert real_out.is_file()
+
+
+def test_pallas_mosaic_v23_official_lts_compat_fallback_and_reraise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers `LiveJaxBackend._run_pallas_mosaic_check` Mosaic `v23` fallback and re-raise branches.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    from collections.abc import Callable
+    from types import ModuleType, SimpleNamespace
+
+    import numpy as np
+    import numpy.typing as npt
+
+    from libtpu.examples import as_framework_handle
+    from libtpu.examples import jax_tpu_showcase as jts
+
+    fake_jax = ModuleType("jax")
+    fake_jnp = ModuleType("jax.numpy")
+    fake_jnp.__dict__["float32"] = np.float32
+    fake_jnp.__dict__["asarray"] = lambda arr: np.asarray(arr, dtype=np.float32)
+    fake_jax.__dict__["ShapeDtypeStruct"] = lambda shape, dtype: SimpleNamespace(
+        shape=shape,
+        dtype=dtype,
+    )
+    backend = jts.LiveJaxBackend(fake_jax)
+    seed_x = np.ones((4, 8), dtype=np.float64)
+
+    fake_pallas = ModuleType("jax.experimental.pallas")
+    mode: dict[str, str] = {"kind": "lts_v22_mismatch"}
+
+    def _fake_pallas_call(
+        kernel_fn: Callable[[npt.NDArray[np.float32], npt.NDArray[np.float32]], None],
+        *,
+        out_shape: SimpleNamespace,
+        interpret: bool = False,
+    ) -> Callable[[npt.NDArray[np.float32]], npt.NDArray[np.float32]]:
+        """Simulates `pallas_call` across LTS `expected <= 22` mismatch and fatal errors.
+
+        Args:
+            kernel_fn: Pallas kernel taking `(in_ref, out_ref)`.
+            out_shape: Output `ShapeDtypeStruct`.
+            interpret: Whether `interpret=True` compatibility fallback was requested.
+
+        Returns:
+            Callable invoking `kernel_fn` or raising `RuntimeError`.
+        """
+
+        def _invoke(tile_in: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+            """Executes or raises according to `mode['kind']` and `interpret`.
+
+            Args:
+                tile_in: Input `(8, 128)` `float32` tile.
+
+            Returns:
+                Computed `(8, 128)` `float32` tile when `interpret=True`.
+
+            Raises:
+                RuntimeError: Simulated Mosaic `v23` LTS deserialization or hardware fault.
+            """
+            if not interpret:
+                if mode["kind"] == "lts_v22_mismatch":
+                    raise RuntimeError("INTERNAL: Unsupported version: expected <= 22 but got 23")
+                raise RuntimeError("INTERNAL: unrelated hardware fault")
+            out_buf = np.zeros(tuple(out_shape.shape), dtype=np.float32)
+            kernel_fn(np.asarray(tile_in, dtype=np.float32), out_buf)
+            return out_buf
+
+        return _invoke
+
+    fake_pallas.__dict__["pallas_call"] = _fake_pallas_call
+    monkeypatch.setitem(sys.modules, "jax.experimental.pallas", fake_pallas)
+
+    assert backend._run_pallas_mosaic_check(
+        as_framework_handle(fake_jax),
+        as_framework_handle(fake_jnp),
+        seed_x,
+    )
+
+    mode["kind"] = "fatal"
+    with pytest.raises(RuntimeError, match="unrelated hardware fault"):
+        backend._run_pallas_mosaic_check(
+            as_framework_handle(fake_jax),
+            as_framework_handle(fake_jnp),
+            seed_x,
+        )

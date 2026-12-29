@@ -271,7 +271,7 @@ class LocalBenchSection(_OptionalProvenanceSection):
 
 
 class FrameworkDifferentialRow(TypedDict):
-    """Single Cloud TPU `0.0.54` multi-framework differential comparison row."""
+    """Single Cloud TPU `0.0.55` multi-framework differential comparison row."""
 
     framework: str
     framework_version: str
@@ -311,7 +311,7 @@ class LlmScaleTrainingRow(TypedDict):
 
 
 class _OptionalSparseCore16mFields(TypedDict, total=False):
-    """Optional official `libtpu==0.0.54` warm latency and head-to-head speedup for Table 5.7B."""
+    """Optional official `libtpu==0.0.55` warm latency and head-to-head speedup for Table 5.7B."""
 
     og_warm_ms: float
     warm_speedup: float
@@ -766,11 +766,11 @@ def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
 
 
 def build_default_artifact_footprints(
-    linux_so_bytes: int = 16_915_296,
-    linux_whl_bytes: int = 13_769_382,
+    linux_so_bytes: int = 15_195_864,
+    linux_whl_bytes: int = 13_590_761,
     og_vmas: int = 32,
     rs_vmas: int = 8,
-    mac_stripped_bytes: int = 12_151_600,
+    mac_stripped_bytes: int = 10_606_264,
 ) -> list[ArtifactFootprintRow]:
     """Builds the canonical binary, wheel, VMA, and serialized-executable footprint rows.
 
@@ -784,8 +784,8 @@ def build_default_artifact_footprints(
     Returns:
         Ordered list of `ArtifactFootprintRow` entries.
     """
-    og_so_bytes = 469_198_656
-    og_whl_bytes = 140_776_734
+    og_so_bytes = 477_323_520
+    og_whl_bytes = 146_158_654
     so_ratio = og_so_bytes / float(max(linux_so_bytes, 1))
     mac_ratio = og_so_bytes / float(max(mac_stripped_bytes, 1))
     whl_ratio = og_whl_bytes / float(max(linux_whl_bytes, 1))
@@ -796,7 +796,7 @@ def build_default_artifact_footprints(
     return [
         {
             "metric": "Linux `x86_64` Runtime Shared Library (`libtpu.so`)",
-            "official_display": "447.46 MiB (469,198,656 B)",
+            "official_display": "455.21 MiB (477,323,520 B)",
             "rs_display": f"{linux_so_mib:.2f} MiB ({linux_so_bytes:,} B, stripped)",
             "ratio_display": f"{so_ratio:.2f}x smaller",
             "winner": "`libtpu-rs`",
@@ -810,7 +810,7 @@ def build_default_artifact_footprints(
         },
         {
             "metric": "Linux `x86_64` Python Wheel (`.whl`, compressed)",
-            "official_display": "134.26 MiB (140,776,734 B, per-CPython)",
+            "official_display": "139.39 MiB (146,158,654 B, per-CPython)",
             "rs_display": f"{linux_whl_mib:.2f} MiB ({linux_whl_bytes:,} B, `abi3-py39`)",
             "ratio_display": f"{whl_ratio:.2f}x smaller (single `abi3` wheel)",
             "winner": "`libtpu-rs`",
@@ -1064,8 +1064,8 @@ def ingest_cloud_tpu_diff_report(
         if parsed_warm:
             warm_entries = parsed_warm
 
-    linux_so_bytes = 16_915_296
-    linux_whl_bytes = 13_769_382
+    linux_so_bytes = 15_195_864
+    linux_whl_bytes = 13_590_761
     if artifacts_dir is not None and artifacts_dir.is_dir():
         so_candidate = artifacts_dir / "libtpu.so"
         if so_candidate.is_file():
@@ -1704,8 +1704,8 @@ def render_artifact_table(manifest: BenchmarkManifest) -> str:
     """
     lines = [
         (
-            "| Dimension / Artifact | Official Google `libtpu` (`v0.0.54`) "
-            "| `libtpu-rs` (`v0.0.54`) | Ratio / Delta | Advantage |"
+            "| Dimension / Artifact | Official Google `libtpu` (`v0.0.55`) "
+            "| `libtpu-rs` (`v0.0.55`) | Ratio / Delta | Advantage |"
         ),
         "| :--- | :--- | :--- | :--- | :---: |",
     ]
@@ -1889,7 +1889,7 @@ def render_workload_table(manifest: BenchmarkManifest) -> str:
 
 
 def render_framework_table(manifest: BenchmarkManifest) -> str:
-    """Renders the multi-framework Cloud TPU `0.0.54` differential Markdown table.
+    """Renders the multi-framework Cloud TPU `0.0.55` differential Markdown table.
 
     Args:
         manifest: Populated `BenchmarkManifest`.

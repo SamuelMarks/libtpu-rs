@@ -1,6 +1,13 @@
 syntax = "proto2";
 package asic_sw.driver.deepsea;
 message DriverSetting {
+  enum CoreDumpWaitMode {
+    CORE_DUMP_WAIT_MODE_UNSPECIFIED = 0;
+    CORE_DUMP_WAIT_MODE_NONE = 1;
+    CORE_DUMP_WAIT_MODE_START = 2;
+    CORE_DUMP_WAIT_MODE_COMPLETION = 3;
+  }
   optional bool spurious_interrupt_detection = 1 [default = true];
   optional bool wait_for_coredump_completion = 2 [default = true];
+  optional .asic_sw.driver.deepsea.DriverSetting.CoreDumpWaitMode coredump_wait_mode = 3;
 }

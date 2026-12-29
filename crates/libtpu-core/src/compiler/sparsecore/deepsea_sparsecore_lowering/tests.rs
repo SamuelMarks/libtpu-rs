@@ -378,7 +378,7 @@ fn test_embedding_config_proto_and_all_19_optimizers_across_generations() -> Lib
                     assert_eq!(pkg_segs, segs);
                     assert_eq!(
                         core_prog.abi.as_ref().map(|a| a.base_abi_version),
-                        Some(167)
+                        Some(168)
                     );
                 }
             }
@@ -631,7 +631,7 @@ fn test_sparsecore_codec_edge_cases_and_physical_subcore_launcher() -> LibTpuRes
 ///
 /// Enumerates physical Cloud TPU `PCIe` `0x1ae0` chips, lowers `SparseCore` (`SCS` + `TAC` + `TEC`)
 /// / `BarnaCore` embedding gather + all **19** gradient optimizer kernels for the live silicon
-/// generation, packages them into wire-authentic `TpuCoreProgramProto` (`base_abi_version = 167`),
+/// generation, packages them into wire-authentic `TpuCoreProgramProto` (`base_abi_version = 168`),
 /// verifies `0`-bit-diff `encode(decode(segments)) == segments`, verifies official captured
 /// `sparsecore_gather_adagrad.imem.bin` round-trips bit-identically when `LIBTPU_LIVE_IMEM_DIR`
 /// is present, and validates numerical `EmbeddingGatherDedupEngine` + `Adagrad`/`Adam`/`FTRL`/`Lion`
@@ -678,7 +678,7 @@ fn test_live_cloud_tpu_phase6_sparsecore_scs_tac_tec_and_barnacore_launch() -> L
             package_sparsecore_into_tpu_core_program_proto(generation, 0x0054_0006, &env)?;
         assert_eq!(
             core_prog.abi.as_ref().map(|a| a.base_abi_version),
-            Some(167)
+            Some(168)
         );
         let dec = decode_code_segments_to_sparsecore_envelope(generation, &segs)?;
         assert_eq!(segs, encode_sparsecore_envelope_to_code_segments(&dec)?);

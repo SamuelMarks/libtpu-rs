@@ -691,9 +691,9 @@ pub unsafe extern "C" fn libtpu_rs_inspect_megascale_error_digest(
     )
 }
 
-/// Default `StableHLO` + `0.0.54` Mosaic `tpu.bitcast` program executed by [`run_pjrt_v0119_showcase`].
-pub const DEFAULT_PJRT_V0119_SHOWCASE_MLIR: &str = r#"
-module @pjrt_v0119_showcase {
+/// Default `StableHLO` + `0.0.55` Mosaic `tpu.bitcast` program executed by [`run_pjrt_v0120_showcase`].
+pub const DEFAULT_PJRT_V0120_SHOWCASE_MLIR: &str = r#"
+module @pjrt_v0120_showcase {
   func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
     %scale = stablehlo.constant dense<[2.0, 3.0, 4.0, 5.0]> : tensor<4xf32>
     %prod = stablehlo.multiply %x, %scale : tensor<4xf32>
@@ -703,15 +703,18 @@ module @pjrt_v0119_showcase {
 }
 "#;
 
-/// Returns the null-terminated static semantic version string (`"0.0.54"`) of `libtpu-rs`.
+/// Backward-compatible `0.0.54` alias for [`DEFAULT_PJRT_V0120_SHOWCASE_MLIR`].
+pub const DEFAULT_PJRT_V0119_SHOWCASE_MLIR: &str = DEFAULT_PJRT_V0120_SHOWCASE_MLIR;
+
+/// Returns the null-terminated static semantic version string (`"0.0.55"`) of `libtpu-rs`.
 #[unsafe(no_mangle)]
 pub extern "C" fn libtpu_rs_version() -> *const c_char {
-    crate::pjrt_helpers::ffi_catch_unwind(ptr::null(), || c"0.0.54".as_ptr())
+    crate::pjrt_helpers::ffi_catch_unwind(ptr::null(), || c"0.0.55".as_ptr())
 }
 
-/// Executes the pure-Rust `libtpu==0.0.54` (`PJRT_Api` `v0.119`) showcase against `mlir_code`.
+/// Executes the pure-Rust `libtpu==0.0.55` (`PJRT_Api` `v0.120`) showcase against `mlir_code`.
 ///
-/// Inspects `GetPjrtApi` (`v0.119`, `1,144` B), `PJRT_AbiVersion_Extension` (`ext_type = 20`, `120` B),
+/// Inspects `GetPjrtApi` (`v0.120`, `1,144` B), `PJRT_AbiVersion_Extension` (`ext_type = 20`, `120` B),
 /// `GetLibtpuSdkApi` (`144` B) hardware telemetry, compiles `mlir_code`, and runs `[1, 2, 3, 4]` on TPU device `0`.
 ///
 /// # Arguments
@@ -721,7 +724,7 @@ pub extern "C" fn libtpu_rs_version() -> *const c_char {
 /// # Errors
 ///
 /// Returns [`LibTpuError`] if `mlir_code` fails compilation or device buffer execution fails.
-pub fn run_pjrt_v0119_showcase_with_program(mlir_code: &str) -> Result<String, LibTpuError> {
+pub fn run_pjrt_v0120_showcase_with_program(mlir_code: &str) -> Result<String, LibTpuError> {
     // SAFETY: `GetPjrtApi` and `GetLibtpuSdkApi` return valid static `'static` vtable pointers.
     let (api_size, api_major, api_minor, abi_ext_type, abi_ext_size, sdk_header) = unsafe {
         let api_ref = &*crate::pjrt_vtable::GetPjrtApi();
@@ -779,13 +782,35 @@ pub fn run_pjrt_v0119_showcase_with_program(mlir_code: &str) -> Result<String, L
     ))
 }
 
-/// Executes [`run_pjrt_v0119_showcase_with_program`] with [`DEFAULT_PJRT_V0119_SHOWCASE_MLIR`].
+/// Executes [`run_pjrt_v0120_showcase_with_program`] with [`DEFAULT_PJRT_V0120_SHOWCASE_MLIR`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if compilation, execution, or SDK telemetry fails.
+pub fn run_pjrt_v0120_showcase() -> Result<String, LibTpuError> {
+    run_pjrt_v0120_showcase_with_program(DEFAULT_PJRT_V0120_SHOWCASE_MLIR)
+}
+
+/// Backward-compatible delegator for [`run_pjrt_v0120_showcase_with_program`].
+///
+/// # Arguments
+///
+/// * `mlir_code` - Textual `StableHLO` / Mosaic MLIR module accepting and returning `tensor<4xf32>`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if `mlir_code` fails compilation or device buffer execution fails.
+pub fn run_pjrt_v0119_showcase_with_program(mlir_code: &str) -> Result<String, LibTpuError> {
+    run_pjrt_v0120_showcase_with_program(mlir_code)
+}
+
+/// Backward-compatible delegator for [`run_pjrt_v0120_showcase`].
 ///
 /// # Errors
 ///
 /// Returns [`LibTpuError`] if compilation, execution, or SDK telemetry fails.
 pub fn run_pjrt_v0119_showcase() -> Result<String, LibTpuError> {
-    run_pjrt_v0119_showcase_with_program(DEFAULT_PJRT_V0119_SHOWCASE_MLIR)
+    run_pjrt_v0120_showcase()
 }
 
 /// Queries the execution backend provenance of `client` (`libtpu_rs_query_execution_backend`).

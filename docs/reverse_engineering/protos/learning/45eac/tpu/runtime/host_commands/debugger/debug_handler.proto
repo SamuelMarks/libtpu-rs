@@ -1,5 +1,6 @@
 syntax = "proto2";
 package tpu;
+import "platforms/deepsea/jellyfish/xdb/compiler_metadata_options.proto";
 import "third_party/tensorflow/compiler/xla/service/hlo.proto";
 message BreakpointEvent {
   enum ScopeSection {

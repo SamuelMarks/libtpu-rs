@@ -17,10 +17,10 @@ BEGIN_WEB_WGSL_MARKER: Final[str] = "<!-- BEGIN GENERATED WEB WGSL TABLE -->"
 END_WEB_WGSL_MARKER: Final[str] = "<!-- END GENERATED WEB WGSL TABLE -->"
 
 MAX_WEB_WGSL_PARITY_ABS_DIFF: Final[float] = 1.0e-6
-MAX_WEB_WASM_BROTLI_BYTES: Final[int] = 6 * 1024 * 1024
+MAX_WEB_WASM_BROTLI_BYTES: Final[int] = int(5.5 * 1024 * 1024)
 MIN_WASM_SIMD128_SPEEDUP_VS_SCALAR: Final[float] = 2.0
 MIN_WEB_WGSL_WORKLOAD_ROWS: Final[int] = 8
-EXPECTED_PROTO_DESCRIPTOR_COUNT: Final[int] = 741
+EXPECTED_PROTO_DESCRIPTOR_COUNT: Final[int] = 745
 EXPECTED_CSR_DESCRIPTOR_COUNT: Final[int] = 194_929
 EXPECTED_VLIW_CODECS: Final[tuple[str, ...]] = ("jfc", "dfc", "pfc", "vfc", "gfc", "iwc")
 
@@ -77,15 +77,15 @@ def default_web_wgsl_benchmark_section() -> WebWgslBenchmarkSection:
 
     Returns:
         Populated `WebWgslBenchmarkSection` satisfying all 4-way `Max |Δ| <= 1.0e-06` and
-        `.wasm.br <= 6.0 MiB` budgets.
+        `.wasm.br <= 5.5 MiB` budgets.
     """
     return {
-        "recorded_at_utc": "2026-12-27T08:00:00Z",
+        "recorded_at_utc": "2026-12-29T08:15:00Z",
         "host_os_arch": "Darwin arm64 + wasm32-unknown-unknown",
         "wgpu_backend_api": "Metal / BrowserWebGpu (WGSL)",
         "adapter_name": "Apple Silicon M-Series (wgpu + WebGPU)",
-        "wasm_raw_bytes": 9_520_957,
-        "wasm_brotli_bytes": 1_699_887,
+        "wasm_raw_bytes": 7_456_315,
+        "wasm_brotli_bytes": 1_638_171,
         "proto_descriptor_count": EXPECTED_PROTO_DESCRIPTOR_COUNT,
         "csr_descriptor_count": EXPECTED_CSR_DESCRIPTOR_COUNT,
         "workload_rows": [
@@ -374,7 +374,7 @@ def render_web_wgsl_section(section: WebWgslBenchmarkSection) -> str:
     lines: list[str] = [
         f"Host & Browser Target: `{section['host_os_arch']}` (`{section['wgpu_backend_api']}` on "
         f"`{section['adapter_name']}`, full-parity `libtpu_web.wasm` `{raw_mib:.2f} MiB` raw -> "
-        f"**`{br_mib:.2f} MiB` Brotli-11** `<= 6.00 MiB` budget, "
+        f"**`{br_mib:.2f} MiB` Brotli-11** `<= 5.50 MiB` budget, "
         f"`{section['proto_descriptor_count']}` `.proto` schemas + "
         f"`{section['csr_descriptor_count']:,}` CSRs intact, recorded "
         f"`{section['recorded_at_utc']}`).",

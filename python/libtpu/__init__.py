@@ -15,7 +15,6 @@ import re
 import struct
 import sys
 import types
-import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from re import Pattern
@@ -45,7 +44,7 @@ if TYPE_CHECKING:
     )
     TpuArray = npt.NDArray[_NumericScalar]
 
-__version__: str = "0.0.54"
+__version__: str = "0.0.55"
 
 _TCMALLOC_MAP_RE: Final[Pattern[str]] = re.compile(r"\blibtcmalloc[._-]")
 
@@ -83,7 +82,7 @@ def _suggest_tcmalloc_preload(
     platform: str | None = None,
     force_check: bool = False,
 ) -> None:
-    """Emits a `libtpu==0.0.54`-compatible `UserWarning` tip when TCMalloc is absent.
+    """Writes a `libtpu==0.0.55`-compatible `sys.stderr` tip when TCMalloc is absent.
 
     By default on `libtpu-rs` (whose pure-Rust allocator avoids C++ `glibc` heap fragmentation),
     the check runs only when `LIBTPU_WARN_TCMALLOC=1` is set in `os.environ` or `force_check=True`.
@@ -97,15 +96,14 @@ def _suggest_tcmalloc_preload(
     if not should_check:
         return
     active_platform = sys.platform if platform is None else platform
-    if active_platform.startswith("linux") and not _has_tcmalloc(
-        maps_path=maps_path,
-        platform=active_platform,
+    if (
+        active_platform.startswith("linux")
+        and not _has_tcmalloc(maps_path=maps_path, platform=active_platform)
+        and sys.stderr is not None
     ):
-        warnings.warn(
-            "libtpu performance tip: TCMalloc was not detected in /proc/self/maps; "
-            "consider preloading libtcmalloc.so.4 via LD_PRELOAD for large TPU workloads.",
-            UserWarning,
-            stacklevel=2,
+        sys.stderr.write(
+            "Tip: For better libtpu host performance, consider installing "
+            "google-perftools and preloading libtcmalloc via LD_PRELOAD.\n"
         )
 
 

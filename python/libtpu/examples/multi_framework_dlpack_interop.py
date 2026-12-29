@@ -1,4 +1,4 @@
-"""Cross-framework DLPack & AOT PJRT executable interoperability showcase (`0.0.54`).
+"""Cross-framework DLPack & AOT PJRT executable interoperability showcase (`0.0.55`).
 
 Demonstrates and validates:
 1. Zero-copy `DLPack` v1.0 tensor sharing across `libtpu.TpuClient` (`TpuBuffer`),
@@ -6,7 +6,7 @@ Demonstrates and validates:
    and `TensorFlow` `tf.experimental.dlpack`).
 2. Portable AOT PJRT executable serialization and deserialization
    (`TpuExecutable.serialize()` -> `TpuClient.deserialize_executable(...)`) with
-   `0.0.54` `PJRT_AbiVersion_Extension` (`ext_type = 20`) C-ABI verification.
+   `0.0.55` `PJRT_AbiVersion_Extension` (`ext_type = 20`, `v168`) C-ABI verification.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ class _PjrtExtensionBase(ctypes.Structure):
 
 
 class _PjrtApiHeader(ctypes.Structure):
-    """Leading C11 header fields of `PJRT_Api` (`v0.119`)."""
+    """Leading C11 header fields of `PJRT_Api` (`v0.120`)."""
 
     _fields_ = [
         ("struct_size", ctypes.c_size_t),
@@ -63,15 +63,15 @@ class _PjrtApiHeader(ctypes.Structure):
     ]
 
 
-def verify_pjrt_v0119_and_abi_version_extension(library_path: str) -> tuple[bool, int]:
-    """Verifies `PJRT_Api` `v0.119` and `PJRT_AbiVersion_Extension` (`ext_type = 20`).
+def verify_pjrt_v0120_and_abi_version_extension(library_path: str) -> tuple[bool, int]:
+    """Verifies `PJRT_Api` `v0.120` and `PJRT_AbiVersion_Extension` (`ext_type = 20`).
 
     Args:
         library_path: Path to the active `libtpu` shared object.
 
     Returns:
         Tuple `(abi_ok, minor_version)` confirming `struct_size == 1144`,
-        `minor_version >= 119`, and presence of `PJRT_AbiVersion_Extension` (`120` B).
+        `minor_version >= 120`, and presence of `PJRT_AbiVersion_Extension` (`120` B).
     """
     cdll = ctypes.CDLL(library_path)
     get_api = cdll.GetPjrtApi
@@ -95,8 +95,11 @@ def verify_pjrt_v0119_and_abi_version_extension(library_path: str) -> tuple[bool
             break
         cur_ext = int(node.next or 0)
         visited += 1
-    abi_ok = int(hdr.struct_size) == 1144 and int(hdr.minor_version) >= 119 and found_abi_ext
+    abi_ok = int(hdr.struct_size) == 1144 and int(hdr.minor_version) >= 120 and found_abi_ext
     return (abi_ok, int(hdr.minor_version))
+
+
+verify_pjrt_v0119_and_abi_version_extension = verify_pjrt_v0120_and_abi_version_extension
 
 
 def benchmark_dlpack_capsule_roundtrip_us(
@@ -229,10 +232,10 @@ def run_multi_framework_interop_showcase(
     if active_cfg.configure_env:
         libtpu.configure_library_path(for_jax=True, for_torchtpu=True, for_tensorflow=True)
     lib_path = resolve_active_library_path()
-    abi_ok, minor_ver = verify_pjrt_v0119_and_abi_version_extension(lib_path)
+    abi_ok, minor_ver = verify_pjrt_v0120_and_abi_version_extension(lib_path)
 
     aot_mlir = f"""
-module @multi_framework_aot_0_0_54 {{
+module @multi_framework_aot_0_0_55 {{
   func.func @main(%x: tensor<{active_cfg.hidden_dim}xf32>) -> tensor<{active_cfg.hidden_dim}xf32> {{
     %scale = stablehlo.constant dense<0.85> : tensor<{active_cfg.hidden_dim}xf32>
     %out = stablehlo.multiply %x, %scale : tensor<{active_cfg.hidden_dim}xf32>
@@ -314,7 +317,7 @@ module @multi_framework_aot_0_0_54 {{
         warm_step_median_ms=warm_ms,
         telemetry_snapshot=telemetry,
         extra_checks={
-            "pjrt_v0119_abi_extension_ok": abi_ok,
+            "pjrt_v0120_abi_extension_ok": abi_ok,
             "aot_serialize_deserialize_ok": aot_roundtrip_ok,
             "dlpack_zero_copy_chain_ok": dlpack_chain_ok,
             "dlpack_capsule_under_10us_ok": capsule_fast_ok,
@@ -365,7 +368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     cfg, emit_json = parse_example_cli_args(
         argv,
-        description="Run the libtpu 0.0.54 multi-framework DLPack & AOT PJRT interop showcase.",
+        description="Run the libtpu 0.0.55 multi-framework DLPack & AOT PJRT interop showcase.",
     )
     metrics = run_multi_framework_interop_showcase(cfg)
     return emit_example_result(metrics, emit_json=emit_json)

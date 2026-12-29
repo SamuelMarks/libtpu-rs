@@ -1,9 +1,11 @@
 syntax = "proto2";
 package xla.jellyfish.annotations;
 import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/debug_note_annotation.proto";
+import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/dma_locality_annotation.proto";
 import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/hppt_annotation.proto";
 import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/megacore_barrier_annotation.proto";
 import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/remote_sync_flag_locality_annotation.proto";
+import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/routing_table_index_annotation.proto";
 import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/self_chip_id_annotation.proto";
 import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/sync_flag_provenance_annotation.proto";
 import public "platforms/xla/service/jellyfish/lowering/llo_structured_annotations/payloads/sync_flag_wait_annotation.proto";
@@ -18,4 +20,6 @@ message LloAnnotationProto {
   optional .xla.jellyfish.annotations.SyncFlagProvenanceAnnotationProto sync_flag_provenance = 8;
   optional .xla.jellyfish.annotations.RemoteSyncFlagLocalityAnnotationProto remote_sync_flag_locality = 9;
   optional .xla.jellyfish.annotations.SelfChipIdAnnotationProto self_chip_id = 10;
+  optional .xla.jellyfish.annotations.RoutingTableIndexAnnotationProto routing_table_index = 11;
+  optional .xla.jellyfish.annotations.DmaLocalityAnnotationProto dma_locality = 12;
 }
