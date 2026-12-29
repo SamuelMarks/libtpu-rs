@@ -217,6 +217,15 @@ def _u(x: object) -> npt.NDArray[np.generic]:
     return np.asarray(getattr(x, "arr", x))
 
 
+def _uf(x: object) -> F32Array:
+    """Unwraps `_MockArray` or array-like `x` to a `float32` NumPy `ndarray`.
+
+    Args:
+        x: Wrapped or raw numeric array.
+    """
+    return np.asarray(getattr(x, "arr", x), dtype=np.float32)
+
+
 def _build_mock_framework_modules(
     *,
     num_devices: int = 4,
@@ -239,19 +248,17 @@ def _build_mock_framework_modules(
         float32=np.float32,
         bool_=np.bool_,
         asarray=lambda a: _MockArray(a),
-        matmul=lambda a, b, **_kw: _MockArray(np.matmul(_u(a), _u(b)).astype(np.float32)),
+        matmul=lambda a, b, **_kw: _MockArray(np.matmul(_uf(a), _uf(b)).astype(np.float32)),
         maximum=lambda a, b: _MockArray(np.maximum(_u(a), _u(b))),
         max=lambda a, axis=-1, keepdims=False: _MockArray(
-            np.max(_u(a).astype(np.float32), axis=axis, keepdims=True)
-            if keepdims
-            else np.max(_u(a).astype(np.float32), axis=axis)
+            np.max(_uf(a), axis=axis, keepdims=True) if keepdims else np.max(_uf(a), axis=axis)
         ),
-        abs=lambda a: _MockArray(np.abs(_u(a))),
-        log2=lambda a: _MockArray(np.log2(_u(a))),
-        ceil=lambda a: _MockArray(np.ceil(_u(a))),
-        exp2=lambda a: _MockArray(np.exp2(_u(a))),
-        round=lambda a: _MockArray(np.round(_u(a).astype(np.float32))),
-        sqrt=lambda a: _MockArray(np.sqrt(_u(a))),
+        abs=lambda a: _MockArray(np.abs(_uf(a))),
+        log2=lambda a: _MockArray(np.log2(_uf(a))),
+        ceil=lambda a: _MockArray(np.ceil(_uf(a))),
+        exp2=lambda a: _MockArray(np.exp2(_uf(a))),
+        round=lambda a: _MockArray(np.round(_uf(a))),
+        sqrt=lambda a: _MockArray(np.sqrt(_uf(a))),
         mean=lambda a: _MockArray(
             np.array(float(np.mean(_u(a).astype(np.float64))), dtype=np.float32)
         ),
@@ -403,8 +410,8 @@ def _build_mock_framework_modules(
             "bfloat16": "bf16",
             "float32": "f32",
             "tensor": lambda a, **_kw: _MockArray(np.asarray(a, dtype=np.float32)),
-            "matmul": lambda a, b: _MockArray(np.matmul(_u(a), _u(b)).astype(np.float32)),
-            "relu": lambda a: _MockArray(np.maximum(_u(a), 0.0)),
+            "matmul": lambda a, b: _MockArray(np.matmul(_uf(a), _uf(b)).astype(np.float32)),
+            "relu": lambda a: _MockArray(np.maximum(_uf(a), np.float32(0.0))),
             "mean": lambda a: _MockArray(
                 np.array(float(np.mean(_u(a).astype(np.float64))), dtype=np.float32)
             ),
@@ -437,7 +444,7 @@ def _build_mock_framework_modules(
                 matmul=lambda a, b: _MockArray(np.matmul(_u(a), _u(b)).astype(np.float32))
             ),
             "math": SimpleNamespace(
-                sqrt=lambda a: _MockArray(np.sqrt(_u(a))),
+                sqrt=lambda a: _MockArray(np.sqrt(_uf(a))),
                 sigmoid=lambda a: _MockArray(1.0 / (1.0 + np.exp(-_u(a).astype(np.float64)))),
             ),
             "tensor_scatter_nd_add": _scatter_nd_add,
@@ -746,8 +753,13 @@ def test_benchmark_runner_env_subprocesses_bug_catchers_and_cli(
     assert bench.resolve_release_or_default_library_path() == str(fake_lib)
 
     monkeypatch.delenv("TPU_LIBRARY_PATH", raising=False)
+    fake_rel_dir = tmp_path / "release"
+    fake_rel_dir.mkdir(parents=True, exist_ok=True)
+    for rel_lib_name in ("libtpu.dylib", "libtpu.so", "tpu.dll"):
+        (fake_rel_dir / rel_lib_name).write_bytes(b"stub")
     monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path))
     resolved_default = bench.resolve_release_or_default_library_path()
+    assert Path(resolved_default).parent == fake_rel_dir.resolve()
     assert os.path.basename(resolved_default).startswith(("libtpu", "tpu"))
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
     with (

@@ -153,7 +153,7 @@ def numpy_reference_keras_swiglu_block(
     silu_gate = gate / (1.0 + np.exp(-gate))
     hidden = quantize_bf16_f64(silu_gate * up)
     proj = hidden @ quantize_bf16_f64(w_down)
-    return xq + proj
+    return np.asarray(xq + proj, dtype=np.float64)
 
 
 def _has_nonempty_xplane(trace_dir: Path) -> bool:

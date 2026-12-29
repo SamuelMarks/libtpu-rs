@@ -3088,16 +3088,14 @@ def verify_binary_vtable_abi(cdylib_path: Path) -> list[str]:
 
 
 def build_c_api_cdylib(repo_root: Path) -> None:
-    """Compiles ONLY the `cdylib` target of `libtpu-c-api`, skipping `.a` `staticlib` archiving.
+    """Compiles the `cdylib` targets of `libtpu-c-api` and `libtpu-py`, skipping `staticlib`.
 
     Args:
         repo_root: Path to the workspace root directory.
     """
-    print("==> [build] Linking libtpu-c-api shared library (cdylib only)...")
-    run_command(
-        ["cargo", "rustc", "-p", "libtpu-c-api", "--lib", "--crate-type", "cdylib"],
-        cwd=repo_root,
-    )
+    print("==> [build] Linking libtpu-c-api & libtpu-py shared libraries (cdylib only)...")
+    for args in (["-p", "libtpu-c-api"], ["-p", "libtpu-py", "--features", "extension-module"]):
+        run_command(["cargo", "rustc", *args, "--lib", "--crate-type", "cdylib"], cwd=repo_root)
 
 
 def hook_abi(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import runpy
+import subprocess
 import sys
 import time
 from collections.abc import Sequence
@@ -860,22 +861,23 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     cpuinfo_file.write_text("flags : fpu avx512f avx512_bf16 amx_bf16\n", encoding="utf-8")
     assert "amx_bf16" in ub._probe_host_cpu_flags(proc_cpuinfo=cpuinfo_file)
     assert (
-        ub._probe_host_cpu_flags(
-            proc_cpuinfo=tmp_path / "no_cpuinfo",
-            darwin_bf16_override=True,
-        )
+        ub._probe_host_cpu_flags(proc_cpuinfo=tmp_path / "no", darwin_bf16_override=True)
         == "feat_bf16"
     )
-    assert (
-        ub._probe_host_cpu_flags(
-            proc_cpuinfo=tmp_path / "no_cpuinfo",
-            darwin_bf16_override=False,
-        )
-        == ""
-    )
+    assert ub._probe_host_cpu_flags(proc_cpuinfo=tmp_path / "no", darwin_bf16_override=False) == ""
     assert isinstance(ub._probe_host_cpu_flags(proc_cpuinfo=tmp_path / "no_cpuinfo"), str)
     from unittest.mock import patch as _patch_os
 
+    with (
+        _patch_os.object(sys, "platform", "darwin"),
+        _patch_os(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["sysctl"], 0, "1\n", ""),
+        ),
+    ):
+        assert ub._probe_host_cpu_flags(proc_cpuinfo=tmp_path / "no_cpuinfo") == "feat_bf16"
+    with _patch_os.object(sys, "platform", "linux"):
+        assert ub._probe_host_cpu_flags(proc_cpuinfo=tmp_path / "no_cpuinfo") == ""
     with _patch_os.object(Path, "read_text", side_effect=OSError("unreadable")):
         assert ub._probe_host_cpu_flags(proc_cpuinfo=cpuinfo_file) == ""
 

@@ -97,7 +97,7 @@ def resolve_release_or_default_library_path() -> str:
     release_candidates.extend(
         (
             REPO_ROOT / "target" / "release" / lib_name,
-            Path("/Users/samuel/repos/shared-cargo-target/global-target/release") / lib_name,
+            REPO_ROOT.parent / "shared-cargo-target" / "global-target" / "release" / lib_name,
         )
     )
     existing_cands = [cand.resolve() for cand in release_candidates if cand.is_file()]

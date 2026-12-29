@@ -140,3 +140,11 @@ Licensed under either of:
 at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.
+
+---
+
+## Acknowledgements
+
+We extend our deepest, most heartfelt gratitude to the **[TensorFlow Research Cloud (TPU Research Cloud / TRC)](https://sites.research.google/trc/)** programme, **Google Research**, **Google Cloud**, and the philanthropic spirit exemplified by **[Google.org](https://www.google.org/)** and Google's enduring patronage of open scientific inquiry.
+
+Without their extraordinary generosity in opening the doors of frontier Cloud TPU supercomputing silicon (`v4`, `v5e`, `v5p`, `v6e`, and multi-host optical pods) to independent researchers and open-source builders around the globe, a clean-room endeavour of this magnitude could never have blossomed from theoretical ambition into empirically verified reality. By placing world-class accelerator infrastructure within reach of curious minds everywhere—free of commercial gatekeeping and animated by a genuine belief in advancing the global commons of machine-learning knowledge—the **TPU Research Cloud** and **Google.org**'s broader ethos of public-good innovation stand as a luminous testament to what happens when industry titans uplift open science. Every live silicon proof, cycle-accurate VLIW trace, `VFIO`/`Gasket` hardware handshake, and multi-framework differential benchmark in this repository owes an immense debt of thanks to their munificent support.
