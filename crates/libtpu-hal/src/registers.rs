@@ -24,10 +24,14 @@ mod csr_bitfield_catalog;
 /// `#[repr(C)]` Gasket/VFIO `ioctl` structs, HIB/PLL/ICI bitflags, and PMU calibration.
 ///
 mod gasket_vfio_ioctl_defs;
+/// Lifted SR-IOV VF `FirmwareQueueOffsets` and MSI-X interrupt control node tables (`v5e`–`v7x`).
+///
+mod vf_firmware_queue_offsets;
 
 pub use self::chip_register_map::*;
 pub use self::csr_bitfield_catalog::*;
 pub use self::gasket_vfio_ioctl_defs::*;
+pub use self::vf_firmware_queue_offsets::*;
 
 /// Unit tests for register bitflags, descriptors, and PMU calibration.
 ///

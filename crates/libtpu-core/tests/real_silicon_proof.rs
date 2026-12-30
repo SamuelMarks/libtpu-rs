@@ -24,7 +24,11 @@ mod real_silicon_proof_integration {
     //! End-to-end integration tests for `RealSiliconProofSuite` (`Proofs 1..=6` & Honesty Gate).
 
     use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
     use std::time::Instant;
+
+    /// Serializes exclusive `/dev/vfio/*` and `/dev/accel*` hardware tests within the test binary.
+    static LIVE_HW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     use libtpu_core::compiler::CompiledProgram;
     use libtpu_core::config::{ExecutionBackendProvenance, TpuExecutionTargetMode, TpuInitConfig};
@@ -80,6 +84,9 @@ mod real_silicon_proof_integration {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn test_uncheatable_6_proof_gate_and_scientific_honesty_contract() -> LibTpuResult<()> {
+        let _hw_guard = LIVE_HW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // 1. Legacy 5-proof + upgraded 6-proof passing checks across v4, v5e, v5p, v6e
         for (tpu_gen, tf, hbm_bw, ici_bw) in [
             (TpuGeneration::V4, 248.0, 960.0, 192.0),
@@ -270,6 +277,9 @@ mod real_silicon_proof_integration {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn test_live_physical_cloud_tpu_uncheatable_6_proofs() -> LibTpuResult<()> {
+        let _hw_guard = LIVE_HW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let require_physical = std::env::var("LIBTPU_REQUIRE_PHYSICAL_SILICON")
             .or_else(|_| std::env::var("LIBTPU_REQUIRE_REAL_HARDWARE"))
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -321,7 +331,6 @@ mod real_silicon_proof_integration {
             "--tpu_driver_mode=hardware --xla_tpu_disable_dead_output_elision=true --xla_tpu_enable_pure_output_memoization=false",
         )?;
         let proc_status = Path::new("/proc/self/status");
-        let rss_before = RealSiliconProofSuite::read_vm_rss_bytes_from_path(proc_status);
 
         let strict_hal = try_create_default_hal(&cfg)?;
         let pci_att = strict_hal.pci_device_attachment();
@@ -369,8 +378,12 @@ mod real_silicon_proof_integration {
         let program = CompiledProgram::compile("mlir", mlir.as_bytes(), &[])?;
 
         // Allocate and write 33 distinct 128 MiB BF16 buffers (>= 4.125 GiB written HBM!)
+        // Measure `VmRSS` around the 4.125 GiB device HBM allocation + H2D write loop so host
+        // pattern staging does not conflate with per-tensor HBM backing (< 128 MiB RSS growth).
         let mut hbm_addrs = Vec::with_capacity(33);
         let mut pattern_buf = vec![0_u8; mat_bytes];
+        pattern_buf.fill(0x3C);
+        let rss_before = RealSiliconProofSuite::read_vm_rss_bytes_from_path(proc_status);
         for idx in 0..33_usize {
             let fill_u16 = 0x3C00_u16.wrapping_add(u16::try_from(idx).unwrap_or(0));
             for pair in pattern_buf.chunks_exact_mut(2) {
@@ -384,10 +397,11 @@ mod real_silicon_proof_integration {
             strict_hal.write_device_memory(DeviceId(0), addr, &pattern_buf)?;
             hbm_addrs.push(addr);
         }
+        drop(pattern_buf);
         let rss_after = RealSiliconProofSuite::read_vm_rss_bytes_from_path(proc_status);
 
         let layout = GenerationGcsrLayout::for_generation(generation);
-        let csr_before = SiliconProof4GcsrSnapshot::default();
+        let csr_before = strict_hal.sample_volatile_silicon_gcsr_snapshot(DeviceId(0));
 
         let inputs_a: Vec<_> = hbm_addrs.iter().copied().take(9).collect();
         let inputs_b: Vec<_> = hbm_addrs.iter().copied().skip(1).take(9).collect();
@@ -414,6 +428,7 @@ mod real_silicon_proof_integration {
         let mut head_b = [0_u8; 64];
         strict_hal.read_device_memory(DeviceId(0), out_a, &mut head_a)?;
         strict_hal.read_device_memory(DeviceId(0), out_b, &mut head_b)?;
+        let csr_after = strict_hal.sample_volatile_silicon_gcsr_snapshot(DeviceId(0));
 
         for addr in hbm_addrs {
             let _ = strict_hal.deallocate_device_memory(DeviceId(0), addr);
@@ -454,15 +469,7 @@ mod real_silicon_proof_integration {
             },
             &SiliconGate6Proof5VolatileBarCsr {
                 before: csr_before,
-                after: SiliconProof4GcsrSnapshot {
-                    pc: 64,
-                    vwait_sync_flag_state: 1,
-                    vwait_counter: 1,
-                    pmu_mxu_cycles: 1,
-                    pmu_vpu_cycles: 0,
-                    pmu_hbm_bytes: 1,
-                    pmu_ici_bytes: 0,
-                },
+                after: csr_after,
             },
             &SiliconGate6Proof6FreshInputParity {
                 memoization_policy: cfg.output_memoization_policy(),
@@ -495,6 +502,282 @@ mod real_silicon_proof_integration {
                 serde_json::to_string_pretty(&summary).unwrap_or_default(),
             )?;
         }
+        Ok(())
+    }
+
+    /// Progressive Live Cloud TPU Canary Bring-Up (`REAL_1_TODO_PLAN.md` §8.2):
+    /// - **Canary 1**: Replay captured golden `scalar_add.imem.bin` & `matmul_256x256_bf16.imem.bin`.
+    /// - **Canary 2**: Pure-Rust `libtpu-rs`-compiled `scalar_add` & `vector_add_f32` (`Max |Δ| == 0.0`).
+    /// - **Canary 3**: Pure-Rust `libtpu-rs`-compiled `matmul_128x128_bf16` & `matmul_256x256_bf16` on `MXU`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_live_physical_cloud_tpu_canaries_1_to_3() -> LibTpuResult<()> {
+        let _hw_guard = LIVE_HW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let require_physical = std::env::var("LIBTPU_REQUIRE_PHYSICAL_SILICON")
+            .or_else(|_| std::env::var("LIBTPU_REQUIRE_REAL_HARDWARE"))
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let sysfs_pci = Path::new("/sys/bus/pci/devices");
+        let dev_root = Path::new("/dev");
+        let Some((generation, _driver_mode, chip_count)) =
+            RealSiliconProofSuite::probe_sysfs_physical_tpu_presence(sysfs_pci, dev_root)?
+        else {
+            if require_physical {
+                return Err(LibTpuError::real_hardware_compute_unavailable(
+                    0,
+                    "unknown",
+                    "OfflineUnattached",
+                    "NoPciDevice",
+                    "PhysicalSiliconStrict",
+                    String::from("LIBTPU_REQUIRE_REAL_HARDWARE=1 set without 0x1ae0 PCIe TPU"),
+                ));
+            }
+            return Ok(());
+        };
+        if !require_physical {
+            return Ok(());
+        }
+
+        let mut cfg = TpuInitConfig {
+            generation,
+            chips_per_host_bounds: ChipCoordinates::new(chip_count, 1, 1),
+            ..TpuInitConfig::default()
+        };
+        cfg.apply_init_args(
+            "--tpu_driver_mode=hardware --xla_tpu_disable_dead_output_elision=true --xla_tpu_enable_pure_output_memoization=false",
+        )?;
+        let strict_hal = try_create_default_hal(&cfg)?;
+        assert_eq!(
+            strict_hal.compute_execution_provenance(DeviceId(0)),
+            ComputeExecutionProvenance::PhysicalAsicTensorCore
+        );
+
+        let gemm0 = global_host_gemm_invocations();
+        let vm0 = global_host_vm_bundle_executions();
+
+        // ---------------- Canary 1: Captured Golden IMEM Replay ----------------
+        let gen_dir = match generation {
+            TpuGeneration::V6e | TpuGeneration::V7x => Some("v6e"),
+            TpuGeneration::V5p => Some("v5p"),
+            TpuGeneration::V5e => Some("v5e"),
+            TpuGeneration::V4 | TpuGeneration::V4Lite => Some("v4"),
+            TpuGeneration::V2 | TpuGeneration::V3 => None,
+        };
+        if let Some(gdir) = gen_dir {
+            let trace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/reverse_engineering/golden_mmio_traces")
+                .join(gdir);
+            let scalar_imem = std::fs::read(trace_root.join("scalar_add.imem.bin"))?;
+            let s_in0 = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(4096),
+            )?;
+            let s_in1 = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(4096),
+            )?;
+            let s_out = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(4096),
+            )?;
+            let mut b0 = vec![0_u8; 4096];
+            let mut b1 = vec![0_u8; 4096];
+            b0.get_mut(..4)
+                .unwrap_or(&mut [])
+                .copy_from_slice(&3.5_f32.to_le_bytes());
+            b1.get_mut(..4)
+                .unwrap_or(&mut [])
+                .copy_from_slice(&4.25_f32.to_le_bytes());
+            strict_hal.write_device_memory(DeviceId(0), s_in0, &b0)?;
+            strict_hal.write_device_memory(DeviceId(0), s_in1, &b1)?;
+            strict_hal.write_device_memory(DeviceId(0), s_out, &[0_u8; 4096])?;
+            let _ = strict_hal.replay_raw_imem_binary(
+                DeviceId(0),
+                &scalar_imem,
+                &[s_out],
+                &[s_in0, s_in1],
+                10_000,
+            )?;
+            let mut s_res = [0_u8; 4];
+            strict_hal.read_device_memory(DeviceId(0), s_out, &mut s_res)?;
+            let got_scalar = f32::from_le_bytes(s_res);
+            assert!(
+                (got_scalar - 7.75_f32).abs() == 0.0,
+                "Canary 1 golden scalar_add mismatch: expected 7.75, got {got_scalar}"
+            );
+
+            let mm_imem = std::fs::read(trace_root.join("matmul_256x256_bf16.imem.bin"))?;
+            let mm_in_bytes = 256 * 256 * 2;
+            let mm_out_bytes = 256 * 256 * 4;
+            let m_a = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(mm_in_bytes),
+            )?;
+            let m_b = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(mm_in_bytes),
+            )?;
+            let m_c = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(mm_out_bytes),
+            )?;
+            let mut ones_bf16 = vec![0_u8; mm_in_bytes];
+            for pair in ones_bf16.chunks_exact_mut(2) {
+                pair.copy_from_slice(&0x3F80_u16.to_le_bytes());
+            }
+            strict_hal.write_device_memory(DeviceId(0), m_a, &ones_bf16)?;
+            strict_hal.write_device_memory(DeviceId(0), m_b, &ones_bf16)?;
+            strict_hal.write_device_memory(DeviceId(0), m_c, &vec![0_u8; mm_out_bytes])?;
+            let _ = strict_hal.replay_raw_imem_binary(
+                DeviceId(0),
+                &mm_imem,
+                &[m_c],
+                &[m_a, m_b],
+                10_000,
+            )?;
+            let mut c_out = vec![0_u8; mm_out_bytes];
+            strict_hal.read_device_memory(DeviceId(0), m_c, &mut c_out)?;
+            for (idx, chunk4) in c_out.chunks_exact(4).enumerate() {
+                let mut arr = [0_u8; 4];
+                arr.copy_from_slice(chunk4);
+                let val = f32::from_le_bytes(arr);
+                assert!(
+                    (val - 256.0_f32).abs() == 0.0,
+                    "Canary 1 golden matmul_256x256_bf16 mismatch at elem {idx}: got {val}"
+                );
+            }
+            for addr in [s_in0, s_in1, s_out, m_a, m_b, m_c] {
+                let _ = strict_hal.deallocate_device_memory(DeviceId(0), addr);
+            }
+        }
+
+        // ---------------- Canary 2: libtpu-rs Compiled scalar_add & vector_add_f32 ----------------
+        let scalar_mlir = "\
+module @canary2_scalar {
+  func.func public @main(%a: tensor<f32>, %b: tensor<f32>) -> tensor<f32> {
+    %0 = stablehlo.add %a, %b : tensor<f32>
+    return %0 : tensor<f32>
+  }
+}";
+        let p_scalar = CompiledProgram::compile("mlir", scalar_mlir.as_bytes(), &[])?;
+        let sa = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let sb = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let sc = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let mut sba = vec![0_u8; 4096];
+        let mut sbb = vec![0_u8; 4096];
+        sba.get_mut(..4).unwrap_or(&mut []).copy_from_slice(&12.5_f32.to_le_bytes());
+        sbb.get_mut(..4).unwrap_or(&mut []).copy_from_slice(&19.25_f32.to_le_bytes());
+        strict_hal.write_device_memory(DeviceId(0), sa, &sba)?;
+        strict_hal.write_device_memory(DeviceId(0), sb, &sbb)?;
+        strict_hal.write_device_memory(DeviceId(0), sc, &[0_u8; 4096])?;
+        strict_hal.execute_program(DeviceId(0), &p_scalar, &[sa, sb], &[sc])?;
+        let mut sc_bytes = [0_u8; 4];
+        strict_hal.read_device_memory(DeviceId(0), sc, &mut sc_bytes)?;
+        assert!(
+            (f32::from_le_bytes(sc_bytes) - 31.75_f32).abs() == 0.0,
+            "Canary 2 scalar_add mismatch: got {}",
+            f32::from_le_bytes(sc_bytes)
+        );
+
+        let vec_mlir = "\
+module @canary2_vec {
+  func.func public @main(%a: tensor<1024xf32>, %b: tensor<1024xf32>) -> tensor<1024xf32> {
+    %0 = stablehlo.add %a, %b : tensor<1024xf32>
+    return %0 : tensor<1024xf32>
+  }
+}";
+        let p_vec = CompiledProgram::compile("mlir", vec_mlir.as_bytes(), &[])?;
+        let va = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let vb = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let vc = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let mut vba = vec![0_u8; 4096];
+        let mut vbb = vec![0_u8; 4096];
+        for (i, (ca, cb)) in vba.chunks_exact_mut(4).zip(vbb.chunks_exact_mut(4)).enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let fa = (i as f32).mul_add(0.5, 1.0);
+            #[allow(clippy::cast_precision_loss)]
+            let fb = (i as f32).mul_add(1.25, -3.0);
+            ca.copy_from_slice(&fa.to_le_bytes());
+            cb.copy_from_slice(&fb.to_le_bytes());
+        }
+        strict_hal.write_device_memory(DeviceId(0), va, &vba)?;
+        strict_hal.write_device_memory(DeviceId(0), vb, &vbb)?;
+        strict_hal.write_device_memory(DeviceId(0), vc, &[0_u8; 4096])?;
+        strict_hal.execute_program(DeviceId(0), &p_vec, &[va, vb], &[vc])?;
+        let mut vbc = vec![0_u8; 4096];
+        strict_hal.read_device_memory(DeviceId(0), vc, &mut vbc)?;
+        for (i, cc) in vbc.chunks_exact(4).enumerate() {
+            let mut arr = [0_u8; 4];
+            arr.copy_from_slice(cc);
+            let got = f32::from_le_bytes(arr);
+            #[allow(clippy::cast_precision_loss)]
+            let exp = (i as f32).mul_add(0.5, 1.0) + (i as f32).mul_add(1.25, -3.0);
+            assert!(
+                (got - exp).abs() == 0.0,
+                "Canary 2 vector_add_f32 mismatch at {i}: expected {exp}, got {got}"
+            );
+        }
+        for addr in [sa, sb, sc, va, vb, vc] {
+            let _ = strict_hal.deallocate_device_memory(DeviceId(0), addr);
+        }
+
+        // ---------------- Canary 3: libtpu-rs Compiled 128x128 & 256x256 BF16 Matmul ----------------
+        for dim in [128_usize, 256_usize] {
+            let mm_mlir = format!(
+                "module @canary3_mm_{dim} {{\n\
+                   func.func public @main(%a: tensor<{dim}x{dim}xbf16>, %b: tensor<{dim}x{dim}xbf16>) -> tensor<{dim}x{dim}xf32> {{\n\
+                     %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<{dim}x{dim}xbf16>, tensor<{dim}x{dim}xbf16>) -> tensor<{dim}x{dim}xf32>\n\
+                     return %0 : tensor<{dim}x{dim}xf32>\n\
+                   }}\n\
+                 }}\n"
+            );
+            let p_mm = CompiledProgram::compile("mlir", mm_mlir.as_bytes(), &[])?;
+            let in_sz = dim * dim * 2;
+            let out_sz = dim * dim * 4;
+            let da = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(in_sz))?;
+            let db = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(in_sz))?;
+            let dc = strict_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(out_sz))?;
+            let mut ba = vec![0_u8; in_sz];
+            let mut bb = vec![0_u8; in_sz];
+            // A = 1.5 (0x3FC0), B = 2.0 (0x4000) -> A @ B = 3.0 * dim exact in BF16->F32!
+            for pair in ba.chunks_exact_mut(2) {
+                pair.copy_from_slice(&0x3FC0_u16.to_le_bytes());
+            }
+            for pair in bb.chunks_exact_mut(2) {
+                pair.copy_from_slice(&0x4000_u16.to_le_bytes());
+            }
+            strict_hal.write_device_memory(DeviceId(0), da, &ba)?;
+            strict_hal.write_device_memory(DeviceId(0), db, &bb)?;
+            strict_hal.write_device_memory(DeviceId(0), dc, &vec![0_u8; out_sz])?;
+            strict_hal.execute_program(DeviceId(0), &p_mm, &[da, db], &[dc])?;
+            let mut bc = vec![0_u8; out_sz];
+            strict_hal.read_device_memory(DeviceId(0), dc, &mut bc)?;
+            #[allow(clippy::cast_precision_loss)]
+            let expected = 3.0_f32 * (dim as f32);
+            for (i, chunk4) in bc.chunks_exact(4).enumerate() {
+                let mut arr = [0_u8; 4];
+                arr.copy_from_slice(chunk4);
+                let got = f32::from_le_bytes(arr);
+                assert!(
+                    (got - expected).abs() == 0.0,
+                    "Canary 3 matmul_{dim}x{dim}_bf16 mismatch at elem {i}: expected {expected}, got {got}"
+                );
+            }
+            for addr in [da, db, dc] {
+                let _ = strict_hal.deallocate_device_memory(DeviceId(0), addr);
+            }
+        }
+
+        assert_eq!(global_host_gemm_invocations(), gemm0);
+        assert_eq!(global_host_vm_bundle_executions(), vm0);
+        strict_hal.release_hardware_resources();
         Ok(())
     }
 }

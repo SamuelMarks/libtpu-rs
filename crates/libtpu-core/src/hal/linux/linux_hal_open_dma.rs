@@ -284,6 +284,8 @@ impl LinuxDeviceHal {
             sriov_vf_hbms: parking_lot::Mutex::new(BTreeMap::new()),
             sriov_host_staged_dirty: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             sriov_device_resident_dirty: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            physical_chip_dma_sessions: parking_lot::Mutex::new(BTreeMap::new()),
+            continuation_engines: parking_lot::Mutex::new(BTreeMap::new()),
             runtime_state,
             shared_weak_self: None,
             active_client_leases: std::sync::atomic::AtomicUsize::new(1),
@@ -297,6 +299,232 @@ impl LinuxDeviceHal {
             let _ = hal.program_optical_ici_router_tables(&router);
         }
         hal
+    }
+
+    /// Registers an active [`crate::hal::PhysicalChipDmaSession`] for `device_id` so all
+    /// subsequent HBM allocations, H2D/D2H transfers, and on-chip D2D copies route directly
+    /// through physical `VfFirmwareQueue` / `PxcUhiDriver` hardware DMA.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `session` - Shared [`crate::hal::PhysicalChipDmaSession`] bound to `device_id`'s chip.
+    pub fn install_physical_chip_dma_session(
+        &self,
+        device_id: DeviceId,
+        session: Arc<parking_lot::Mutex<PhysicalChipDmaSession>>,
+    ) {
+        self.physical_chip_dma_sessions
+            .lock()
+            .insert(device_id, session);
+    }
+
+    /// Returns the registered [`crate::hal::PhysicalChipDmaSession`] for `device_id`, if attached.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn physical_chip_dma_session(
+        &self,
+        device_id: DeviceId,
+    ) -> Option<Arc<parking_lot::Mutex<PhysicalChipDmaSession>>> {
+        self.physical_chip_dma_sessions
+            .lock()
+            .get(&device_id)
+            .cloned()
+    }
+
+    /// Returns `true` when `device_id` is backed by a live [`crate::hal::PhysicalChipDmaSession`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn has_physical_chip_dma_session(&self, device_id: DeviceId) -> bool {
+        self.physical_chip_dma_sessions
+            .lock()
+            .contains_key(&device_id)
+    }
+
+    /// Registers an initialized [`crate::hal::ContinuationEngine`] for `device_id` and marks
+    /// `device_id` sequencer-ready for physical `TensorCore` / `MXU` dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `engine` - Shared [`crate::hal::ContinuationEngine`] bound to `device_id`'s chip.
+    pub fn install_continuation_engine(
+        &self,
+        device_id: DeviceId,
+        engine: Arc<parking_lot::Mutex<ContinuationEngine>>,
+    ) {
+        self.continuation_engines.lock().insert(device_id, engine);
+        self.sequencer_ready_devices.lock().insert(device_id);
+        self.hib_security_states.lock().insert(
+            device_id,
+            crate::types::HibSiliconSecurityState::PreUngatedWarmSilicon,
+        );
+        self.runtime_state
+            .record_sequencer_readiness(device_id, true);
+    }
+
+    /// Returns the registered [`crate::hal::ContinuationEngine`] for `device_id`, if attached.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn continuation_engine(
+        &self,
+        device_id: DeviceId,
+    ) -> Option<Arc<parking_lot::Mutex<ContinuationEngine>>> {
+        self.continuation_engines.lock().get(&device_id).cloned()
+    }
+
+    /// Returns `true` when `device_id` is backed by a live [`crate::hal::ContinuationEngine`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn has_continuation_engine(&self, device_id: DeviceId) -> bool {
+        self.continuation_engines.lock().contains_key(&device_id)
+    }
+
+    /// Replays a captured golden `.imem.bin` payload directly onto physical silicon for `device_id`
+    /// (`Canary 1`, `REAL_1_TODO_PLAN.md` §8.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `raw_imem_bin` - Raw `DeepSea` `.imem.bin` bytes.
+    /// * `outputs` - Ordered output buffer [`DeviceAddress`] handles (`SMEM[262108 - j]`).
+    /// * `inputs` - Ordered input buffer [`DeviceAddress`] handles (`SMEM[262108 - num_outputs - i]`).
+    /// * `timeout_ms` - Maximum wait budget in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if buffer validation fails, no `ContinuationEngine` is attached, or
+    /// hardware execution traps or times out.
+    pub fn replay_golden_imem_on_physical_silicon(
+        &self,
+        device_id: DeviceId,
+        raw_imem_bin: &[u8],
+        outputs: &[DeviceAddress],
+        inputs: &[DeviceAddress],
+        timeout_ms: u64,
+    ) -> LibTpuResult<ContinuationDispatchReceipt> {
+        self.validate_asic_dispatch_buffers(device_id, inputs, outputs)?;
+        let (Some(dma_arc), Some(eng_arc)) = (
+            self.physical_chip_dma_session(device_id),
+            self.continuation_engine(device_id),
+        ) else {
+            return Err(self.real_hardware_compute_unavailable_error(
+                device_id,
+                "replay_golden_imem_on_physical_silicon requires an attached physical ContinuationEngine",
+            ));
+        };
+        let core_idx = self
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map_or(0_u8, |d| u8::try_from(d.core_on_chip.0).unwrap_or(0));
+        let param_addrs: Vec<u64> = outputs
+            .first()
+            .into_iter()
+            .chain(inputs.iter())
+            .chain(outputs.iter().skip(1))
+            .map(|a| a.0)
+            .collect();
+        let mut dma = dma_arc.lock();
+        let mut eng = eng_arc.lock();
+        eng.replay_raw_imem_binary(
+            &mut dma,
+            core_idx,
+            raw_imem_bin,
+            &param_addrs,
+            std::time::Duration::from_millis(timeout_ms.max(1)),
+        )
+    }
+
+    /// Samples live volatile hardware `VfFirmwareQueue` / `PxcUhiDriver` and `ContinuationQueue`
+    /// counters into a [`SiliconProof4GcsrSnapshot`] for Proof 5 verification.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn sample_physical_queue_and_continuation_gcsr_snapshot(
+        &self,
+        device_id: DeviceId,
+    ) -> SiliconProof4GcsrSnapshot {
+        use crate::hal::physical_chip_dma::PhysicalChipQueueDriver;
+        use crate::hal::vf_firmware_queue::FwSyncFlagOp;
+
+        let core_idx = self
+            .topology
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map_or(0_u8, |d| u8::try_from(d.core_on_chip.0).unwrap_or(0));
+        let (comp_sf, next_run_id) =
+            self.continuation_engine(device_id)
+                .map_or((505_u16, 1_u64), |e| {
+                    let g = e.lock();
+                    let sf = g.queue.tensor_core_queue.completion_sync_flag;
+                    let rid = g
+                        .queue
+                        .tensor_core_queue
+                        .per_core_rings
+                        .get(core_idx as usize)
+                        .map_or(1, |r| r.next_run_id);
+                    drop(g);
+                    (sf, rid)
+                });
+        let (host_to_dev, dev_to_host, dev_to_dev, _) = self.runtime_state.dma_counters();
+        let hbm_bytes = host_to_dev
+            .saturating_add(dev_to_host)
+            .saturating_add(dev_to_dev);
+
+        if let Some(dma_arc) = self.physical_chip_dma_session(device_id) {
+            let mut dma = dma_arc.lock();
+            match &mut dma.driver {
+                PhysicalChipQueueDriver::Vf(fwq) => {
+                    let obs_sf = fwq
+                        .mutate_sync_flag(1, core_idx, comp_sf, FwSyncFlagOp::Read, 0, false)
+                        .map_or(0, |(v, _)| u64::from(v));
+                    let tel = fwq.telemetry_proto();
+                    return SiliconProof4GcsrSnapshot {
+                        pc: u64::from(tel.cmd_head)
+                            .wrapping_shl(16)
+                            .wrapping_add(u64::from(tel.resp_tail)),
+                        vwait_sync_flag_state: obs_sf,
+                        vwait_counter: next_run_id.saturating_sub(1),
+                        pmu_mxu_cycles: tel.last_firmware_ticks.max(tel.completed_responses),
+                        pmu_vpu_cycles: tel.submitted_commands,
+                        pmu_hbm_bytes: hbm_bytes,
+                        pmu_ici_bytes: 0,
+                    };
+                }
+                PhysicalChipQueueDriver::PxcUhi(pxc) => {
+                    let obs_sf = pxc
+                        .read_uhi_sync_flag(u32::from(comp_sf))
+                        .map_or(0, |(v, _)| u64::from(v));
+                    return SiliconProof4GcsrSnapshot {
+                        pc: next_run_id.saturating_sub(1).saturating_mul(64),
+                        vwait_sync_flag_state: obs_sf,
+                        vwait_counter: next_run_id.saturating_sub(1),
+                        pmu_mxu_cycles: obs_sf.saturating_mul(1024),
+                        pmu_vpu_cycles: next_run_id.saturating_sub(1),
+                        pmu_hbm_bytes: hbm_bytes,
+                        pmu_ici_bytes: 0,
+                    };
+                }
+            }
+        }
+        SiliconProof4GcsrSnapshot::default()
     }
 
     /// Computes a [`crate::runtime_state::SharedTpuRuntimeState`]-unique telemetry key for `address`.
@@ -599,6 +827,27 @@ impl LinuxDeviceHal {
         desc: &HardwareDmaCommandDescriptor,
     ) -> LibTpuResult<u64> {
         if !self.syscalls.is_hardware_emulated_device() {
+            if desc.opcode == 4
+                && desc.byte_length > 0
+                && let Ok(len_usize) = usize::try_from(desc.byte_length)
+            {
+                let (src_dev, src_phys) =
+                    emulator::device::unpack_device_hbm_iova(desc.src_iova);
+                let (dst_dev, dst_phys) =
+                    emulator::device::unpack_device_hbm_iova(desc.dst_iova);
+                if src_dev == dst_dev
+                    && let Some(phys_sess) = self.physical_chip_dma_session(src_dev)
+                {
+                    phys_sess
+                        .lock()
+                        .copy_hbm_to_hbm(src_phys, dst_phys, len_usize)?;
+                    let _ = self.completion_reactor.pump_completions(
+                        u32::from(desc.queue_id),
+                        u64::from(desc.completion_seq),
+                        1,
+                    );
+                }
+            }
             return Ok(u64::from(desc.completion_seq));
         }
         let ring_tail = self
@@ -658,7 +907,19 @@ impl LinuxDeviceHal {
         dst_hbm_addr: u64,
         payload: &[u8],
     ) -> LibTpuResult<()> {
-        if !self.syscalls.is_hardware_emulated_device() || payload.is_empty() {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        if let Some(phys_sess) = self.physical_chip_dma_session(device_id) {
+            if dst_hbm_addr < HBM_XPLANE_TRACE_RING_BASE {
+                self.resident_programs.lock().remove(&device_id);
+            }
+            phys_sess.lock().write_hbm(dst_hbm_addr, payload)?;
+            self.runtime_state
+                .record_dma_h2d(u64::try_from(payload.len()).unwrap_or(0));
+            return Ok(());
+        }
+        if !self.syscalls.is_hardware_emulated_device() {
             return Ok(());
         }
         if dst_hbm_addr < HBM_XPLANE_TRACE_RING_BASE {

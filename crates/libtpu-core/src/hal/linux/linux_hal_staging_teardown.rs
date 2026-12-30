@@ -139,6 +139,11 @@ impl LinuxDeviceHal {
                 .record_sequencer_readiness(dev.device_id, false);
         }
         self.drain_ephemeral_small_hbm_pool();
+        self.continuation_engines.lock().clear();
+        let phys_dma_map = std::mem::take(&mut *self.physical_chip_dma_sessions.lock());
+        for sess in phys_dma_map.into_values() {
+            let _ = sess.lock().close();
+        }
         let unmapped_iova_buffers = self.unmap_all_active_staging_iovas(already_closed);
 
         // 4. Unmap BAR0/BAR2 (`<= 2` VMAs per chip) and close kernel device descriptors

@@ -15,7 +15,7 @@ use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::iommu::BuddySlabHbmAllocator;
 use crate::proto::{
     DeepseaHbmHashProto, ProtoSchemaMessage, TpuChipConfigProto, TpuChipPartsProto,
-    TpuMemoryReservationTypeProto, TpuRuntimeAbiProto,
+    TpuCoreProgramProto, TpuMemoryReservationTypeProto, TpuRuntimeAbiProto,
 };
 use crate::types::{
     Bar0MmioOffset, Bar2MmioOffset, ByteSize, CompletionSyncFlagWordOffset, GcsrPhysicalAddr,
@@ -41,6 +41,10 @@ struct UnpackedChipArchives {
     chip_configs: Vec<ChipArchiveEntry>,
     /// Ordered `8` `*_chip_parts.binarypb` entries.
     chip_parts: Vec<ChipArchiveEntry>,
+    /// Ordered `15` canonical `continuation_bootloader_program_*.binarypb` entries.
+    continuation_bootloaders: Vec<ChipArchiveEntry>,
+    /// Ordered `4` `continuation_envelope_{pfc,vlc,vfc,glc}.bin` entries.
+    continuation_envelopes: Vec<ChipArchiveEntry>,
 }
 
 /// Decompresses and unpacks [`EMBEDDED_CHIP_CONFIGS_PACK_BROTLI`] once on first access.
@@ -92,10 +96,22 @@ fn unpacked_chip_archives() -> &'static UnpackedChipArchives {
         cur += abi_len;
         let chip_configs = read_section(&mut cur);
         let chip_parts = read_section(&mut cur);
+        let continuation_bootloaders = if cur < leaked_raw.len() {
+            read_section(&mut cur)
+        } else {
+            Vec::new()
+        };
+        let continuation_envelopes = if cur < leaked_raw.len() {
+            read_section(&mut cur)
+        } else {
+            Vec::new()
+        };
         UnpackedChipArchives {
             runtime_abi_pb,
             chip_configs,
             chip_parts,
+            continuation_bootloaders,
+            continuation_envelopes,
         }
     })
 }
@@ -112,6 +128,243 @@ pub fn embedded_chip_config_archives() -> &'static [ChipArchiveEntry] {
 #[must_use]
 pub fn embedded_chip_parts_archives() -> &'static [ChipArchiveEntry] {
     &unpacked_chip_archives().chip_parts
+}
+
+/// Returns the `(archive_name, raw_binarypb_bytes)` slice for all `15` canonical
+/// `continuation_bootloader_program_*.binarypb` descriptors packed in `chip_configs_pack.bin.br`.
+#[must_use]
+pub fn embedded_continuation_bootloader_archives() -> &'static [ChipArchiveEntry] {
+    &unpacked_chip_archives().continuation_bootloaders
+}
+
+/// Returns the `(archive_name, raw_cenv_bytes)` slice for all `4` embedded
+/// `continuation_envelope_{pfc,vlc,vfc,glc}.bin` templates packed in `chip_configs_pack.bin.br`.
+#[must_use]
+pub fn embedded_continuation_envelope_archives() -> &'static [ChipArchiveEntry] {
+    &unpacked_chip_archives().continuation_envelopes
+}
+
+/// Unpacked hardware continuation prologue, epilogue, and NOP bundle template (`CENV`) for one `DeepSea` target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContinuationEnvelopeTemplate {
+    /// Byte width of one hardware bundle (`51` on `pfc`, `64` on `vlc`/`vfc`/`glc`/`gfc`).
+    pub bundle_bytes: usize,
+    /// Number of bundles in `prologue_bytes`.
+    pub prologue_bundle_count: usize,
+    /// Number of bundles in `epilogue_bytes`.
+    pub epilogue_bundle_count: usize,
+    /// Authentic hardware NOP bundle (`PREDICATION_NEVER` on all functional-unit slots).
+    pub nop_bundle: &'static [u8],
+    /// Contiguous prologue bundle bytes (`prologue_bundle_count * bundle_bytes`).
+    pub prologue_bytes: &'static [u8],
+    /// Contiguous epilogue bundle bytes (`epilogue_bundle_count * bundle_bytes`).
+    pub epilogue_bytes: &'static [u8],
+}
+
+/// Loads and validates the embedded [`ContinuationEnvelopeTemplate`] for `generation`.
+///
+/// # Arguments
+///
+/// * `generation` - Target [`TpuGeneration`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if no envelope exists for `generation` or the header is malformed.
+pub fn load_continuation_envelope_for_generation(
+    generation: TpuGeneration,
+) -> LibTpuResult<ContinuationEnvelopeTemplate> {
+    let archive_name = match generation {
+        TpuGeneration::V4 | TpuGeneration::V4Lite => "continuation_envelope_pfc.bin",
+        TpuGeneration::V5e => "continuation_envelope_vlc.bin",
+        TpuGeneration::V5p => "continuation_envelope_vfc.bin",
+        TpuGeneration::V6e | TpuGeneration::V7x => "continuation_envelope_glc.bin",
+        TpuGeneration::V2 | TpuGeneration::V3 => {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "generation",
+                reason: format!("No physical ContinuationQueue envelope for legacy {generation}"),
+            });
+        }
+    };
+    let &(_, raw) = embedded_continuation_envelope_archives()
+        .iter()
+        .find(|&&(n, _)| n == archive_name)
+        .ok_or_else(|| LibTpuError::InvalidArgument {
+            parameter: "generation",
+            reason: format!("Missing embedded continuation envelope '{archive_name}'"),
+        })?;
+    let read_u32 = |off: usize| -> u32 {
+        raw.get(off..off + 4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let magic = read_u32(0);
+    let bsz = raw
+        .get(4..6)
+        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        .map_or(0, u16::from_le_bytes) as usize;
+    let pro_cnt = read_u32(8) as usize;
+    let ep_cnt = read_u32(12) as usize;
+    let expected_len = 16_usize
+        .saturating_add(bsz)
+        .saturating_add(pro_cnt.saturating_mul(bsz))
+        .saturating_add(ep_cnt.saturating_mul(bsz));
+    if magic != 0x564E_4543 || bsz == 0 || raw.len() != expected_len {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "continuation_envelope",
+            reason: format!(
+                "Corrupt CENV header in '{archive_name}' (magic={magic:#010x}, bsz={bsz}, len={}/{expected_len})",
+                raw.len()
+            ),
+        });
+    }
+    let nop_end = 16 + bsz;
+    let pro_end = nop_end + pro_cnt * bsz;
+    let nop_bundle = raw.get(16..nop_end).unwrap_or(&[]);
+    let prologue_bytes = raw.get(nop_end..pro_end).unwrap_or(&[]);
+    let epilogue_bytes = raw.get(pro_end..expected_len).unwrap_or(&[]);
+    Ok(ContinuationEnvelopeTemplate {
+        bundle_bytes: bsz,
+        prologue_bundle_count: pro_cnt,
+        epilogue_bundle_count: ep_cnt,
+        nop_bundle,
+        prologue_bytes,
+        epilogue_bytes,
+    })
+}
+
+/// Decodes a raw `tpu.TpuCoreProgramProto` continuation bootloader payload.
+///
+/// # Arguments
+///
+/// * `raw_bytes` - Serialized `tpu.TpuCoreProgramProto` wire bytes.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if `raw_bytes` is empty or
+/// [`LibTpuError::ProtobufDecodeError`] if `raw_bytes` is malformed.
+pub fn decode_continuation_bootloader_bytes(
+    raw_bytes: &[u8],
+) -> LibTpuResult<TpuCoreProgramProto> {
+    if raw_bytes.is_empty() {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "raw_bytes",
+            reason: String::from("TpuCoreProgramProto binarypb payload cannot be empty"),
+        });
+    }
+    TpuCoreProgramProto::decode_proto(raw_bytes)
+}
+
+/// Returns the canonical `continuation_bootloader_program_*.binarypb` archive filename for
+/// `(generation, is_sparsecore, megacore)`.
+///
+/// # Arguments
+///
+/// * `generation` - Target [`TpuGeneration`].
+/// * `is_sparsecore` - `true` for `SparseCore` (`V5p`/`V6e`/`V7x`), `false` for `TensorCore`.
+/// * `megacore` - Whether Megacore / Megachip mode is active.
+#[must_use]
+pub const fn canonical_continuation_bootloader_archive_name(
+    generation: TpuGeneration,
+    is_sparsecore: bool,
+    megacore: bool,
+) -> Option<&'static str> {
+    if is_sparsecore {
+        return match generation {
+            TpuGeneration::V5p => {
+                Some("continuation_bootloader_program_sparsecore_viperfish_default.binarypb")
+            }
+            TpuGeneration::V6e => {
+                Some("continuation_bootloader_program_sparsecore_ghostlite_default.binarypb")
+            }
+            TpuGeneration::V7x => {
+                Some("continuation_bootloader_program_sparsecore_6acc60406_default.binarypb")
+            }
+            TpuGeneration::V2
+            | TpuGeneration::V3
+            | TpuGeneration::V4
+            | TpuGeneration::V4Lite
+            | TpuGeneration::V5e => None,
+        };
+    }
+    Some(match (generation, megacore) {
+        (TpuGeneration::V2, _) => {
+            "continuation_bootloader_program_tensorcore_jellyfish_default.binarypb"
+        }
+        (TpuGeneration::V3, _) => {
+            "continuation_bootloader_program_tensorcore_dragonfish_default.binarypb"
+        }
+        (TpuGeneration::V4, _) => {
+            "continuation_bootloader_program_tensorcore_pufferfish_default.binarypb"
+        }
+        (TpuGeneration::V4Lite, _) => {
+            "continuation_bootloader_program_tensorcore_pufferfish_lite_default.binarypb"
+        }
+        (TpuGeneration::V5e, _) => {
+            "continuation_bootloader_program_tensorcore_viperfish_lite_default.binarypb"
+        }
+        (TpuGeneration::V5p, true) => {
+            "continuation_bootloader_program_tensorcore_viperfish_default.binarypb"
+        }
+        (TpuGeneration::V5p, false) => {
+            "continuation_bootloader_program_tensorcore_viperfish_legacy.binarypb"
+        }
+        (TpuGeneration::V6e, _) => {
+            "continuation_bootloader_program_tensorcore_ghostlite_default.binarypb"
+        }
+        (TpuGeneration::V7x, _) => {
+            "continuation_bootloader_program_tensorcore_6acc60406_default.binarypb"
+        }
+    })
+}
+
+/// Loads and decodes a named `continuation_bootloader_program_*.binarypb` from `chip_configs_pack.bin.br`.
+///
+/// # Arguments
+///
+/// * `archive_name` - Exact `filewrapper_toc` `.binarypb` filename.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if `archive_name` is unknown or protobuf decoding fails.
+pub fn load_continuation_bootloader_by_archive_name(
+    archive_name: &str,
+) -> LibTpuResult<TpuCoreProgramProto> {
+    let &(_, raw) = embedded_continuation_bootloader_archives()
+        .iter()
+        .find(|&&(name, _)| name == archive_name)
+        .ok_or_else(|| LibTpuError::InvalidArgument {
+            parameter: "archive_name",
+            reason: format!(
+                "Unknown embedded continuation_bootloader archive '{archive_name}'"
+            ),
+        })?;
+    decode_continuation_bootloader_bytes(raw)
+}
+
+/// Loads and decodes the canonical `(archive_name, TpuCoreProgramProto)` continuation bootloader
+/// for `(generation, is_sparsecore, megacore)`.
+///
+/// # Arguments
+///
+/// * `generation` - Target [`TpuGeneration`].
+/// * `is_sparsecore` - `true` for `SparseCore`, `false` for `TensorCore`.
+/// * `megacore` - Whether Megacore / Megachip mode is active.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if no matching bootloader exists or protobuf decoding fails.
+pub fn load_continuation_bootloader_for_generation(
+    generation: TpuGeneration,
+    is_sparsecore: bool,
+    megacore: bool,
+) -> LibTpuResult<(&'static str, TpuCoreProgramProto)> {
+    let name = canonical_continuation_bootloader_archive_name(generation, is_sparsecore, megacore)
+        .ok_or_else(|| LibTpuError::InvalidArgument {
+            parameter: "is_sparsecore",
+            reason: format!("No embedded SparseCore continuation_bootloader for {generation}"),
+        })?;
+    let proto = load_continuation_bootloader_by_archive_name(name)?;
+    Ok((name, proto))
 }
 
 /// Decodes a raw `tpu.TpuRuntimeAbiProto` binary payload and validates non-empty wire input.
@@ -309,6 +562,22 @@ pub fn load_chip_parts_for_generation(
     generation: TpuGeneration,
 ) -> LibTpuResult<TpuChipPartsProto> {
     load_chip_parts_by_archive_name(canonical_chip_parts_archive_name(generation))
+}
+
+/// Returns the hardware `(hbm_bytes_per_word, dma_granule_bytes)` pair defined by
+/// `TpuChipPartsProto` (`shared_memories[HBM].parts.bytes_per_word` and
+/// `dma_requirements.granule_bytes`) for `generation`.
+///
+/// # Arguments
+///
+/// * `generation` - Target [`TpuGeneration`].
+#[must_use]
+pub const fn hbm_word_and_dma_granule_bytes(generation: TpuGeneration) -> (u64, usize) {
+    match generation {
+        TpuGeneration::V2 | TpuGeneration::V3 => (1024, 1024),
+        TpuGeneration::V4 | TpuGeneration::V4Lite | TpuGeneration::V5e => (512, 512),
+        TpuGeneration::V5p | TpuGeneration::V6e | TpuGeneration::V7x => (32, 32),
+    }
 }
 
 /// Strongly-typed physical BAR2 GCSR register bank for a single `TensorCore` (`TC0` or `TC1`).

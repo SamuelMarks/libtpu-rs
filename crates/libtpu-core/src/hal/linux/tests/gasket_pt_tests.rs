@@ -168,6 +168,8 @@ fn test_linux_hal_staging_fault_propagation_and_base_imem_cmem_residency() -> Li
             gen_bitstream,
             cmem_rodata,
             sc_bitstream: valid_sc,
+            scratch_hbm_bytes: 0,
+            scratch_slot_offsets: Vec::new(),
         }),
     );
     {

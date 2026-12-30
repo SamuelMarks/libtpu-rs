@@ -256,11 +256,34 @@ pub fn decode_pufferfish_hbm_chunk(
             ));
         }
     }
-    let starts = [0_usize, 51, 102, 153, 205, 256, 307, 358, 409, 461];
     let mut bundles = [PufferfishBundleBytes([0; 51]); 10];
-    for (dst, start) in bundles.iter_mut().zip(starts) {
-        for (d, &s) in dst.0.iter_mut().zip(chunk.iter().skip(start)) {
-            *d = s;
+    for half_idx in 0..2_usize {
+        let h_off = half_idx * 256;
+        let base_b = half_idx * 5;
+        for (sub_idx, rel_start) in [(0_usize, 0_usize), (1, 77), (2, 128), (4, 205)] {
+            if let Some(dst) = bundles.get_mut(base_b + sub_idx) {
+                for (d, &s) in dst.0.iter_mut().zip(chunk.iter().skip(h_off + rel_start)) {
+                    *d = s;
+                }
+            }
+        }
+        if let Some(b3) = bundles.get_mut(base_b + 3) {
+            for (dst_off, src_off, seg_len) in [
+                (0_usize, 51_usize, 13_usize),
+                (13, 179, 13),
+                (26, 64, 13),
+                (39, 192, 12),
+            ] {
+                for (d, &s) in b3
+                    .0
+                    .iter_mut()
+                    .skip(dst_off)
+                    .take(seg_len)
+                    .zip(chunk.iter().skip(h_off + src_off))
+                {
+                    *d = s;
+                }
+            }
         }
     }
     Ok(bundles)
@@ -275,10 +298,32 @@ pub fn decode_pufferfish_hbm_chunk(
 #[must_use]
 pub fn encode_pufferfish_hbm_chunk(bundles: &[PufferfishBundleBytes; 10]) -> [u8; 512] {
     let mut out = [0_u8; 512];
-    let starts = [0_usize, 51, 102, 153, 205, 256, 307, 358, 409, 461];
-    for (src, start) in bundles.iter().zip(starts) {
-        for (d, &s) in out.iter_mut().skip(start).zip(src.0.iter()) {
-            *d = s;
+    for half_idx in 0..2_usize {
+        let h_off = half_idx * 256;
+        let base_b = half_idx * 5;
+        for (sub_idx, rel_start) in [(0_usize, 0_usize), (1, 77), (2, 128), (4, 205)] {
+            if let Some(src) = bundles.get(base_b + sub_idx) {
+                for (d, &s) in out.iter_mut().skip(h_off + rel_start).zip(src.0.iter()) {
+                    *d = s;
+                }
+            }
+        }
+        if let Some(b3) = bundles.get(base_b + 3) {
+            for (src_off, dst_off, seg_len) in [
+                (0_usize, 51_usize, 13_usize),
+                (13, 179, 13),
+                (26, 64, 13),
+                (39, 192, 12),
+            ] {
+                for (d, &s) in out
+                    .iter_mut()
+                    .skip(h_off + dst_off)
+                    .take(seg_len)
+                    .zip(b3.0.iter().skip(src_off))
+                {
+                    *d = s;
+                }
+            }
         }
     }
     for slot in out.iter_mut().skip(204).take(1) {

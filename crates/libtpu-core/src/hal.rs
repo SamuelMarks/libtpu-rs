@@ -10,12 +10,18 @@ pub mod bootloader_staging;
 /// Authentic `TpuChipConfigProto` and 8-generation `GenerationGcsrLayout` loader.
 ///
 pub mod chip_config;
+/// `ReservedSmem`, `continuation_bootloader` staging, `TpuProgramCache`, and `ContinuationQueue` engine.
+///
+pub mod continuation_engine;
 /// Cycle-accurate architectural Cloud TPU `PCIe`/`VFIO`/`Gasket` emulator (`VirtualVfioGasketDevice`).
 ///
 pub mod emulator;
 /// Tensor operation evaluation routines (`MXU`, `VALU`, `EUP`, and ICI collectives).
 ///
 pub mod eval;
+/// Multi-threaded SIMD host <-> `DeepSea` `(8, 128)` / `(16, 256)` HBM layout tiler and sub-lane packer.
+///
+pub mod hbm_layout_tiler;
 /// `VFIO` (`0x3B`), `Gasket` (`0xDC`), buddy/slab HBM allocator, hugepage DMA staging, and `dma-buf` IOMMU layer.
 ///
 pub mod iommu;
@@ -31,12 +37,18 @@ pub mod pci;
 /// `sysfs` `PCIe` (`0x1ae0`) enumerator & `csr_register_map.json` BAR0 hardware CSR prober.
 ///
 pub mod pcie;
+/// Fixed-arena physical on-package HBM `DmaCommand` (`v5e`–`v7x` VF) and `UHI` (`v4`) transport session.
+///
+pub mod physical_chip_dma;
 /// Wire-exact `TpuExecutableProto` loader, physical GCSR doorbell dispatcher, and Coroner fault recovery.
 ///
 pub mod physical_dispatcher;
 /// Physical generation-specific `PMU`, HBM trace-ring `D2H` `XSpace` harvester, and BAR0/GCSR sensors.
 ///
 pub mod physical_pmu;
+/// `Gasket` / `UHI` `SynchronousDriver` and `TpuPxcDriver` BAR2 `HostQueue` backend (`v4` / `v4lite`).
+///
+pub mod pxc_uhi_driver;
 /// Gasket/VFIO `ioctl` constants, `DeepSea` BAR0 register maps, and CSR bitflags.
 ///
 pub mod registers;
@@ -49,6 +61,9 @@ pub mod simulated;
 /// Kernel driver `ioctl` and BAR0 MMIO traits and backend implementations.
 ///
 pub mod syscall;
+/// SR-IOV Virtual Function (`VF`) `FirmwareQueue` ring driver (`v5e`–`v7x`) and typed command engine.
+///
+pub mod vf_firmware_queue;
 /// Architectural `TensorCore` VLIW execution state machine ([`TpuCoreVmState`]).
 ///
 pub mod vm;
@@ -75,10 +90,24 @@ pub use self::chip_config::{
     OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION, PhysicalHbmAddressingMode, PhysicalHbmCorePartition,
     PhysicalHbmPartitionMap, PhysicalHbmRegionKind, PhysicalHbmRegionSpan, SparseCoreGcsrWindow,
     TensorCoreGcsrWindow, canonical_chip_config_archive_name, canonical_chip_parts_archive_name,
-    decode_chip_config_bytes, decode_chip_parts_bytes, decode_runtime_abi_bytes,
-    embedded_chip_config_archives, embedded_chip_parts_archives, load_chip_config_by_archive_name,
-    load_chip_config_for_generation, load_chip_parts_by_archive_name,
-    load_chip_parts_for_generation, load_embedded_tpu_runtime_abi,
+    canonical_continuation_bootloader_archive_name, decode_chip_config_bytes,
+    decode_chip_parts_bytes, decode_continuation_bootloader_bytes, decode_runtime_abi_bytes,
+    embedded_chip_config_archives, embedded_chip_parts_archives,
+    embedded_continuation_bootloader_archives, hbm_word_and_dma_granule_bytes,
+    load_chip_config_by_archive_name, load_chip_config_for_generation,
+    load_chip_parts_by_archive_name, load_chip_parts_for_generation,
+    load_continuation_bootloader_by_archive_name, load_continuation_bootloader_for_generation,
+    load_embedded_tpu_runtime_abi,
+};
+pub use self::continuation_engine::{
+    CachedPhysicalProgramEntry, ContinuationBootloaderLaunchConfig, ContinuationBootloaderLoader,
+    ContinuationBootloaderReport, ContinuationDescriptorRequest, ContinuationDispatchReceipt,
+    ContinuationEngine, ContinuationQueueEngine, CoreContinuationRingSpec,
+    DEFAULT_CONTINUATION_HBM_STACK_BYTES, EncodedContinuationDescriptor, FIRST_PARAMETER_SMEM_WORD,
+    FIRST_XLA_BUFFER_SMEM_WORD, QueueFamilySpec, RESERVED_SMEM_WORDS, TENSORCORE_SMEM_TOTAL_WORDS,
+    TENSORCORE_SMEM_USER_END_WORD, TpuProgramCache, XLA_USER_RESERVED_TOP_SMEM_WORDS,
+    default_xla_user_reserved_top_smem_blocks, encode_continuation_descriptor,
+    extract_core_program_code_and_data,
 };
 pub use self::emulator::{
     ArchitecturalBitStreamEngine, BitstreamExecutionSummary, CacheBlockingParams,
@@ -170,6 +199,34 @@ pub use self::physical_dispatcher::{
     export_riegeli_compiler_metadata_blob, resolve_faulting_pc_to_hlo_op,
     serialize_wire_exact_riegeli_executable,
 };
+pub use self::pxc_uhi_driver::{
+    MockPxcUhiBar2Responder, PXC_BAR2_DIRECT_WRITE_QUEUE_BASE, PXC_BAR2_HOST_QUEUE_BASE,
+    PXC_BAR2_HOST_QUEUE_COUNT, PXC_BAR2_HOST_QUEUE_STRIDE, PXC_BAR2_MAGIC_QUEUE_0_BASE,
+    PXC_BAR2_UHI_SYNC_FLAG_BASE, PXC_BAR2_UHI_SYNC_FLAG_IRQ_BASE, PxcCoreId, PxcDmaMemoryId,
+    PxcHostQueueOffsets, PxcUhiDriver,
+};
+pub use self::vf_firmware_queue::{
+    CommandQueueEntry, DiscoveredVfAttributes, FW_COMMAND_ENTRY_BYTES, FW_COMMAND_RING_IOVA,
+    FW_RESPONSE_ENTRY_BYTES, FW_RESPONSE_RING_IOVA, FW_STATE_PAGE_FAULT_BIT, FW_STATE_PAGE_IOVA,
+    FwArchitecturalResource, FwDmaCompletionMode, FwDmaDescriptorRequest, FwDmaEndpoint,
+    FwDmaMemoryKind, FwDmaSyncUpdateMode, FwRunControlAction, FwSyncFlagOp,
+    MockVfFirmwareQueueResponder, MockVfioIommuSyscalls, ResponseQueueEntry, VfAttributesQueryKind,
+    VfFirmwareQueue, VfFirmwareQueueConfig, decode_dma_command, encode_breakpoint_command,
+    encode_context_status_command, encode_dma_command, encode_error_control_command,
+    encode_get_throttle_command, encode_global_chip_id_read, encode_global_chip_id_write,
+    encode_indirect_state_command, encode_nop_command, encode_run_control_command,
+    encode_run_status_command, encode_set_throttle_command, encode_sync_flag_command,
+    encode_system_attribute_slice_mode, encode_vf_attributes_command,
+};
+pub use self::hbm_layout_tiler::{
+    HbmTileGeometry, HostMatrixOrder, PARALLEL_HBM_TILER_THRESHOLD_BYTES,
+    element_bytes_and_pack_factor, select_hbm_tiler_isa, tile_host_matrix_to_hbm,
+    tiled_hbm_footprint_bytes, untile_hbm_to_host_matrix,
+};
+pub use self::physical_chip_dma::{
+    DEFAULT_PHYSICAL_DMA_BOUNCE_BYTES, PHYSICAL_DMA_BOUNCE_IOVA, PhysicalChipDmaSession,
+    PhysicalChipQueueDriver,
+};
 pub use self::physical_pmu::{
     ActivePhysicalTraceRingSession, BAR0_CSR_PMU_COUNTER_SET_MASK_HI,
     BAR0_CSR_PMU_COUNTER_SET_MASK_LO, BAR0_CSR_TRACE_RING_CAPACITY_BYTES,
@@ -208,6 +265,7 @@ pub use self::registers::{
     VFIO_DEVICE_FEATURE_GET, VFIO_DEVICE_FEATURE_IOCTL, VFIO_DEVICE_FEATURE_PROBE,
     VFIO_DEVICE_FEATURE_SET, VFIO_DEVICE_FLAGS_PCI, VFIO_DEVICE_FLAGS_RESET, VFIO_DEVICE_GET_INFO,
     VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
+    VfFirmwareQueueOffsets, VfInterruptControlTriplet,
     VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION, VFIO_GROUP_FLAGS_CONTAINER_SET,
     VFIO_GROUP_FLAGS_VIABLE, VFIO_GROUP_GET_DEVICE_FD, VFIO_GROUP_GET_STATUS,
     VFIO_GROUP_SET_CONTAINER, VFIO_GROUP_UNSET_CONTAINER, VFIO_IOMMU_MAP_DMA,
@@ -545,6 +603,51 @@ pub trait TpuHal: Send + Sync + std::fmt::Debug {
     /// * `device_id` - Target logical TPU [`DeviceId`].
     fn uses_bare_metal_physical_ici(&self, _device_id: DeviceId) -> bool {
         false
+    }
+
+    /// Samples a live volatile hardware queue / `SyncFlag` / firmware-tick telemetry snapshot
+    /// ([`SiliconProof4GcsrSnapshot`]) on `device_id` for anti-emulation Proof 5 auditing.
+    ///
+    /// # Arguments
+    ///
+    /// * `_device_id` - Target logical TPU [`DeviceId`].
+    fn sample_volatile_silicon_gcsr_snapshot(
+        &self,
+        _device_id: DeviceId,
+    ) -> SiliconProof4GcsrSnapshot {
+        SiliconProof4GcsrSnapshot::default()
+    }
+
+    /// Replays a raw captured `.imem.bin` kernel binary directly through physical
+    /// `VfFirmwareQueue` / `PxcUhiDriver` + `ContinuationQueue` on `device_id` (`Canary 1`, §8.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `_raw_imem_bin` - Raw `DeepSea` `.imem.bin` binary bytes.
+    /// * `_outputs` - Ordered output buffer [`DeviceAddress`] handles (`SMEM[262108 - j]`).
+    /// * `_inputs` - Ordered input buffer [`DeviceAddress`] handles (`SMEM[262108 - num_outputs - i]`).
+    /// * `_timeout_ms` - Maximum completion wait duration in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError`] if physical continuation execution is unavailable or faults.
+    fn replay_raw_imem_binary(
+        &self,
+        device_id: DeviceId,
+        _raw_imem_bin: &[u8],
+        _outputs: &[DeviceAddress],
+        _inputs: &[DeviceAddress],
+        _timeout_ms: u64,
+    ) -> LibTpuResult<ContinuationDispatchReceipt> {
+        Err(crate::error::LibTpuError::real_hardware_compute_unavailable(
+            device_id.0,
+            "unknown",
+            self.pci_device_attachment().as_str(),
+            "OfflineEmulator",
+            self.execution_target_mode().as_str(),
+            String::from("replay_raw_imem_binary requires an attached physical ContinuationEngine"),
+        ))
     }
 
     /// Streams `[file_offset_bytes .. +byte_len)` from a Safetensors / Orbax checkpoint `file_path` into `dst_address` on `device_id` using zero-copy `dma-buf` + `io_uring`

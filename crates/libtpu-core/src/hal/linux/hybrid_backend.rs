@@ -410,6 +410,34 @@ impl TpuHal for HalBackend {
             Self::Linux(linux) => linux.uses_bare_metal_physical_ici(device_id),
         }
     }
+
+    fn sample_volatile_silicon_gcsr_snapshot(
+        &self,
+        device_id: DeviceId,
+    ) -> SiliconProof4GcsrSnapshot {
+        match self {
+            Self::Simulated(sim) => sim.sample_volatile_silicon_gcsr_snapshot(device_id),
+            Self::Linux(linux) => linux.sample_volatile_silicon_gcsr_snapshot(device_id),
+        }
+    }
+
+    fn replay_raw_imem_binary(
+        &self,
+        device_id: DeviceId,
+        raw_imem_bin: &[u8],
+        outputs: &[DeviceAddress],
+        inputs: &[DeviceAddress],
+        timeout_ms: u64,
+    ) -> LibTpuResult<ContinuationDispatchReceipt> {
+        match self {
+            Self::Simulated(sim) => {
+                sim.replay_raw_imem_binary(device_id, raw_imem_bin, outputs, inputs, timeout_ms)
+            }
+            Self::Linux(linux) => {
+                linux.replay_raw_imem_binary(device_id, raw_imem_bin, outputs, inputs, timeout_ms)
+            }
+        }
+    }
 }
 
 /// Creates the default [`TpuHal`] instance for `config`.

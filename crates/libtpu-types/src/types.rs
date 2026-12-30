@@ -21,6 +21,7 @@ pub mod provenance;
 pub mod shape;
 pub mod silicon;
 pub mod v055;
+pub mod vf_continuation;
 pub mod web_wgsl;
 
 pub use self::address::{
@@ -129,6 +130,12 @@ pub use self::v055::{
     DeepSeaCompilerHash, DmaLocalityScope, LinkerFixupKind, MosaicDialectVersion,
     StepwatchAttributedCause, StridedGatherSpec, TpuPlatformHostDimensions,
     TpuRuntimeBaseAbiVersion,
+};
+pub use self::vf_continuation::{
+    ContinuationEntryPc, ContinuationSlotIndex, DeepseaFwCommandOpcode, DeepseaFwCoreType,
+    FirmwareCommandSlotIndex, FirmwareCommandTag, FirmwareQueueCapacity, FirmwareQueueControlMode,
+    FirmwareQueueStateFlags, MxuMacroTileConfig, ReservedSmemByteOffset, VfFirmwareQueueBaseOffset,
+    VfSyncFlagDoorbellOffset,
 };
 pub use self::web_wgsl::{
     BASELINE_WGSL_WORKGROUP_VMEM_BYTES, MAX_WASM_WORKER_THREADS, MAX_WGSL_WORKGROUP_INVOCATIONS,

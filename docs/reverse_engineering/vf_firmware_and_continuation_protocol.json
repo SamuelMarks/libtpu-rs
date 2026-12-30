@@ -1,0 +1,1795 @@
+{
+  "schema_version": 1,
+  "binary_size_bytes": 477323520,
+  "binary_sha256": "b9450617b45e9e0939d82199cb2e660d49d9ea4bd57ff357502ee8eb09cd1f1d",
+  "vf_firmware_queues": {
+    "vlc": {
+      "generation": "v5e",
+      "rodata_vaddr": "0x0481a6a0",
+      "bar_index": 0,
+      "base_offset": "0x00010000",
+      "device_owner_offset": "0x00010188",
+      "registers": {
+        "queue_control": "0x00010000",
+        "queue_status": "0x00010004",
+        "queue_error": "0x00010008",
+        "queue_size": "0x0001000c",
+        "cmd_addr_hi": "0x00010010",
+        "cmd_addr_lo": "0x00010014",
+        "cmd_tail_doorbell": "0x00010018",
+        "cmd_head": "0x0001001c",
+        "resp_addr_hi": "0x00010020",
+        "resp_addr_lo": "0x00010024",
+        "resp_tail": "0x00010028",
+        "resp_head": "0x0001002c",
+        "state_page_addr_hi": "0x00010030",
+        "state_page_addr_lo": "0x00010034"
+      },
+      "rodata_struct_field_order": [
+        "cmd_addr_hi",
+        "cmd_addr_lo",
+        "cmd_head",
+        "cmd_tail_doorbell",
+        "queue_control",
+        "queue_error",
+        "queue_size",
+        "resp_addr_hi",
+        "resp_addr_lo",
+        "resp_head",
+        "resp_tail",
+        "queue_status",
+        "state_page_addr_hi",
+        "state_page_addr_lo"
+      ],
+      "interrupts": {
+        "firmware_queue_irq_base": "0x00010040",
+        "firmware_queue_irq_enable": "0x00010048",
+        "vf_status_change_irq_base": "0x00010100",
+        "vf_sync_flag_irq_base": "0x00010110",
+        "vf_sync_flag_irq_stride": 16,
+        "vf_sync_flag_irq_count": 32,
+        "vf_doorbell_base": "0x00011f08",
+        "vf_doorbell_stride": 16,
+        "vf_doorbell_count": 4
+      },
+      "iommu_rings": {
+        "queue_capacity": 256,
+        "command_ring": {
+          "iova": "0x0000",
+          "entry_bytes": 128,
+          "total_bytes": 32768
+        },
+        "response_ring": {
+          "iova": "0x8000",
+          "entry_bytes": 32,
+          "total_bytes": 8192
+        },
+        "state_page": {
+          "iova": "0xa000",
+          "total_bytes": 4096,
+          "fault_bit": 2
+        }
+      },
+      "control_modes": {
+        "close": 0,
+        "open": 1,
+        "reset": 2
+      },
+      "status_bits": {
+        "open": "0x04",
+        "closed": "0x10",
+        "error": "0x20"
+      }
+    },
+    "vfc": {
+      "generation": "v5p",
+      "rodata_vaddr": "0x047d9250",
+      "bar_index": 0,
+      "base_offset": "0x00010000",
+      "device_owner_offset": "0x00010188",
+      "registers": {
+        "queue_control": "0x00010000",
+        "queue_status": "0x00010004",
+        "queue_error": "0x00010008",
+        "queue_size": "0x0001000c",
+        "cmd_addr_hi": "0x00010010",
+        "cmd_addr_lo": "0x00010014",
+        "cmd_tail_doorbell": "0x00010018",
+        "cmd_head": "0x0001001c",
+        "resp_addr_hi": "0x00010020",
+        "resp_addr_lo": "0x00010024",
+        "resp_tail": "0x00010028",
+        "resp_head": "0x0001002c",
+        "state_page_addr_hi": "0x00010030",
+        "state_page_addr_lo": "0x00010034"
+      },
+      "rodata_struct_field_order": [
+        "cmd_addr_hi",
+        "cmd_addr_lo",
+        "cmd_head",
+        "cmd_tail_doorbell",
+        "queue_control",
+        "queue_error",
+        "queue_size",
+        "resp_addr_hi",
+        "resp_addr_lo",
+        "resp_head",
+        "resp_tail",
+        "queue_status",
+        "state_page_addr_hi",
+        "state_page_addr_lo"
+      ],
+      "interrupts": {
+        "firmware_queue_irq_base": "0x00010040",
+        "firmware_queue_irq_enable": "0x00010048",
+        "vf_status_change_irq_base": "0x00010100",
+        "vf_sync_flag_irq_base": "0x00010110",
+        "vf_sync_flag_irq_stride": 16,
+        "vf_sync_flag_irq_count": 32,
+        "vf_doorbell_base": "0x00011f08",
+        "vf_doorbell_stride": 16,
+        "vf_doorbell_count": 4
+      },
+      "iommu_rings": {
+        "queue_capacity": 256,
+        "command_ring": {
+          "iova": "0x0000",
+          "entry_bytes": 128,
+          "total_bytes": 32768
+        },
+        "response_ring": {
+          "iova": "0x8000",
+          "entry_bytes": 32,
+          "total_bytes": 8192
+        },
+        "state_page": {
+          "iova": "0xa000",
+          "total_bytes": 4096,
+          "fault_bit": 2
+        }
+      },
+      "control_modes": {
+        "close": 0,
+        "open": 1,
+        "reset": 2
+      },
+      "status_bits": {
+        "open": "0x04",
+        "closed": "0x10",
+        "error": "0x20"
+      }
+    },
+    "glc": {
+      "generation": "v6e",
+      "rodata_vaddr": "0x04815150",
+      "bar_index": 0,
+      "base_offset": "0x00004080",
+      "device_owner_offset": "0x00004008",
+      "registers": {
+        "queue_control": "0x00004080",
+        "queue_status": "0x00004084",
+        "queue_error": "0x00004088",
+        "queue_size": "0x0000408c",
+        "cmd_addr_hi": "0x00004090",
+        "cmd_addr_lo": "0x00004094",
+        "cmd_tail_doorbell": "0x00004098",
+        "cmd_head": "0x0000409c",
+        "resp_addr_hi": "0x000040a0",
+        "resp_addr_lo": "0x000040a4",
+        "resp_tail": "0x000040a8",
+        "resp_head": "0x000040ac",
+        "state_page_addr_hi": "0x000040b0",
+        "state_page_addr_lo": "0x000040b4"
+      },
+      "rodata_struct_field_order": [
+        "cmd_addr_hi",
+        "cmd_addr_lo",
+        "cmd_head",
+        "cmd_tail_doorbell",
+        "queue_control",
+        "queue_error",
+        "queue_size",
+        "resp_addr_hi",
+        "resp_addr_lo",
+        "resp_head",
+        "resp_tail",
+        "queue_status",
+        "state_page_addr_hi",
+        "state_page_addr_lo"
+      ],
+      "interrupts": {
+        "firmware_queue_irq_base": "0x000040b8",
+        "firmware_queue_irq_enable": "0x000040c0",
+        "vf_status_change_irq_base": "0x00004300",
+        "vf_status_change_irq_clear": "0x00004304",
+        "vf_sync_flag_irq_base": "0x00004318",
+        "vf_sync_flag_irq_stride": 12,
+        "vf_sync_flag_irq_count": 32
+      },
+      "iommu_rings": {
+        "queue_capacity": 256,
+        "command_ring": {
+          "iova": "0x0000",
+          "entry_bytes": 128,
+          "total_bytes": 32768
+        },
+        "response_ring": {
+          "iova": "0x8000",
+          "entry_bytes": 32,
+          "total_bytes": 8192
+        },
+        "state_page": {
+          "iova": "0xa000",
+          "total_bytes": 4096,
+          "fault_bit": 2
+        }
+      },
+      "control_modes": {
+        "close": 0,
+        "open": 1,
+        "reset": 2
+      },
+      "status_bits": {
+        "open": "0x04",
+        "closed": "0x10",
+        "error": "0x20"
+      }
+    },
+    "gfc": {
+      "generation": "v7x",
+      "rodata_vaddr": "0x04810260",
+      "bar_index": 0,
+      "base_offset": "0x00004080",
+      "device_owner_offset": "0x00004008",
+      "registers": {
+        "queue_control": "0x00004080",
+        "queue_status": "0x00004084",
+        "queue_error": "0x00004088",
+        "queue_size": "0x0000408c",
+        "cmd_addr_hi": "0x00004090",
+        "cmd_addr_lo": "0x00004094",
+        "cmd_tail_doorbell": "0x00004098",
+        "cmd_head": "0x0000409c",
+        "resp_addr_hi": "0x000040a0",
+        "resp_addr_lo": "0x000040a4",
+        "resp_tail": "0x000040a8",
+        "resp_head": "0x000040ac",
+        "state_page_addr_hi": "0x000040b0",
+        "state_page_addr_lo": "0x000040b4"
+      },
+      "rodata_struct_field_order": [
+        "cmd_addr_hi",
+        "cmd_addr_lo",
+        "cmd_head",
+        "cmd_tail_doorbell",
+        "queue_control",
+        "queue_error",
+        "queue_size",
+        "resp_addr_hi",
+        "resp_addr_lo",
+        "resp_head",
+        "resp_tail",
+        "queue_status",
+        "state_page_addr_hi",
+        "state_page_addr_lo"
+      ],
+      "interrupts": {
+        "firmware_queue_irq_base": "0x000040b8",
+        "firmware_queue_irq_enable": "0x000040c0",
+        "vf_status_change_irq_base": "0x00004300",
+        "vf_status_change_irq_clear": "0x00004304",
+        "vf_sync_flag_irq_base": "0x00004318",
+        "vf_sync_flag_irq_stride": 12,
+        "vf_sync_flag_irq_count": 32
+      },
+      "iommu_rings": {
+        "queue_capacity": 256,
+        "command_ring": {
+          "iova": "0x0000",
+          "entry_bytes": 128,
+          "total_bytes": 32768
+        },
+        "response_ring": {
+          "iova": "0x8000",
+          "entry_bytes": 32,
+          "total_bytes": 8192
+        },
+        "state_page": {
+          "iova": "0xa000",
+          "total_bytes": 4096,
+          "fault_bit": 2
+        }
+      },
+      "control_modes": {
+        "close": 0,
+        "open": 1,
+        "reset": 2
+      },
+      "status_bits": {
+        "open": "0x04",
+        "closed": "0x10",
+        "error": "0x20"
+      }
+    }
+  },
+  "pxc_uhi_host_queues": {
+    "pfc": {
+      "generation": "v4",
+      "rodata_vaddr": "0x03c3b578",
+      "bar_index": 2,
+      "queue_count": 21,
+      "queue_stride_bytes": "0x00020000",
+      "queue_bases": [
+        "0x00080000",
+        "0x000a0000",
+        "0x000c0000",
+        "0x000e0000",
+        "0x00100000",
+        "0x00120000",
+        "0x00140000",
+        "0x00160000",
+        "0x00180000",
+        "0x001a0000",
+        "0x001c0000",
+        "0x001e0000",
+        "0x00200000",
+        "0x00220000",
+        "0x00240000",
+        "0x00260000",
+        "0x00280000",
+        "0x002a0000",
+        "0x002c0000",
+        "0x002e0000",
+        "0x00300000"
+      ],
+      "queue_kinds": {
+        "debug_host_queue": [
+          "0x00080000"
+        ],
+        "direct_write_queue_h2d": [
+          "0x000a0000"
+        ],
+        "magic_queue_d2h_and_imem": [
+          "0x000c0000",
+          "0x000e0000"
+        ],
+        "infeed_queues": [
+          "0x00100000",
+          "0x00120000",
+          "0x00140000",
+          "0x00160000",
+          "0x00180000",
+          "0x001a0000",
+          "0x001c0000",
+          "0x001e0000",
+          "0x00200000",
+          "0x00220000"
+        ],
+        "outfeed_queues": [
+          "0x00240000",
+          "0x00260000",
+          "0x00280000",
+          "0x002a0000",
+          "0x002c0000",
+          "0x002e0000",
+          "0x00300000"
+        ]
+      },
+      "host_queue_register_deltas": [
+        "0x00",
+        "0x28",
+        "0x60",
+        "0x40",
+        "0x20",
+        "0x30",
+        "0x38",
+        "0x58",
+        "0x50",
+        "0x10",
+        "0x68",
+        "0x08",
+        "0x48",
+        "0x18"
+      ],
+      "privileged_register_delta": "0x10000",
+      "uhi_sync_flag_base": "0x01280000",
+      "uhi_sync_flag_stride_bytes": 8,
+      "uhi_sync_flag_interrupts_base": "0x01bb0000"
+    },
+    "plc": {
+      "generation": "v4lite",
+      "rodata_vaddr": "0x03c48720",
+      "bar_index": 2,
+      "queue_count": 21,
+      "queue_stride_bytes": "0x00020000",
+      "queue_bases": [
+        "0x00080000",
+        "0x000a0000",
+        "0x000c0000",
+        "0x000e0000",
+        "0x00100000",
+        "0x00120000",
+        "0x00140000",
+        "0x00160000",
+        "0x00180000",
+        "0x001a0000",
+        "0x001c0000",
+        "0x001e0000",
+        "0x00200000",
+        "0x00220000",
+        "0x00240000",
+        "0x00260000",
+        "0x00280000",
+        "0x002a0000",
+        "0x002c0000",
+        "0x002e0000",
+        "0x00300000"
+      ],
+      "queue_kinds": {
+        "debug_host_queue": [
+          "0x00080000"
+        ],
+        "direct_write_queue_h2d": [
+          "0x000a0000"
+        ],
+        "magic_queue_d2h_and_imem": [
+          "0x000c0000",
+          "0x000e0000"
+        ],
+        "infeed_queues": [
+          "0x00100000",
+          "0x00120000",
+          "0x00140000",
+          "0x00160000",
+          "0x00180000",
+          "0x001a0000",
+          "0x001c0000",
+          "0x001e0000",
+          "0x00200000",
+          "0x00220000"
+        ],
+        "outfeed_queues": [
+          "0x00240000",
+          "0x00260000",
+          "0x00280000",
+          "0x002a0000",
+          "0x002c0000",
+          "0x002e0000",
+          "0x00300000"
+        ]
+      },
+      "host_queue_register_deltas": [
+        "0x00",
+        "0x28",
+        "0x60",
+        "0x40",
+        "0x20",
+        "0x30",
+        "0x38",
+        "0x58",
+        "0x50",
+        "0x10",
+        "0x68",
+        "0x08",
+        "0x48",
+        "0x18"
+      ],
+      "privileged_register_delta": "0x10000",
+      "uhi_sync_flag_base": "0x01280000",
+      "uhi_sync_flag_stride_bytes": 8,
+      "uhi_sync_flag_interrupts_base": "0x01bb0000"
+    }
+  },
+  "deepsea_queue_wire_protocol": {
+    "command_queue_entry": {
+      "size_bytes": 128,
+      "fields": [
+        {
+          "name": "command_id",
+          "offset": 0,
+          "type": "u32"
+        },
+        {
+          "name": "command_type",
+          "offset": 4,
+          "type": "u32"
+        },
+        {
+          "name": "reserved_zero",
+          "offset": 8,
+          "type": "[u8; 12]"
+        },
+        {
+          "name": "indirect_byte_len",
+          "offset": 20,
+          "type": "u32"
+        },
+        {
+          "name": "indirect_host_iova",
+          "offset": 24,
+          "type": "u64"
+        },
+        {
+          "name": "inline_payload",
+          "offset": 32,
+          "type": "[u8; 96]"
+        }
+      ]
+    },
+    "response_queue_entry": {
+      "size_bytes": 32,
+      "fields": [
+        {
+          "name": "command_id",
+          "offset": 0,
+          "type": "u32"
+        },
+        {
+          "name": "status_domain",
+          "offset": 4,
+          "type": "u16"
+        },
+        {
+          "name": "status_code",
+          "offset": 6,
+          "type": "u16"
+        },
+        {
+          "name": "firmware_ticks",
+          "offset": 8,
+          "type": "u64"
+        },
+        {
+          "name": "inline_response",
+          "offset": 16,
+          "type": "[u8; 16]"
+        }
+      ]
+    },
+    "state_page_layout": {
+      "size_bytes": 4096,
+      "fields": [
+        {
+          "name": "cmd_head",
+          "offset": 0,
+          "type": "u32"
+        },
+        {
+          "name": "resp_tail",
+          "offset": 4,
+          "type": "u32"
+        },
+        {
+          "name": "status_flags",
+          "offset": 8,
+          "type": "u32"
+        }
+      ]
+    },
+    "command_opcodes": {
+      "nop": 1,
+      "run_control": 3,
+      "dma": 4,
+      "indirect_state": 5,
+      "sync_flag": 6,
+      "context_status": 7,
+      "breakpoint": 9,
+      "run_status": 11,
+      "throttle": 17,
+      "error_control": 18,
+      "vf_attributes": 19,
+      "global_chip_id": 20,
+      "system_attribute": 28
+    },
+    "dma_command_encoding": {
+      "convert_core": {
+        "TENSORCORE": 1,
+        "SPARSECORE": 2,
+        "NONCORE_HOST": 4
+      },
+      "convert_memory": {
+        "HBM": 1,
+        "IMEM": 3,
+        "SMEM": 4,
+        "VMEM": 5,
+        "HOST_MEMORY": 6,
+        "TIMEM": 7,
+        "SPMEM": 8
+      },
+      "convert_sync_flag_core": {
+        "TENSORCORE": 1,
+        "SPARSECORE": 2,
+        "HOST_INTERFACE": 4
+      },
+      "payload_qwords": [
+        "qword0(+0x00): bit0=1 | (byte_len_40b << 13) | (completion << 53) | (mode << 57)",
+        "qword1(+0x08): (src_iova >> 32) | ((dst_iova >> 32) << 32)",
+        "dwords(+0x0c..+0x3c): 12 x u32 linear stride multipliers (default 1)",
+        "qword8(+0x40): src_addr_40b | (src_core << 44) | (src_idx << 48) | (src_mem << 52)",
+        "qword9(+0x48): dst_addr_40b | (atomic_op << 56) | (dst_core << 60)",
+        "qword10(+0x50): dst_idx | (dst_mem << 4) | (dst_sflag << 8) | (src_sflag << 40) | (dst_sflag_core << 56)",
+        "qword11(+0x58): src_sflag_core | (dst_sflag_idx << 4) | (src_sflag_idx << 12)"
+      ]
+    }
+  },
+  "continuation_and_calling_convention": {
+    "generations": {
+      "v4": {
+        "family": "pfc",
+        "archive_name": "pufferfish_chip_configs_megacore.binarypb",
+        "tensorcore_smem_total_words": 262144,
+        "tensorcore_smem_user_start_word": 21,
+        "tensorcore_smem_user_end_word": 262117,
+        "reserved_smem_word_count": 27,
+        "first_parameter_smem_word": 262116,
+        "reserved_smem_blocks": {
+          "CHIP_ID": {
+            "word_offset": 0,
+            "word_count": 1
+          },
+          "CORE_INDEX": {
+            "word_offset": 1,
+            "word_count": 1
+          },
+          "PHYSICAL_CHIP_BOUNDS": {
+            "word_offset": 2,
+            "word_count": 1
+          },
+          "USER1": {
+            "word_offset": 3,
+            "word_count": 1
+          },
+          "INFEED_PTR": {
+            "word_offset": 4,
+            "word_count": 1
+          },
+          "OUTFEED_HOST_IOVA_BASE": {
+            "word_offset": 5,
+            "word_count": 1
+          },
+          "OUTFEED_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 6,
+            "word_count": 1
+          },
+          "OUTFEED_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 7,
+            "word_count": 1
+          },
+          "TYPE_37": {
+            "word_offset": 8,
+            "word_count": 1
+          },
+          "TYPE_38": {
+            "word_offset": 9,
+            "word_count": 1
+          },
+          "TYPE_41": {
+            "word_offset": 10,
+            "word_count": 1
+          },
+          "TYPE_39": {
+            "word_offset": 11,
+            "word_count": 1
+          },
+          "TYPE_40": {
+            "word_offset": 12,
+            "word_count": 1
+          },
+          "HOST_COMMAND_IOVA_BASE": {
+            "word_offset": 13,
+            "word_count": 1
+          },
+          "HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 14,
+            "word_count": 1
+          },
+          "HOST_COMMAND_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 15,
+            "word_count": 1
+          },
+          "TYPE_45": {
+            "word_offset": 16,
+            "word_count": 2
+          },
+          "TENSOR_CORE_ASSERTION_ARGS": {
+            "word_offset": 18,
+            "word_count": 3
+          },
+          "USER": {
+            "word_offset": 21,
+            "word_count": 262096
+          },
+          "TENSOR_CORE_STACK_SIZE": {
+            "word_offset": 262117,
+            "word_count": 1
+          },
+          "PROGRAM_SHARED_REGISTRY_OFFSET": {
+            "word_offset": 262118,
+            "word_count": 1
+          },
+          "HOST_STACK_OFFSET": {
+            "word_offset": 262119,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_SIZE": {
+            "word_offset": 262120,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_ADDRESS": {
+            "word_offset": 262121,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_STATE": {
+            "word_offset": 262122,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_SIZE": {
+            "word_offset": 262123,
+            "word_count": 1
+          },
+          "CROSS_PROGRAM_PREFETCH_SUCCESS": {
+            "word_offset": 262124,
+            "word_count": 8
+          },
+          "LAUNCH_BARRIER_ID": {
+            "word_offset": 262132,
+            "word_count": 1
+          },
+          "SAME_AS_LAST_PROGRAM": {
+            "word_offset": 262133,
+            "word_count": 1
+          },
+          "CMEM_STACK_OFFSET": {
+            "word_offset": 262134,
+            "word_count": 1
+          },
+          "HBM_STACK_OFFSET": {
+            "word_offset": 262135,
+            "word_count": 1
+          },
+          "CMEM_OFFSET": {
+            "word_offset": 262136,
+            "word_count": 1
+          },
+          "HBM_OFFSET": {
+            "word_offset": 262137,
+            "word_count": 1
+          },
+          "RUN_ID_LOW": {
+            "word_offset": 262138,
+            "word_count": 1
+          },
+          "RUN_ID_HIGH": {
+            "word_offset": 262139,
+            "word_count": 1
+          },
+          "OVERLAY_ADDRESS": {
+            "word_offset": 262140,
+            "word_count": 1
+          },
+          "XPROF_PROGRAM_ID": {
+            "word_offset": 262141,
+            "word_count": 3
+          }
+        },
+        "continuation_queues": [
+          {
+            "core_type": 1,
+            "completion_state_sync_flag_word_offset": 507,
+            "error_ack_sync_flag_word_offset": 506,
+            "overwritten_error_sync_flag_word_offset": 505,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 509,
+            "producer_sync_flag_remaining_word_offset": 509,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 2048,
+                "word_offset": 67104768
+              },
+              {
+                "word_count": 2048,
+                "word_offset": 67106816
+              }
+            ]
+          }
+        ]
+      },
+      "v4lite": {
+        "family": "plc",
+        "archive_name": "pufferfish_lite_chip_configs_default.binarypb",
+        "tensorcore_smem_total_words": 262144,
+        "tensorcore_smem_user_start_word": 21,
+        "tensorcore_smem_user_end_word": 262117,
+        "reserved_smem_word_count": 27,
+        "first_parameter_smem_word": 262116,
+        "reserved_smem_blocks": {
+          "CHIP_ID": {
+            "word_offset": 0,
+            "word_count": 1
+          },
+          "CORE_INDEX": {
+            "word_offset": 1,
+            "word_count": 1
+          },
+          "PHYSICAL_CHIP_BOUNDS": {
+            "word_offset": 2,
+            "word_count": 1
+          },
+          "USER1": {
+            "word_offset": 3,
+            "word_count": 1
+          },
+          "INFEED_PTR": {
+            "word_offset": 4,
+            "word_count": 1
+          },
+          "OUTFEED_HOST_IOVA_BASE": {
+            "word_offset": 5,
+            "word_count": 1
+          },
+          "OUTFEED_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 6,
+            "word_count": 1
+          },
+          "OUTFEED_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 7,
+            "word_count": 1
+          },
+          "TYPE_37": {
+            "word_offset": 8,
+            "word_count": 1
+          },
+          "TYPE_38": {
+            "word_offset": 9,
+            "word_count": 1
+          },
+          "TYPE_41": {
+            "word_offset": 10,
+            "word_count": 1
+          },
+          "TYPE_39": {
+            "word_offset": 11,
+            "word_count": 1
+          },
+          "TYPE_40": {
+            "word_offset": 12,
+            "word_count": 1
+          },
+          "HOST_COMMAND_IOVA_BASE": {
+            "word_offset": 13,
+            "word_count": 1
+          },
+          "HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 14,
+            "word_count": 1
+          },
+          "HOST_COMMAND_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 15,
+            "word_count": 1
+          },
+          "TYPE_45": {
+            "word_offset": 16,
+            "word_count": 2
+          },
+          "TENSOR_CORE_ASSERTION_ARGS": {
+            "word_offset": 18,
+            "word_count": 3
+          },
+          "USER": {
+            "word_offset": 21,
+            "word_count": 262096
+          },
+          "TENSOR_CORE_STACK_SIZE": {
+            "word_offset": 262117,
+            "word_count": 1
+          },
+          "PROGRAM_SHARED_REGISTRY_OFFSET": {
+            "word_offset": 262118,
+            "word_count": 1
+          },
+          "HOST_STACK_OFFSET": {
+            "word_offset": 262119,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_SIZE": {
+            "word_offset": 262120,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_ADDRESS": {
+            "word_offset": 262121,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_STATE": {
+            "word_offset": 262122,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_SIZE": {
+            "word_offset": 262123,
+            "word_count": 1
+          },
+          "CROSS_PROGRAM_PREFETCH_SUCCESS": {
+            "word_offset": 262124,
+            "word_count": 8
+          },
+          "LAUNCH_BARRIER_ID": {
+            "word_offset": 262132,
+            "word_count": 1
+          },
+          "SAME_AS_LAST_PROGRAM": {
+            "word_offset": 262133,
+            "word_count": 1
+          },
+          "CMEM_STACK_OFFSET": {
+            "word_offset": 262134,
+            "word_count": 1
+          },
+          "HBM_STACK_OFFSET": {
+            "word_offset": 262135,
+            "word_count": 1
+          },
+          "CMEM_OFFSET": {
+            "word_offset": 262136,
+            "word_count": 1
+          },
+          "HBM_OFFSET": {
+            "word_offset": 262137,
+            "word_count": 1
+          },
+          "RUN_ID_LOW": {
+            "word_offset": 262138,
+            "word_count": 1
+          },
+          "RUN_ID_HIGH": {
+            "word_offset": 262139,
+            "word_count": 1
+          },
+          "OVERLAY_ADDRESS": {
+            "word_offset": 262140,
+            "word_count": 1
+          },
+          "XPROF_PROGRAM_ID": {
+            "word_offset": 262141,
+            "word_count": 3
+          }
+        },
+        "continuation_queues": [
+          {
+            "core_type": 1,
+            "completion_state_sync_flag_word_offset": 507,
+            "error_ack_sync_flag_word_offset": 506,
+            "overwritten_error_sync_flag_word_offset": 505,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 509,
+            "producer_sync_flag_remaining_word_offset": 509,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 2048,
+                "word_offset": 16775168
+              }
+            ]
+          }
+        ]
+      },
+      "v5e": {
+        "family": "vlc",
+        "archive_name": "viperfish_lite_chip_configs_default.binarypb",
+        "tensorcore_smem_total_words": 262144,
+        "tensorcore_smem_user_start_word": 21,
+        "tensorcore_smem_user_end_word": 262117,
+        "reserved_smem_word_count": 27,
+        "first_parameter_smem_word": 262116,
+        "reserved_smem_blocks": {
+          "CHIP_ID": {
+            "word_offset": 0,
+            "word_count": 1
+          },
+          "CORE_INDEX": {
+            "word_offset": 1,
+            "word_count": 1
+          },
+          "PHYSICAL_CHIP_BOUNDS": {
+            "word_offset": 2,
+            "word_count": 1
+          },
+          "USER1": {
+            "word_offset": 3,
+            "word_count": 1
+          },
+          "INFEED_PTR": {
+            "word_offset": 4,
+            "word_count": 1
+          },
+          "OUTFEED_HOST_IOVA_BASE": {
+            "word_offset": 5,
+            "word_count": 1
+          },
+          "OUTFEED_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 6,
+            "word_count": 1
+          },
+          "OUTFEED_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 7,
+            "word_count": 1
+          },
+          "TYPE_37": {
+            "word_offset": 8,
+            "word_count": 1
+          },
+          "TYPE_38": {
+            "word_offset": 9,
+            "word_count": 1
+          },
+          "TYPE_41": {
+            "word_offset": 10,
+            "word_count": 1
+          },
+          "TYPE_39": {
+            "word_offset": 11,
+            "word_count": 1
+          },
+          "TYPE_40": {
+            "word_offset": 12,
+            "word_count": 1
+          },
+          "HOST_COMMAND_IOVA_BASE": {
+            "word_offset": 13,
+            "word_count": 1
+          },
+          "HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 14,
+            "word_count": 1
+          },
+          "HOST_COMMAND_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 15,
+            "word_count": 1
+          },
+          "TYPE_45": {
+            "word_offset": 16,
+            "word_count": 2
+          },
+          "TENSOR_CORE_ASSERTION_ARGS": {
+            "word_offset": 18,
+            "word_count": 3
+          },
+          "USER": {
+            "word_offset": 21,
+            "word_count": 262096
+          },
+          "TENSOR_CORE_STACK_SIZE": {
+            "word_offset": 262117,
+            "word_count": 1
+          },
+          "PROGRAM_SHARED_REGISTRY_OFFSET": {
+            "word_offset": 262118,
+            "word_count": 1
+          },
+          "HOST_STACK_OFFSET": {
+            "word_offset": 262119,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_SIZE": {
+            "word_offset": 262120,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_ADDRESS": {
+            "word_offset": 262121,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_STATE": {
+            "word_offset": 262122,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_SIZE": {
+            "word_offset": 262123,
+            "word_count": 1
+          },
+          "CROSS_PROGRAM_PREFETCH_SUCCESS": {
+            "word_offset": 262124,
+            "word_count": 8
+          },
+          "LAUNCH_BARRIER_ID": {
+            "word_offset": 262132,
+            "word_count": 1
+          },
+          "SAME_AS_LAST_PROGRAM": {
+            "word_offset": 262133,
+            "word_count": 1
+          },
+          "CMEM_STACK_OFFSET": {
+            "word_offset": 262134,
+            "word_count": 1
+          },
+          "HBM_STACK_OFFSET": {
+            "word_offset": 262135,
+            "word_count": 1
+          },
+          "CMEM_OFFSET": {
+            "word_offset": 262136,
+            "word_count": 1
+          },
+          "HBM_OFFSET": {
+            "word_offset": 262137,
+            "word_count": 1
+          },
+          "RUN_ID_LOW": {
+            "word_offset": 262138,
+            "word_count": 1
+          },
+          "RUN_ID_HIGH": {
+            "word_offset": 262139,
+            "word_count": 1
+          },
+          "OVERLAY_ADDRESS": {
+            "word_offset": 262140,
+            "word_count": 1
+          },
+          "XPROF_PROGRAM_ID": {
+            "word_offset": 262141,
+            "word_count": 3
+          }
+        },
+        "continuation_queues": [
+          {
+            "core_type": 1,
+            "completion_state_sync_flag_word_offset": 505,
+            "error_ack_sync_flag_word_offset": 504,
+            "overwritten_error_sync_flag_word_offset": 503,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 507,
+            "producer_sync_flag_remaining_word_offset": 507,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 2048,
+                "word_offset": 33552384
+              }
+            ]
+          }
+        ]
+      },
+      "v5p": {
+        "family": "vfc",
+        "archive_name": "viperfish_chip_configs_megacore.binarypb",
+        "tensorcore_smem_total_words": 262144,
+        "tensorcore_smem_user_start_word": 21,
+        "tensorcore_smem_user_end_word": 262117,
+        "reserved_smem_word_count": 27,
+        "first_parameter_smem_word": 262116,
+        "reserved_smem_blocks": {
+          "CHIP_ID": {
+            "word_offset": 0,
+            "word_count": 1
+          },
+          "CORE_INDEX": {
+            "word_offset": 1,
+            "word_count": 1
+          },
+          "PHYSICAL_CHIP_BOUNDS": {
+            "word_offset": 2,
+            "word_count": 1
+          },
+          "USER1": {
+            "word_offset": 3,
+            "word_count": 1
+          },
+          "INFEED_PTR": {
+            "word_offset": 4,
+            "word_count": 1
+          },
+          "OUTFEED_HOST_IOVA_BASE": {
+            "word_offset": 5,
+            "word_count": 1
+          },
+          "OUTFEED_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 6,
+            "word_count": 1
+          },
+          "OUTFEED_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 7,
+            "word_count": 1
+          },
+          "TYPE_37": {
+            "word_offset": 8,
+            "word_count": 1
+          },
+          "TYPE_38": {
+            "word_offset": 9,
+            "word_count": 1
+          },
+          "TYPE_41": {
+            "word_offset": 10,
+            "word_count": 1
+          },
+          "TYPE_39": {
+            "word_offset": 11,
+            "word_count": 1
+          },
+          "TYPE_40": {
+            "word_offset": 12,
+            "word_count": 1
+          },
+          "HOST_COMMAND_IOVA_BASE": {
+            "word_offset": 13,
+            "word_count": 1
+          },
+          "HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 14,
+            "word_count": 1
+          },
+          "HOST_COMMAND_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 15,
+            "word_count": 1
+          },
+          "TYPE_45": {
+            "word_offset": 16,
+            "word_count": 2
+          },
+          "TENSOR_CORE_ASSERTION_ARGS": {
+            "word_offset": 18,
+            "word_count": 3
+          },
+          "USER": {
+            "word_offset": 21,
+            "word_count": 262096
+          },
+          "TENSOR_CORE_STACK_SIZE": {
+            "word_offset": 262117,
+            "word_count": 1
+          },
+          "PROGRAM_SHARED_REGISTRY_OFFSET": {
+            "word_offset": 262118,
+            "word_count": 1
+          },
+          "HOST_STACK_OFFSET": {
+            "word_offset": 262119,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_SIZE": {
+            "word_offset": 262120,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_ADDRESS": {
+            "word_offset": 262121,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_STATE": {
+            "word_offset": 262122,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_SIZE": {
+            "word_offset": 262123,
+            "word_count": 1
+          },
+          "CROSS_PROGRAM_PREFETCH_SUCCESS": {
+            "word_offset": 262124,
+            "word_count": 8
+          },
+          "LAUNCH_BARRIER_ID": {
+            "word_offset": 262132,
+            "word_count": 1
+          },
+          "SAME_AS_LAST_PROGRAM": {
+            "word_offset": 262133,
+            "word_count": 1
+          },
+          "CMEM_STACK_OFFSET": {
+            "word_offset": 262134,
+            "word_count": 1
+          },
+          "HBM_STACK_OFFSET": {
+            "word_offset": 262135,
+            "word_count": 1
+          },
+          "CMEM_OFFSET": {
+            "word_offset": 262136,
+            "word_count": 1
+          },
+          "HBM_OFFSET": {
+            "word_offset": 262137,
+            "word_count": 1
+          },
+          "RUN_ID_LOW": {
+            "word_offset": 262138,
+            "word_count": 1
+          },
+          "RUN_ID_HIGH": {
+            "word_offset": 262139,
+            "word_count": 1
+          },
+          "OVERLAY_ADDRESS": {
+            "word_offset": 262140,
+            "word_count": 1
+          },
+          "XPROF_PROGRAM_ID": {
+            "word_offset": 262141,
+            "word_count": 3
+          }
+        },
+        "continuation_queues": [
+          {
+            "core_type": 1,
+            "completion_state_sync_flag_word_offset": 505,
+            "error_ack_sync_flag_word_offset": 504,
+            "overwritten_error_sync_flag_word_offset": 503,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 507,
+            "producer_sync_flag_remaining_word_offset": 507,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 32768,
+                "word_offset": 3220504576
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3220537344
+              }
+            ]
+          },
+          {
+            "core_type": 3,
+            "completion_state_sync_flag_word_offset": 7161,
+            "error_ack_sync_flag_word_offset": 7160,
+            "overwritten_error_sync_flag_word_offset": 7159,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 1,
+            "producer_sync_flag_remaining_word_offset": 1,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 32768,
+                "word_offset": 3220570112
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3220602880
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3220635648
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3220668416
+              }
+            ]
+          }
+        ]
+      },
+      "v6e": {
+        "family": "glc",
+        "archive_name": "ghostlite_chip_configs_megachip.binarypb",
+        "tensorcore_smem_total_words": 262144,
+        "tensorcore_smem_user_start_word": 21,
+        "tensorcore_smem_user_end_word": 262117,
+        "reserved_smem_word_count": 27,
+        "first_parameter_smem_word": 262116,
+        "reserved_smem_blocks": {
+          "CHIP_ID": {
+            "word_offset": 0,
+            "word_count": 1
+          },
+          "CORE_INDEX": {
+            "word_offset": 1,
+            "word_count": 1
+          },
+          "PHYSICAL_CHIP_BOUNDS": {
+            "word_offset": 2,
+            "word_count": 1
+          },
+          "USER1": {
+            "word_offset": 3,
+            "word_count": 1
+          },
+          "INFEED_PTR": {
+            "word_offset": 4,
+            "word_count": 1
+          },
+          "OUTFEED_HOST_IOVA_BASE": {
+            "word_offset": 5,
+            "word_count": 1
+          },
+          "OUTFEED_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 6,
+            "word_count": 1
+          },
+          "OUTFEED_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 7,
+            "word_count": 1
+          },
+          "TYPE_37": {
+            "word_offset": 8,
+            "word_count": 1
+          },
+          "TYPE_38": {
+            "word_offset": 9,
+            "word_count": 1
+          },
+          "TYPE_41": {
+            "word_offset": 10,
+            "word_count": 1
+          },
+          "TYPE_39": {
+            "word_offset": 11,
+            "word_count": 1
+          },
+          "TYPE_40": {
+            "word_offset": 12,
+            "word_count": 1
+          },
+          "HOST_COMMAND_IOVA_BASE": {
+            "word_offset": 13,
+            "word_count": 1
+          },
+          "HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 14,
+            "word_count": 1
+          },
+          "HOST_COMMAND_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 15,
+            "word_count": 1
+          },
+          "TYPE_45": {
+            "word_offset": 16,
+            "word_count": 2
+          },
+          "TENSOR_CORE_ASSERTION_ARGS": {
+            "word_offset": 18,
+            "word_count": 3
+          },
+          "USER": {
+            "word_offset": 21,
+            "word_count": 262096
+          },
+          "TENSOR_CORE_STACK_SIZE": {
+            "word_offset": 262117,
+            "word_count": 1
+          },
+          "PROGRAM_SHARED_REGISTRY_OFFSET": {
+            "word_offset": 262118,
+            "word_count": 1
+          },
+          "HOST_STACK_OFFSET": {
+            "word_offset": 262119,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_SIZE": {
+            "word_offset": 262120,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_ADDRESS": {
+            "word_offset": 262121,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_STATE": {
+            "word_offset": 262122,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_SIZE": {
+            "word_offset": 262123,
+            "word_count": 1
+          },
+          "CROSS_PROGRAM_PREFETCH_SUCCESS": {
+            "word_offset": 262124,
+            "word_count": 8
+          },
+          "LAUNCH_BARRIER_ID": {
+            "word_offset": 262132,
+            "word_count": 1
+          },
+          "SAME_AS_LAST_PROGRAM": {
+            "word_offset": 262133,
+            "word_count": 1
+          },
+          "CMEM_STACK_OFFSET": {
+            "word_offset": 262134,
+            "word_count": 1
+          },
+          "HBM_STACK_OFFSET": {
+            "word_offset": 262135,
+            "word_count": 1
+          },
+          "CMEM_OFFSET": {
+            "word_offset": 262136,
+            "word_count": 1
+          },
+          "HBM_OFFSET": {
+            "word_offset": 262137,
+            "word_count": 1
+          },
+          "RUN_ID_LOW": {
+            "word_offset": 262138,
+            "word_count": 1
+          },
+          "RUN_ID_HIGH": {
+            "word_offset": 262139,
+            "word_count": 1
+          },
+          "OVERLAY_ADDRESS": {
+            "word_offset": 262140,
+            "word_count": 1
+          },
+          "XPROF_PROGRAM_ID": {
+            "word_offset": 262141,
+            "word_count": 3
+          }
+        },
+        "continuation_queues": [
+          {
+            "core_type": 1,
+            "completion_state_sync_flag_word_offset": 505,
+            "error_ack_sync_flag_word_offset": 504,
+            "overwritten_error_sync_flag_word_offset": 503,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 507,
+            "producer_sync_flag_remaining_word_offset": 507,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 32768,
+                "word_offset": 1056735232
+              }
+            ]
+          },
+          {
+            "core_type": 3,
+            "completion_state_sync_flag_word_offset": 7161,
+            "error_ack_sync_flag_word_offset": 7160,
+            "overwritten_error_sync_flag_word_offset": 7159,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 1,
+            "producer_sync_flag_remaining_word_offset": 1,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 32768,
+                "word_offset": 1056768000
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 1056800768
+              }
+            ]
+          }
+        ]
+      },
+      "v7x": {
+        "family": "gfc",
+        "archive_name": "6acc60406_chip_configs_megachip.binarypb",
+        "tensorcore_smem_total_words": 262144,
+        "tensorcore_smem_user_start_word": 21,
+        "tensorcore_smem_user_end_word": 262117,
+        "reserved_smem_word_count": 27,
+        "first_parameter_smem_word": 262116,
+        "reserved_smem_blocks": {
+          "CHIP_ID": {
+            "word_offset": 0,
+            "word_count": 1
+          },
+          "CORE_INDEX": {
+            "word_offset": 1,
+            "word_count": 1
+          },
+          "PHYSICAL_CHIP_BOUNDS": {
+            "word_offset": 2,
+            "word_count": 1
+          },
+          "USER1": {
+            "word_offset": 3,
+            "word_count": 1
+          },
+          "INFEED_PTR": {
+            "word_offset": 4,
+            "word_count": 1
+          },
+          "OUTFEED_HOST_IOVA_BASE": {
+            "word_offset": 5,
+            "word_count": 1
+          },
+          "OUTFEED_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 6,
+            "word_count": 1
+          },
+          "OUTFEED_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 7,
+            "word_count": 1
+          },
+          "TYPE_37": {
+            "word_offset": 8,
+            "word_count": 1
+          },
+          "TYPE_38": {
+            "word_offset": 9,
+            "word_count": 1
+          },
+          "TYPE_41": {
+            "word_offset": 10,
+            "word_count": 1
+          },
+          "TYPE_39": {
+            "word_offset": 11,
+            "word_count": 1
+          },
+          "TYPE_40": {
+            "word_offset": 12,
+            "word_count": 1
+          },
+          "HOST_COMMAND_IOVA_BASE": {
+            "word_offset": 13,
+            "word_count": 1
+          },
+          "HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER": {
+            "word_offset": 14,
+            "word_count": 1
+          },
+          "HOST_COMMAND_CACHED_PRODUCER_OFFSET": {
+            "word_offset": 15,
+            "word_count": 1
+          },
+          "TYPE_45": {
+            "word_offset": 16,
+            "word_count": 2
+          },
+          "TENSOR_CORE_ASSERTION_ARGS": {
+            "word_offset": 18,
+            "word_count": 3
+          },
+          "USER": {
+            "word_offset": 21,
+            "word_count": 262096
+          },
+          "TENSOR_CORE_STACK_SIZE": {
+            "word_offset": 262117,
+            "word_count": 1
+          },
+          "PROGRAM_SHARED_REGISTRY_OFFSET": {
+            "word_offset": 262118,
+            "word_count": 1
+          },
+          "HOST_STACK_OFFSET": {
+            "word_offset": 262119,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_SIZE": {
+            "word_offset": 262120,
+            "word_count": 1
+          },
+          "PROGRAM_ENTRY_POINT_ADDRESS": {
+            "word_offset": 262121,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_STATE": {
+            "word_offset": 262122,
+            "word_count": 1
+          },
+          "PROGRAM_DESCRIPTOR_SIZE": {
+            "word_offset": 262123,
+            "word_count": 1
+          },
+          "CROSS_PROGRAM_PREFETCH_SUCCESS": {
+            "word_offset": 262124,
+            "word_count": 8
+          },
+          "LAUNCH_BARRIER_ID": {
+            "word_offset": 262132,
+            "word_count": 1
+          },
+          "SAME_AS_LAST_PROGRAM": {
+            "word_offset": 262133,
+            "word_count": 1
+          },
+          "CMEM_STACK_OFFSET": {
+            "word_offset": 262134,
+            "word_count": 1
+          },
+          "HBM_STACK_OFFSET": {
+            "word_offset": 262135,
+            "word_count": 1
+          },
+          "CMEM_OFFSET": {
+            "word_offset": 262136,
+            "word_count": 1
+          },
+          "HBM_OFFSET": {
+            "word_offset": 262137,
+            "word_count": 1
+          },
+          "RUN_ID_LOW": {
+            "word_offset": 262138,
+            "word_count": 1
+          },
+          "RUN_ID_HIGH": {
+            "word_offset": 262139,
+            "word_count": 1
+          },
+          "OVERLAY_ADDRESS": {
+            "word_offset": 262140,
+            "word_count": 1
+          },
+          "XPROF_PROGRAM_ID": {
+            "word_offset": 262141,
+            "word_count": 3
+          }
+        },
+        "continuation_queues": [
+          {
+            "core_type": 1,
+            "completion_state_sync_flag_word_offset": 4089,
+            "error_ack_sync_flag_word_offset": 4088,
+            "overwritten_error_sync_flag_word_offset": 4087,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 4046,
+            "producer_sync_flag_remaining_word_offset": 4014,
+            "producer_sync_flag_count": 32,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 32768,
+                "word_offset": 3187310592
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3187310592
+              }
+            ]
+          },
+          {
+            "core_type": 3,
+            "completion_state_sync_flag_word_offset": 7161,
+            "error_ack_sync_flag_word_offset": 7160,
+            "overwritten_error_sync_flag_word_offset": 7159,
+            "completion_interrupt_number": 1,
+            "producer_sync_flag_min_word_offset": 1,
+            "producer_sync_flag_remaining_word_offset": 1,
+            "producer_sync_flag_count": 1,
+            "per_core_hbm_rings": [
+              {
+                "word_count": 32768,
+                "word_offset": 3187343360
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3187376128
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3187343360
+              },
+              {
+                "word_count": 32768,
+                "word_offset": 3187376128
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "calling_convention": {
+      "parameter_layout": "Kernel parameter i (0-based HBM 4-byte word offset) resides at SMEM[user_end - 1 - i] (SMEM word 262116 - i, byte offset 0xFFF90 - 4*i).",
+      "continuation_descriptor": "Total words = (262144 - user_end) + num_params (27 + num_params), padded up to max(512 B, hbm_granule_bytes). Upper 27 words mirror ReservedSmem [262117..262144); parameter words precede word 262117 in reverse index order.",
+      "prologue": "Scalar Sld loads parameter HBM word offsets from SMEM[262116 - param_idx] plus HBM_OFFSET (262137), CMEM_OFFSET (262136), and HBM_STACK_OFFSET (262135).",
+      "epilogue": "Drains output TensorCoreDma VWAIT barriers, writes (SMEM[262138] & 0x3FFFFFFF) to completion_state_sync_flag via VsyncSet, fires Vint(completion_interrupt_number = 1), waits on producer_sync_flag for the next ContinuationDescriptor, DMAs next kernel IMEM to PC 0, increments consumer_sync_flag, issues Sfence, and branches to IMEM PC 0 (EmitContinuationTailcall)."
+    }
+  },
+  "golden_trace_verification": {
+    "v5e": {
+      "family": "vlc",
+      "mmio_event_count": 1062,
+      "dma_arena_records": 36,
+      "verified_first_command_opcode": 17
+    },
+    "v5p": {
+      "family": "vfc",
+      "mmio_event_count": 2266,
+      "dma_arena_records": 65,
+      "verified_first_command_opcode": 17
+    },
+    "v6e": {
+      "family": "glc",
+      "mmio_event_count": 1378,
+      "dma_arena_records": 12,
+      "verified_first_command_opcode": 17
+    }
+  }
+}

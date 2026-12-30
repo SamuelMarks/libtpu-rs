@@ -406,6 +406,95 @@ impl LinuxDeviceHal {
         timeout_ms: u64,
     ) -> LibTpuResult<()> {
         self.validate_asic_dispatch_buffers(device_id, inputs, outputs)?;
+        if let (Some(dma_arc), Some(eng_arc)) = (
+            self.physical_chip_dma_session(device_id),
+            self.continuation_engine(device_id),
+        ) {
+            let generation = self.topology.generation;
+            let prog_hash64 = compute_program_resident_hash64(program);
+            let enc_key = (generation as u8, prog_hash64);
+            let cached_enc = self.encoded_program_cache.lock().get(&enc_key).cloned();
+            let encoded = if let Some(entry) = cached_enc {
+                entry
+            } else {
+                let slot_seq = NEXT_RESIDENT_IMEM_SLOT.fetch_add(1, Ordering::Relaxed);
+                let slot_off = (u64::from(slot_seq % 508) + 1) * 0x1000;
+                let imem_slot_iova = HBM_IMEM_TENSORCORE_BASE + slot_off;
+                let silicon_art = program.encode_physical_silicon_imem(generation)?;
+                let sc_bitstream = self.encode_sparse_core_bitstream_for_program(program);
+                let entry = Arc::new(CachedEncodedDeviceProgram {
+                    imem_slot_iova,
+                    gen_bitstream: silicon_art.imem_bytes,
+                    cmem_rodata: silicon_art.cmem_bytes,
+                    sc_bitstream,
+                    scratch_hbm_bytes: silicon_art.scratch_hbm_bytes,
+                    scratch_slot_offsets: silicon_art.scratch_slot_offsets,
+                });
+                self.encoded_program_cache
+                    .lock()
+                    .insert(enc_key, Arc::clone(&entry));
+                entry
+            };
+            let core_u8 = self
+                .topology
+                .devices
+                .iter()
+                .find(|d| d.device_id == device_id)
+                .map_or(0_u8, |d| u8::try_from(d.core_on_chip.0).unwrap_or(0));
+            let scratch_alloc = if encoded.scratch_hbm_bytes > 0 {
+                Some(self.allocate_device_memory(
+                    device_id,
+                    MemoryKind::DeviceHbm,
+                    ByteSize(encoded.scratch_hbm_bytes),
+                )?)
+            } else {
+                None
+            };
+            let mut param_addrs: smallvec::SmallVec<[u64; 16]> = outputs
+                .first()
+                .into_iter()
+                .chain(inputs.iter())
+                .chain(outputs.iter().skip(1))
+                .map(|a| a.0)
+                .collect();
+            if let Some(scratch_base) = scratch_alloc {
+                for &off in &encoded.scratch_slot_offsets {
+                    param_addrs.push(scratch_base.0.saturating_add(off));
+                }
+            }
+            let exec_res = {
+                let mut dma = dma_arc.lock();
+                let mut eng = eng_arc.lock();
+                eng.execute_cached_or_upload_program(
+                    &mut dma,
+                    core_u8,
+                    prog_hash64,
+                    &encoded.gen_bitstream,
+                    &encoded.cmem_rodata,
+                    &param_addrs,
+                    std::time::Duration::from_millis(timeout_ms.max(1)),
+                )
+            };
+            if let Some(scratch_base) = scratch_alloc {
+                let _ = self.deallocate_device_memory(device_id, scratch_base);
+            }
+            let (_, _, receipt) = exec_res?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let flops = program.cost_analysis.flops.max(0.0) as u64;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let bytes_accessed = program.cost_analysis.bytes_accessed.max(0.0) as u64;
+            self.runtime_state.record_execution(
+                device_id,
+                crate::types::CoreIndex(core_u8),
+                !encoded.sc_bitstream.is_empty(),
+                &program.name,
+                receipt.run_id,
+                u64::from(receipt.observed_completion_sync & 0x3FFF_FFFF),
+                flops,
+                bytes_accessed,
+            );
+            return Ok(());
+        }
         let _ = self.preload_physical_asic_executable(device_id, program, inputs, outputs)?;
 
         let readiness = self.probe_physical_hardware_readiness(device_id);

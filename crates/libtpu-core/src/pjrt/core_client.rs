@@ -724,6 +724,74 @@ impl PjrtCoreClient {
         self.buffer_from_host(device_id, shape, &gathered)
     }
 
+    /// Creates a [`PjrtCoreBuffer`] whose physical HBM storage is pre-packed into `DeepSea`
+    /// hardware-tiled layout (`(8, 128)` on `v2`–`v5p` or `(16, 256)` on `v6e`/`v7x`) via
+    /// [`crate::hal::tile_host_matrix_to_hbm`] so intermediate device-to-device buffers remain
+    /// in native systolic tile format until [`PjrtCoreBuffer::to_host_bytes`] is requested.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device.
+    /// * `shape` - Validated `>= 1D` tensor shape (`8`-, `16`-, or `32`-bit element type).
+    /// * `host_data` - Compact host matrix bytes (`shape.unpadded_byte_size()`).
+    /// * `order` - Logical host storage order ([`crate::hal::HostMatrixOrder`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `shape` dimensions are zero, tiling fails, or HBM DMA fails.
+    pub fn buffer_from_host_hardware_tiled(
+        &self,
+        device_id: DeviceId,
+        shape: Shape,
+        host_data: &[u8],
+        order: crate::hal::HostMatrixOrder,
+    ) -> LibTpuResult<PjrtCoreBuffer> {
+        let dev = self.lookup_device(device_id)?;
+        let geometry = crate::hal::HbmTileGeometry::for_generation(dev.description.spec.generation);
+        let (rows, cols) = if shape.dims.is_empty() {
+            (1_usize, 1_usize)
+        } else if shape.dims.len() == 1 {
+            let c = usize::try_from(shape.dims.first().copied().unwrap_or(1)).unwrap_or(1);
+            (1_usize, c)
+        } else {
+            let last_idx = shape.dims.len() - 1;
+            let mut r_prod = 1_usize;
+            for &d in shape.dims.get(..last_idx).unwrap_or(&[]) {
+                r_prod = r_prod.saturating_mul(usize::try_from(d).unwrap_or(0));
+            }
+            let c = usize::try_from(shape.dims.get(last_idx).copied().unwrap_or(0)).unwrap_or(0);
+            (r_prod, c)
+        };
+        let tiled_bytes_vec = crate::hal::tile_host_matrix_to_hbm(
+            host_data,
+            rows,
+            cols,
+            shape.element_type,
+            order,
+            geometry,
+            None,
+        )?;
+        let tiled_len = tiled_bytes_vec.len();
+        let addr = self.hal.allocate_device_memory(
+            device_id,
+            MemoryKind::DeviceHbm,
+            ByteSize(tiled_len),
+        )?;
+        let pre_ep = crate::runtime_state::current_hal_hbm_write_epoch();
+        self.hal
+            .write_device_memory(device_id, addr, &tiled_bytes_vec)?;
+        crate::runtime_state::restore_hal_hbm_write_epoch(pre_ep);
+        let mut buf = PjrtCoreBuffer::new(
+            device_id,
+            dev.default_memory_id,
+            shape,
+            addr,
+            Arc::clone(&self.hal),
+        );
+        buf.hbm_tiled_layout = Some((geometry, rows, cols, order, tiled_len));
+        Ok(buf)
+    }
+
     /// Creates a [`PjrtCoreBuffer`] from `host_data` honoring `PJRT_HostBufferSemantics`
     /// (`ZeroCopyBorrowed`, `ParallelHugepagePinned`, or `BounceSlabStaged`).
     ///

@@ -739,7 +739,14 @@ impl PjrtCoreLoadedExecutable {
                 break;
             }
         }
-        if prog.num_partitions > 1
+        let first_dev = self
+            .addressable_devices
+            .first()
+            .copied()
+            .unwrap_or(DeviceId(0));
+        let bypass_host_spmd_for_physical_ici = self.hal.uses_bare_metal_physical_ici(first_dev);
+        if !bypass_host_spmd_for_physical_ici
+            && prog.num_partitions > 1
             && num_devs > 1
             && (!prog.explicit_parameter_shardings.is_empty()
                 || !prog.explicit_output_shardings.is_empty())
@@ -907,12 +914,6 @@ impl PjrtCoreLoadedExecutable {
                 .instruction_bundles
                 .iter()
                 .any(is_hardware_collective_barrier);
-        let first_dev = self
-            .addressable_devices
-            .first()
-            .copied()
-            .unwrap_or(DeviceId(0));
-        let bypass_host_spmd_for_physical_ici = self.hal.uses_bare_metal_physical_ici(first_dev);
         if bypass_host_spmd_for_physical_ici && has_collective && num_devs > 1 {
             crate::runtime_state::global_shared_runtime_state()
                 .record_hardware_ici_ring_collective(u16::try_from(num_devs).unwrap_or(4));

@@ -12,6 +12,9 @@ mod provenance_audit_envelopes;
 /// `libtpu==0.0.55` (`PJRT_Api` `v0.120`) `SiliconErrorEnvelopeProto` bidirectional wire codecs.
 ///
 mod v055_envelopes;
+/// SR-IOV VF `FirmwareQueue`, `ContinuationQueue`, and BAR2 `UHI` `SiliconErrorEnvelopeProto` wire codecs.
+///
+mod vf_continuation_envelopes;
 /// `WebGPU`, `WGSL`, and `WebAssembly` `SiliconErrorEnvelopeProto` bidirectional wire encoders and decoders.
 ///
 mod web_wgsl_envelopes;
@@ -592,3 +595,10 @@ mod provenance_audit_tests;
 #[allow(clippy::indexing_slicing)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod v055_tests;
+
+/// Unit tests for SR-IOV VF `FirmwareQueue`, `ContinuationQueue`, and BAR2 `UHI` envelope roundtrips.
+///
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod vf_continuation_tests;

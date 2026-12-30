@@ -60,6 +60,14 @@ pub struct PjrtCoreBuffer {
     pub(super) storage_refcount: Arc<AtomicUsize>,
     /// Host buffer pinning mode selected during `PJRT_Client_BufferFromHostBuffer`.
     pub host_pin_mode: crate::types::HostBufferPinMode,
+    /// Optional active `DeepSea` hardware-tiled HBM layout `(geometry, rows, cols, host_order, tiled_bytes)`.
+    pub hbm_tiled_layout: Option<(
+        crate::hal::HbmTileGeometry,
+        usize,
+        usize,
+        crate::hal::HostMatrixOrder,
+        usize,
+    )>,
 }
 
 impl PjrtCoreBuffer {
@@ -100,6 +108,7 @@ impl PjrtCoreBuffer {
             external_ref_count: AtomicI64::new(1),
             storage_refcount: Arc::new(AtomicUsize::new(1)),
             host_pin_mode: crate::types::HostBufferPinMode::BounceSlabStaged,
+            hbm_tiled_layout: None,
         }
     }
 
@@ -167,6 +176,7 @@ impl PjrtCoreBuffer {
             external_ref_count: AtomicI64::new(1),
             storage_refcount: Arc::new(AtomicUsize::new(1)),
             host_pin_mode: crate::types::HostBufferPinMode::BounceSlabStaged,
+            hbm_tiled_layout: None,
         }
     }
 
@@ -211,6 +221,7 @@ impl PjrtCoreBuffer {
             external_ref_count: AtomicI64::new(1),
             storage_refcount: Arc::new(AtomicUsize::new(1)),
             host_pin_mode: crate::types::HostBufferPinMode::BounceSlabStaged,
+            hbm_tiled_layout: None,
         }
     }
 
@@ -253,6 +264,7 @@ impl PjrtCoreBuffer {
             external_ref_count: AtomicI64::new(1),
             storage_refcount: Arc::new(AtomicUsize::new(1)),
             host_pin_mode: crate::types::HostBufferPinMode::BounceSlabStaged,
+            hbm_tiled_layout: None,
         }
     }
 
@@ -534,6 +546,14 @@ impl PjrtCoreBuffer {
         if copy_len == 0 {
             return Ok(0);
         }
+        if self.hbm_tiled_layout.is_some() {
+            let untiled = self.to_host_bytes()?;
+            let avail = copy_len.min(untiled.len());
+            if let (Some(d), Some(s)) = (dst.get_mut(..avail), untiled.get(..avail)) {
+                d.copy_from_slice(s);
+            }
+            return Ok(avail);
+        }
         let is_dirty = self.hbm_dirty.load(Ordering::Acquire);
         let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         {
@@ -618,6 +638,19 @@ impl PjrtCoreBuffer {
                 buffer_id: self.id.0,
             });
         }
+        if let Some((geometry, rows, cols, order, tiled_bytes)) = self.hbm_tiled_layout {
+            let mut raw_tiled = vec![0_u8; tiled_bytes];
+            self.hal
+                .read_device_memory(self.device_id, self.address, &mut raw_tiled)?;
+            return crate::hal::untile_hbm_to_host_matrix(
+                &raw_tiled,
+                rows,
+                cols,
+                self.shape.element_type,
+                order,
+                geometry,
+            );
+        }
         let sz = self.shape.unpadded_byte_size().0;
         let is_dirty = self.hbm_dirty.load(Ordering::Acquire);
         let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
@@ -679,6 +712,33 @@ impl PjrtCoreBuffer {
             return Err(LibTpuError::BufferDeleted {
                 buffer_id: self.id.0,
             });
+        }
+        if let Some((geometry, rows, cols, order, tiled_bytes)) = self.hbm_tiled_layout {
+            let new_addr = self.hal.allocate_device_memory(
+                dst_device,
+                MemoryKind::DeviceHbm,
+                ByteSize(tiled_bytes),
+            )?;
+            self.hal.copy_device_to_device(
+                self.device_id,
+                self.address,
+                dst_device,
+                new_addr,
+                ByteSize(tiled_bytes),
+            )?;
+            let mut copied = Self::new(
+                dst_device,
+                dst_memory,
+                self.shape.clone(),
+                new_addr,
+                Arc::clone(&self.hal),
+            );
+            copied.content_lineage_id.store(
+                self.content_lineage_id.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            copied.hbm_tiled_layout = Some((geometry, rows, cols, order, tiled_bytes));
+            return Ok(copied);
         }
         let on_dev_size = self.shape.on_device_byte_size();
         let unpadded = self.shape.unpadded_byte_size();
@@ -817,6 +877,7 @@ impl PjrtCoreBuffer {
                 external_ref_count: AtomicI64::new(1),
                 storage_refcount: Arc::clone(&self.storage_refcount),
                 host_pin_mode: self.host_pin_mode,
+                hbm_tiled_layout: None,
             });
         }
         let new_addr =

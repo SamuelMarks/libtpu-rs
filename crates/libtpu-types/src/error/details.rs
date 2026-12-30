@@ -21,6 +21,9 @@ pub mod provenance_audit_details;
 /// `libtpu==0.0.55` (`PJRT_Api` `v0.120`) `StridedGatherProto`, Mosaic dialect version, and linker fixup payloads.
 ///
 pub mod v055_details;
+/// SR-IOV VF `FirmwareQueue`, `ContinuationQueue`, and `v4` BAR2 `UHI` physical silicon diagnostic payloads.
+///
+pub mod vf_continuation_details;
 /// `WebGPU`, `WGSL` shader lowering, in-WGSL VLIW VM trap, and `WebAssembly` runtime diagnostic payloads.
 ///
 pub mod web_wgsl_details;
@@ -31,6 +34,7 @@ pub use hal_details::*;
 pub use post_v054_details::*;
 pub use provenance_audit_details::*;
 pub use v055_details::*;
+pub use vf_continuation_details::*;
 pub use web_wgsl_details::*;
 
 /// Wrapper struct for `std::str::Utf8Error` UTF-8 validation errors to enable `From` conversion into [`LibTpuError`].

@@ -59,7 +59,7 @@ pub(super) fn to_v055_silicon_envelope(
             reason: d.reason.clone(),
             ..crate::SiliconErrorEnvelopeProto::default()
         }),
-        _ => None,
+        _ => super::vf_continuation_envelopes::to_vf_continuation_silicon_envelope(err),
     }
 }
 
@@ -96,6 +96,6 @@ pub(super) fn from_v055_silicon_envelope(
             env.context_label.clone(),
             env.reason.clone(),
         )),
-        _ => None,
+        _ => super::vf_continuation_envelopes::from_vf_continuation_silicon_envelope(env),
     }
 }

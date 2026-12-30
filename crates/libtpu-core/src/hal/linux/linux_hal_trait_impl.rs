@@ -74,36 +74,39 @@ impl TpuHal for LinuxDeviceHal {
             drop(guard);
             (a, aligned)
         };
-        let _ = self
-            .iommu_allocators
-            .lock()
-            .get_mut(&device_id)
-            .map(|alloc| alloc.allocate(req_bytes));
+        let has_phys_dma = self.has_physical_chip_dma_session(device_id);
+        if !has_phys_dma {
+            let _ = self
+                .iommu_allocators
+                .lock()
+                .get_mut(&device_id)
+                .map(|alloc| alloc.allocate(req_bytes));
 
-        let init_mirror = if self.syscalls.is_hardware_emulated_device()
-            || req_bytes >= LAZY_HOST_DMA_STAGING_THRESHOLD_BYTES
-        {
-            Vec::new()
-        } else {
-            vec![0_u8; req_bytes]
-        };
-        self.pinned_dma_buffers
-            .lock()
-            .insert((device_id, addr), init_mirror);
-        let pt_mode = if aligned_bytes >= 268_435_456 {
-            GasketPageTableMode::ExtendedTwoLevel
-        } else {
-            GasketPageTableMode::SimpleLinear
-        };
-        let _ = self
-            .page_tables
-            .lock()
-            .get_mut(&device_id)
-            .map(|pt| pt.map_pages(addr.0, addr.0, aligned_bytes as u64, pt_mode));
-        if aligned_bytes < LAZY_HOST_DMA_STAGING_THRESHOLD_BYTES
-            && !self.skip_eager_posix_iommu(device_id)
-        {
-            self.ensure_host_dma_staging_mapped(device_id, addr, aligned_bytes)?;
+            let init_mirror = if self.syscalls.is_hardware_emulated_device()
+                || req_bytes >= LAZY_HOST_DMA_STAGING_THRESHOLD_BYTES
+            {
+                Vec::new()
+            } else {
+                vec![0_u8; req_bytes]
+            };
+            self.pinned_dma_buffers
+                .lock()
+                .insert((device_id, addr), init_mirror);
+            let pt_mode = if aligned_bytes >= 268_435_456 {
+                GasketPageTableMode::ExtendedTwoLevel
+            } else {
+                GasketPageTableMode::SimpleLinear
+            };
+            let _ = self
+                .page_tables
+                .lock()
+                .get_mut(&device_id)
+                .map(|pt| pt.map_pages(addr.0, addr.0, aligned_bytes as u64, pt_mode));
+            if aligned_bytes < LAZY_HOST_DMA_STAGING_THRESHOLD_BYTES
+                && !self.skip_eager_posix_iommu(device_id)
+            {
+                self.ensure_host_dma_staging_mapped(device_id, addr, aligned_bytes)?;
+            }
         }
         let cap_u64 = u64::try_from(self.topology.generation.hbm_capacity_bytes().0).unwrap_or(0);
         self.runtime_state.record_hbm_alloc(
@@ -155,6 +158,7 @@ impl TpuHal for LinuxDeviceHal {
         };
         let staged_was_mapped = staged.is_some();
         let should_unmap_iommu = !self.device_closed.load(Ordering::Acquire)
+            && !self.has_physical_chip_dma_session(device_id)
             && (staged_was_mapped
                 || (unmap_size < (LAZY_HOST_DMA_STAGING_THRESHOLD_BYTES as u64)
                     && !self.skip_eager_posix_iommu(device_id)));
@@ -271,6 +275,13 @@ impl TpuHal for LinuxDeviceHal {
             drop(guard);
             resolved
         };
+        if let Some(phys_sess) = self.physical_chip_dma_session(device_id) {
+            phys_sess.lock().write_hbm(address.0, data)?;
+            self.submit_dma_descriptor(data.as_ptr() as u64, address.0, data.len(), 0);
+            self.runtime_state
+                .record_dma_h2d(u64::try_from(data.len()).unwrap_or(0));
+            return Ok(());
+        }
         let base_addr = DeviceAddress(alloc_base);
         let can_direct_stream = (data.len() >= LAZY_HOST_DMA_STAGING_THRESHOLD_BYTES
             || self.syscalls.is_real_posix_kernel_driver())
@@ -384,6 +395,13 @@ impl TpuHal for LinuxDeviceHal {
             drop(guard);
             resolved
         };
+        if let Some(phys_sess) = self.physical_chip_dma_session(device_id) {
+            phys_sess.lock().read_hbm(address.0, out)?;
+            self.submit_dma_descriptor(address.0, out.as_mut_ptr() as u64, out.len(), 1);
+            self.runtime_state
+                .record_dma_d2h(u64::try_from(out.len()).unwrap_or(0));
+            return Ok(());
+        }
         let base_addr = DeviceAddress(alloc_base);
         let can_direct_stream = (out.len() >= LAZY_HOST_DMA_STAGING_THRESHOLD_BYTES
             || self.syscalls.is_real_posix_kernel_driver())
@@ -498,6 +516,35 @@ impl TpuHal for LinuxDeviceHal {
                 (DeviceAddress(db), d_off, d_bytes),
             )
         };
+        if let (Some(src_sess), Some(dst_sess)) = (
+            self.physical_chip_dma_session(src_device),
+            self.physical_chip_dma_session(dst_device),
+        ) {
+            if src_device == dst_device || Arc::ptr_eq(&src_sess, &dst_sess) {
+                src_sess
+                    .lock()
+                    .copy_hbm_to_hbm(src_addr.0, dst_addr.0, size.0)?;
+            } else {
+                let mut stripe = vec![0_u8; size.0.clamp(1, 1024 * 1024)];
+                let mut copied = 0_usize;
+                while copied < size.0 {
+                    let chunk_n = (size.0 - copied).min(stripe.len());
+                    if let Some(buf) = stripe.get_mut(..chunk_n) {
+                        src_sess
+                            .lock()
+                            .read_hbm(src_addr.0.saturating_add(copied as u64), buf)?;
+                        dst_sess
+                            .lock()
+                            .write_hbm(dst_addr.0.saturating_add(copied as u64), buf)?;
+                    }
+                    copied += chunk_n;
+                }
+            }
+            self.submit_dma_descriptor(src_addr.0, dst_addr.0, size.0, 2);
+            self.runtime_state
+                .record_dma_d2d(u64::try_from(size.0).unwrap_or(0));
+            return Ok(());
+        }
 
         self.submit_dma_descriptor(src_addr.0, dst_addr.0, size.0, 2);
         let seq = self.next_completion_seq.fetch_add(1, Ordering::Relaxed);
@@ -762,6 +809,8 @@ impl TpuHal for LinuxDeviceHal {
                             gen_bitstream,
                             cmem_rodata,
                             sc_bitstream,
+                            scratch_hbm_bytes: 0,
+                            scratch_slot_offsets: Vec::new(),
                         });
                         self.encoded_program_cache
                             .lock()
@@ -1184,6 +1233,30 @@ impl TpuHal for LinuxDeviceHal {
             == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
     }
 
+    fn sample_volatile_silicon_gcsr_snapshot(
+        &self,
+        device_id: DeviceId,
+    ) -> SiliconProof4GcsrSnapshot {
+        self.sample_physical_queue_and_continuation_gcsr_snapshot(device_id)
+    }
+
+    fn replay_raw_imem_binary(
+        &self,
+        device_id: DeviceId,
+        raw_imem_bin: &[u8],
+        outputs: &[DeviceAddress],
+        inputs: &[DeviceAddress],
+        timeout_ms: u64,
+    ) -> LibTpuResult<ContinuationDispatchReceipt> {
+        self.replay_golden_imem_on_physical_silicon(
+            device_id,
+            raw_imem_bin,
+            outputs,
+            inputs,
+            timeout_ms,
+        )
+    }
+
     fn load_file_slice_to_device_p2p(
         &self,
         device_id: DeviceId,
@@ -1298,176 +1371,5 @@ impl LinuxDeviceHal {
                 &tpu_bdf,
                 strict_bare_metal_p2p,
             )
-    }
-
-    /// Drives a physical `SC0..SC3` BAR0 hardware descriptor-ring doorbell (`16`-byte V2 on `v4`/`v5e`/`v5p`;
-    ///
-    /// `24`-byte V3 on `v6e`/`v7x`) under ungated bare-metal silicon state, programming the subcore's 8-bank `SPMEM` ping-pong window (`0x0F` / `0xF0`), writing [`crate::types::TcScOverlapSemaphorePair`] into `BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE`, and ringing `BAR0_CSR_SPARSECORE_RUN_CONTROL`.
-    ///
-    /// # Arguments
-    ///
-    /// * `device_id` - Target logical TPU [`DeviceId`].
-    /// * `subcore_id` - Physical `SparseCore` subcore ordinal (`0..4` = `SC0..SC3`).
-    /// * `spmem_bank_mask` - Active 8-bank `SPMEM` ping-pong mask (`0x0F` ping or `0xF0` pong).
-    /// * `optimizer_opcode` - Hardware `TEC` optimizer opcode (`0..=18`).
-    /// * `max_queue_depth` - Maximum hardware descriptor ring capacity (`>= 1`).
-    /// * `descriptor_bytes` - Encoded V2 (`16` B) or V3 (`24` B) descriptor ring payload.
-    /// * `sem_pair` - Coupled `TC0`/`TC1` <-> `SC0..SC3` [`crate::types::TcScOverlapSemaphorePair`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LibTpuError::DeviceNotFound`] if `device_id` is absent, or
-    /// [`LibTpuError::SparseCoreHardwareDoorbellError`] if `device_id` is hypervisor-gated,
-    /// `subcore_id >= 4`, `descriptor_bytes` is empty/misaligned, or `queue_depth > max_queue_depth`.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
-    pub fn submit_authenticated_sparsecore_doorbell_ring(
-        &self,
-        device_id: DeviceId,
-        subcore_id: u8,
-        spmem_bank_mask: u8,
-        optimizer_opcode: u8,
-        max_queue_depth: u32,
-        descriptor_bytes: &[u8],
-        sem_pair: crate::types::TcScOverlapSemaphorePair,
-    ) -> LibTpuResult<u32> {
-        if !self
-            .topology
-            .devices
-            .iter()
-            .any(|spec| spec.device_id == device_id)
-        {
-            return Err(LibTpuError::DeviceNotFound {
-                device_id: device_id.0,
-            });
-        }
-        let is_v3 = matches!(
-            self.topology.generation,
-            TpuGeneration::V6e | TpuGeneration::V7x
-        );
-        let descriptor_version = if is_v3 { 3_u8 } else { 2_u8 };
-        let stride = if is_v3 { 24_usize } else { 16_usize };
-        let hib_state = self
-            .hib_security_states
-            .lock()
-            .get(&device_id)
-            .copied()
-            .unwrap_or_default();
-        if !hib_state.is_silicon_ungated()
-            || subcore_id >= 4
-            || max_queue_depth == 0
-            || descriptor_bytes.is_empty()
-            || (descriptor_bytes.len() % stride) != 0
-        {
-            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
-                device_id.0,
-                subcore_id,
-                descriptor_version,
-                u32::try_from(descriptor_bytes.len() / stride).unwrap_or(u32::MAX),
-                spmem_bank_mask,
-                format!(
-                    "Invalid SC{subcore_id} BAR0 doorbell on {} (hib_state={hib_state}, \
-                     bytes={}, stride={stride}, max_depth={max_queue_depth})",
-                    self.topology.generation,
-                    descriptor_bytes.len()
-                ),
-            ));
-        }
-        let queue_depth = u32::try_from(descriptor_bytes.len() / stride).unwrap_or(u32::MAX);
-        if queue_depth > max_queue_depth
-            || self
-                .device_poisons
-                .lock()
-                .get(&device_id)
-                .is_some_and(Option::is_some)
-        {
-            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
-                device_id.0,
-                subcore_id,
-                descriptor_version,
-                queue_depth,
-                spmem_bank_mask,
-                format!(
-                    "SC{subcore_id} BAR0 descriptor ring overflow or poisoned device \
-                     (depth={queue_depth}, max_depth={max_queue_depth})"
-                ),
-            ));
-        }
-
-        let spmem_half_base = if (spmem_bank_mask & 0xF0) != 0 {
-            if is_v3 { 262_144_u64 } else { 131_072_u64 }
-        } else {
-            0_u64
-        };
-        let window_csr = BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE
-            + u64::from(subcore_id) * BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE;
-        let window_word = ((u64::from(spmem_bank_mask) << 48)
-            | (u64::from(queue_depth).saturating_mul(stride as u64) << 32))
-            | spmem_half_base;
-        self.write_bar0_csr(window_csr, window_word);
-
-        let prefetch_flag = sem_pair.sc_done_flag.0.saturating_add(1);
-        let handshake_word = u64::from(sem_pair.tc_ready_flag.0 & 0xFFFF)
-            | (u64::from(sem_pair.sc_done_flag.0 & 0xFFFF) << 16)
-            | (u64::from(prefetch_flag & 0xFFFF) << 32);
-        self.write_bar0_csr(BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE, handshake_word);
-
-        let run_ctrl = 1_u64
-            | (u64::from(1_u8 << subcore_id) << 8)
-            | (u64::from(subcore_id) << 16)
-            | (u64::from(optimizer_opcode) << 24);
-        self.write_bar0_csr(BAR0_CSR_SPARSECORE_RUN_CONTROL, run_ctrl);
-        Ok(queue_depth)
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod trait_impl_cov_tests {
-    //! Unit tests covering SR-IOV dirty-set fallback branches in [`LinuxDeviceHal`].
-
-    #[allow(clippy::wildcard_imports)]
-    use super::*;
-
-    /// Verifies `read_device_memory` and `copy_device_to_device` fall back cleanly to host
-    /// staging when `sriov_device_resident_dirty` is set without an active `sriov_vf_hbms` store.
-    #[test]
-    fn test_sriov_dirty_without_vf_hbm_falls_back_to_host_staging() {
-        let mut hal = LinuxDeviceHal::with_raw_fd(
-            KernelDriverMode::Gasket,
-            EmulatedKernelDriverBackend::default(),
-            3,
-            &TpuInitConfig::default(),
-        );
-        hal.isolate_runtime_state_for_test();
-        let dev = DeviceId(0);
-        let src = hal
-            .allocate_device_memory(dev, MemoryKind::DeviceHbm, ByteSize(256))
-            .unwrap_or(DeviceAddress(0));
-        let dst = hal
-            .allocate_device_memory(dev, MemoryKind::DeviceHbm, ByteSize(256))
-            .unwrap_or(DeviceAddress(0));
-        assert_ne!(src.0, 0);
-        assert_ne!(dst.0, 0);
-
-        let payload = [0x42_u8; 16];
-        assert!(hal.write_device_memory(dev, src, &payload).is_ok());
-
-        let _ = hal.sriov_device_resident_dirty.lock().insert((dev, src.0));
-        let mut read_back = [0_u8; 16];
-        assert!(hal.read_device_memory(dev, src, &mut read_back).is_ok());
-        assert_eq!(read_back, payload);
-
-        let _ = hal.sriov_device_resident_dirty.lock().insert((dev, src.0));
-        assert!(
-            hal.copy_device_to_device(dev, src, dev, dst, ByteSize(16))
-                .is_ok()
-        );
-        let mut copied_back = [0_u8; 16];
-        assert!(hal.read_device_memory(dev, dst, &mut copied_back).is_ok());
-        assert_eq!(copied_back, payload);
-
-        assert!(hal.deallocate_device_memory(dev, src).is_ok());
-        assert!(hal.deallocate_device_memory(dev, dst).is_ok());
     }
 }

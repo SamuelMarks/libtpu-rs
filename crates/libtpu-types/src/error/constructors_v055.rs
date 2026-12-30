@@ -127,7 +127,7 @@ impl LibTpuError {
                     d.module_name, d.fixup_kind, d.symbol_or_hlo_id, d.reason
                 ),
             ),
-            _ => return,
+            _ => return self.append_vf_continuation_payload(out),
         };
         out.push(ErrorPayload::new(String::from(key), body.into_bytes()));
     }
@@ -180,7 +180,7 @@ impl LibTpuError {
                 context_label = d.symbol_or_hlo_id.clone();
                 reason = &d.reason;
             }
-            _ => return None,
+            _ => return self.encode_vf_continuation_envelope_wire_bytes(),
         }
 
         let mut buf = Vec::with_capacity(128);

@@ -113,6 +113,9 @@ mod linux_hal_staging_teardown;
 /// [`LinuxDeviceHal`] hardware `XPlane` trace harvesting, `SparseCore` bitstreams, and coredump synthesis.
 ///
 mod linux_hal_trace_sparse;
+/// Authenticated BAR0 `SparseCore` (`SC0..SC3`) doorbell submission and HAL coverage tests.
+///
+mod linux_hal_sparsecore_doorbell;
 /// [`TpuHal`] trait implementation and multi-chip BAR0 readiness inspection for [`LinuxDeviceHal`].
 ///
 mod linux_hal_trait_impl;

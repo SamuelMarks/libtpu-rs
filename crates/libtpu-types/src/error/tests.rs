@@ -17,6 +17,9 @@ mod provenance_audit_error_tests;
 /// Unit tests covering `libtpu==0.0.55` (`PJRT_Api` `v0.120`) strided gather, Mosaic version, and linker fixup variants.
 ///
 mod v055_error_tests;
+/// Unit tests covering SR-IOV VF `FirmwareQueue`, `ContinuationQueue`, and BAR2 `UHI` variants.
+///
+mod vf_continuation_error_tests;
 /// Unit tests covering `WebGPU`, `WGSL`, and `WebAssembly` error variants and envelope payloads.
 ///
 mod web_wgsl_error_tests;

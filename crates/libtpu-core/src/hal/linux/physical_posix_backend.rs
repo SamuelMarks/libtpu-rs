@@ -367,6 +367,145 @@ impl PhysicalPosixHardwareBackend {
             host_mode,
         })
     }
+
+    /// Opens per-chip `VfFirmwareQueue` (`v5e`–`v7x`) or `PxcUhiDriver` (`v4`/`v4lite`) transports,
+    ///
+    /// pins `PhysicalChipDmaSession` bounce arenas, initializes `ReservedSmem`, and launches
+    /// `continuation_bootloader` (`ContinuationEngine`) across all attached physical TPU chips
+    /// (`REAL_1_TODO_PLAN.md` §11.1).
+    ///
+    /// # Arguments
+    ///
+    /// * `hal` - Target [`LinuxDeviceHal`] receiving the initialized DMA & continuation sessions.
+    /// * `config` - Active [`TpuInitConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `FirmwareQueue` / `PxcUhiDriver` open, VF discovery, DMA bounce
+    /// mapping, or `continuation_bootloader` launch fails on any attached chip.
+    pub fn attach_firmware_queues_and_continuation_engines(
+        &self,
+        hal: &LinuxDeviceHal,
+        config: &TpuInitConfig,
+    ) -> LibTpuResult<()> {
+        use crate::hal::continuation_engine::{
+            ContinuationBootloaderLaunchConfig, ContinuationEngine,
+        };
+        use crate::hal::physical_chip_dma::{
+            DEFAULT_PHYSICAL_DMA_BOUNCE_BYTES, PHYSICAL_DMA_BOUNCE_IOVA, PhysicalChipDmaSession,
+            PhysicalChipQueueDriver,
+        };
+        use crate::hal::pxc_uhi_driver::PxcUhiDriver;
+        use crate::hal::vf_firmware_queue::{VfFirmwareQueue, VfFirmwareQueueConfig};
+
+        let generation = config.generation;
+        let megacore_enabled = config.megacore_enabled();
+        let packed_bounds = (hal.topology.chip_bounds.z << 20)
+            | (hal.topology.chip_bounds.y << 10)
+            | hal.topology.chip_bounds.x;
+        let queue_timeout =
+            std::time::Duration::from_millis(config.hw_dispatch_timeout_ms().max(2_000));
+
+        match &self.driver {
+            PhysicalSiliconDriverSession::Vfio(vfio) => {
+                for (chip_idx, chip) in vfio.chips.iter().enumerate() {
+                    let Some(transport) = self.mmio_transports.get(chip_idx).cloned() else {
+                        continue;
+                    };
+                    let primary_dev = chip.device_ids.first().copied().unwrap_or(DeviceId(0));
+                    let mut fwq_cfg = VfFirmwareQueueConfig::new(
+                        primary_dev,
+                        generation,
+                        chip.container_fd.as_raw_fd(),
+                        chip.device_fd.as_raw_fd(),
+                    );
+                    fwq_cfg.timeout = queue_timeout;
+                    let mut fwq = VfFirmwareQueue::open(
+                        Arc::clone(&self.posix),
+                        transport,
+                        fwq_cfg,
+                    )?;
+                    let vf_attrs = fwq.discover_chip_and_vf_attributes()?;
+                    let fallback_chip_id = u32::try_from(chip_idx).unwrap_or(0);
+                    let global_chip_id = if vf_attrs.global_chip_id != 0 || chip_idx == 0 {
+                        vf_attrs.global_chip_id
+                    } else {
+                        fallback_chip_id
+                    };
+
+                    let mut dma_sess = PhysicalChipDmaSession::attach(
+                        Arc::clone(&self.posix),
+                        PhysicalChipQueueDriver::Vf(fwq),
+                        chip.container_fd.as_raw_fd(),
+                        PHYSICAL_DMA_BOUNCE_IOVA,
+                        DEFAULT_PHYSICAL_DMA_BOUNCE_BYTES,
+                    )?;
+                    let launch_cfg = ContinuationBootloaderLaunchConfig {
+                        device_id: primary_dev,
+                        generation,
+                        global_chip_id,
+                        packed_chip_bounds: packed_bounds,
+                        megacore_enabled,
+                        launch_sparsecores: false,
+                    };
+                    let engine = ContinuationEngine::launch_and_attach(
+                        &mut dma_sess,
+                        &hal.hbm_partition_map,
+                        &launch_cfg,
+                    )?;
+                    let dma_arc = Arc::new(parking_lot::Mutex::new(dma_sess));
+                    let eng_arc = Arc::new(parking_lot::Mutex::new(engine));
+                    for &dev_id in &chip.device_ids {
+                        hal.install_physical_chip_dma_session(dev_id, Arc::clone(&dma_arc));
+                        hal.install_continuation_engine(dev_id, Arc::clone(&eng_arc));
+                    }
+                }
+            }
+            PhysicalSiliconDriverSession::Gasket(gasket) => {
+                for (chip_idx, chip) in gasket.chips.iter().enumerate() {
+                    let Some(transport) = self.mmio_transports.get(chip_idx).cloned() else {
+                        continue;
+                    };
+                    let primary_dev = chip.device_ids.first().copied().unwrap_or(DeviceId(0));
+                    let pxc = PxcUhiDriver::attach(
+                        Arc::clone(&self.posix),
+                        transport,
+                        primary_dev,
+                        generation,
+                        chip.accel_fd.as_raw_fd(),
+                        None,
+                    )?;
+                    let mut dma_sess = PhysicalChipDmaSession::attach(
+                        Arc::clone(&self.posix),
+                        PhysicalChipQueueDriver::PxcUhi(pxc),
+                        chip.accel_fd.as_raw_fd(),
+                        PHYSICAL_DMA_BOUNCE_IOVA,
+                        DEFAULT_PHYSICAL_DMA_BOUNCE_BYTES,
+                    )?;
+                    let launch_cfg = ContinuationBootloaderLaunchConfig {
+                        device_id: primary_dev,
+                        generation,
+                        global_chip_id: u32::try_from(chip_idx).unwrap_or(0),
+                        packed_chip_bounds: packed_bounds,
+                        megacore_enabled,
+                        launch_sparsecores: false,
+                    };
+                    let engine = ContinuationEngine::launch_and_attach(
+                        &mut dma_sess,
+                        &hal.hbm_partition_map,
+                        &launch_cfg,
+                    )?;
+                    let dma_arc = Arc::new(parking_lot::Mutex::new(dma_sess));
+                    let eng_arc = Arc::new(parking_lot::Mutex::new(engine));
+                    for &dev_id in &chip.device_ids {
+                        hal.install_physical_chip_dma_session(dev_id, Arc::clone(&dma_arc));
+                        hal.install_continuation_engine(dev_id, Arc::clone(&eng_arc));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SyscallProvider for PhysicalPosixHardwareBackend {
@@ -732,8 +871,12 @@ pub(crate) fn try_create_default_hal_with_syscalls_and_cache(
     let primary_bar4 = handle_entries.first().and_then(|(_, h)| h.bar4_aperture);
     let primary_fd = phys_backend.primary_fd;
     let driver_mode = phys_backend.mode;
+    let phys_backend_arc = Arc::new(phys_backend);
+    let syscalls_dyn: Arc<dyn SyscallProvider> =
+        Arc::<PhysicalPosixHardwareBackend>::clone(&phys_backend_arc);
     let arc_concrete: Arc<LinuxDeviceHal> = Arc::new_cyclic(|weak_self| {
-        let mut hal = LinuxDeviceHal::with_raw_fd(driver_mode, phys_backend, primary_fd, config);
+        let mut hal =
+            LinuxDeviceHal::with_raw_fd_dyn(driver_mode, syscalls_dyn, primary_fd, config);
         hal.shared_weak_self = Some(std::sync::Weak::clone(weak_self));
         *hal.bar0_aperture.lock() = primary_bar0;
         *hal.bar2_aperture.lock() = primary_bar2;
@@ -741,6 +884,15 @@ pub(crate) fn try_create_default_hal_with_syscalls_and_cache(
         populate_chip_handle_map(&hal, handle_entries);
         hal
     });
+    if target_mode != TpuExecutionTargetMode::PciAttachedHostCpu
+        && config.hw_dispatch_mode() != crate::config::HardwareDispatchMode::ForceDisable
+        && let Err(err) =
+            phys_backend_arc.attach_firmware_queues_and_continuation_engines(&arc_concrete, config)
+        && target_mode == TpuExecutionTargetMode::PhysicalSiliconStrict
+    {
+        let _ = arc_concrete.close();
+        return Err(err);
+    }
     if let Some(ref mut guard) = cache_guard {
         **guard = Some(Arc::downgrade(&arc_concrete));
     }

@@ -15,6 +15,7 @@ pub mod codecs;
 pub mod deepsea_lowering;
 pub mod golden;
 pub mod hardware_bitfields;
+pub mod silicon_emitter;
 
 pub use self::codecs::{
     DragonfishIsaCodec, GenerationIsaCodec, GhostfishIsaCodec, IronwoodIsaCodec,
@@ -49,4 +50,12 @@ pub use self::hardware_bitfields::{
     DecodedJellyfishHbmChunk, decode_jellyfish_hbm_chunk, decode_pufferfish_hbm_chunk,
     encode_jellyfish_hbm_chunk, encode_pufferfish_hbm_chunk, read_bundle_bitfield,
     verify_official_imem_stream_roundtrip, write_bundle_bitfield,
+};
+pub use self::silicon_emitter::{
+    DecodedSiliconBundle, DecodedSiliconProgram, PhysicalSiliconProgramArtifact,
+    PxcBundleBuilder51, Silicon64Family, Silicon64Inst, Silicon64Slot, SiliconBundleBuilder64,
+    SiliconDagSlotTable, SiliconGemmStageSpec, SiliconMxuPrecisionSchedule,
+    decode_physical_silicon_imem, link_kernel_into_continuation_envelope,
+    lower_general_program_dag, lower_silicon_gemm_stages,
+    reencode_decoded_physical_silicon_imem, select_clamped_macro_tile,
 };

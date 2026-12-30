@@ -489,6 +489,10 @@ pub(super) struct CachedEncodedDeviceProgram {
     pub(super) cmem_rodata: Vec<u8>,
     /// Optional `SparseCore` V2/V3 binary bitstream payload.
     pub(super) sc_bitstream: Vec<u8>,
+    /// Required temporary HBM scratch slab byte size (`0` if none).
+    pub(super) scratch_hbm_bytes: usize,
+    /// Ordered `4,096`-byte aligned byte offsets within the scratch HBM slab appended to `parameter_hbm_addrs`.
+    pub(super) scratch_slot_offsets: Vec<u64>,
 }
 
 /// Non-simulated Linux `Gasket` (`0xDC`) / `VFIO` (`0x3B`) Hardware Driver HAL (`LinuxDeviceHal`).
@@ -599,6 +603,14 @@ pub struct LinuxDeviceHal {
     /// `(DeviceId, base_addr)` buffers modified in-place inside `sriov_vf_hbms` awaiting lazy D2H sync.
     pub(super) sriov_device_resident_dirty:
         parking_lot::Mutex<std::collections::BTreeSet<(DeviceId, u64)>>,
+    /// Per-device physical VF `FirmwareQueue` (`v5e`–`v7x`) or `Gasket` `UHI` (`v4`) HBM DMA sessions
+    /// streaming multi-GiB H2D/D2H/D2D transfers through a fixed reusable bounce arena.
+    pub(crate) physical_chip_dma_sessions:
+        parking_lot::Mutex<BTreeMap<DeviceId, Arc<parking_lot::Mutex<PhysicalChipDmaSession>>>>,
+    /// Per-device live `ContinuationEngine` (`continuation_bootloader`, `TpuProgramCache`, and
+    /// `ContinuationQueueEngine`) dispatching `TensorCore` / `SparseCore` programs on physical silicon.
+    pub(crate) continuation_engines:
+        parking_lot::Mutex<BTreeMap<DeviceId, Arc<parking_lot::Mutex<ContinuationEngine>>>>,
     /// Process-wide [`crate::runtime_state::SharedTpuRuntimeState`] receiving live HBM, DMA, and execution telemetry.
     pub(super) runtime_state: Arc<SharedTpuRuntimeState>,
     /// Optional self-referential weak handle tracking active in-process `Arc` owners sharing this physical HAL.

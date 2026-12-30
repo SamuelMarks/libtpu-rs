@@ -190,7 +190,8 @@ impl LibTpuError {
             | Self::AutotuneFailure { .. }
             | Self::SymbolExportManifestError(_)
             | Self::HardwareAsicTrapError(_)
-            | Self::SiliconAntiEmulationGateFailed(_) => PjrtErrorCode::Internal,
+            | Self::SiliconAntiEmulationGateFailed(_)
+            | Self::ContinuationQueueDispatchError(_) => PjrtErrorCode::Internal,
             Self::HardwareIoError { .. }
             | Self::EventFdError { .. }
             | Self::SysfsDiscoveryFailed { .. }
@@ -225,6 +226,10 @@ impl LibTpuError {
             | Self::WebGpuAdapterUnavailable(_)
             | Self::WebGpuDeviceExecutionError(_)
             | Self::RealHardwareComputeUnavailable(_)
+            | Self::VfFirmwareQueueOpenError(_)
+            | Self::VfFirmwareCommandFailed(_)
+            | Self::ContinuationBootloaderLaunchError(_)
+            | Self::UhiSynchronousDriverError(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
         }
@@ -344,7 +349,12 @@ impl LibTpuError {
             | Self::WebGpuAdapterUnavailable(_)
             | Self::WebGpuDeviceExecutionError(_)
             | Self::RealHardwareComputeUnavailable(_)
-            | Self::SiliconAntiEmulationGateFailed(_) => 3,
+            | Self::SiliconAntiEmulationGateFailed(_)
+            | Self::VfFirmwareQueueOpenError(_)
+            | Self::VfFirmwareCommandFailed(_)
+            | Self::ContinuationBootloaderLaunchError(_)
+            | Self::ContinuationQueueDispatchError(_)
+            | Self::UhiSynchronousDriverError(_) => 3,
             _ => 0,
         }
     }

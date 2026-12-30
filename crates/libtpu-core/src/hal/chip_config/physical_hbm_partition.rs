@@ -448,16 +448,48 @@ impl PhysicalHbmPartitionMap {
                 CompletionSyncFlagWordOffset,
             );
 
-        // Compute firmware/runtime ABI high-HBM window byte size from `hbm_reserved_word_offset`
-        // (`3,187,408,896 * 32 = 95 GiB - 8 MiB` on `V5p`, `2,147,221,504 * 16 = 32 GiB - 4 MiB` on `V4`/`V6e`,
-        // `1,073,479,680 * 16 = 16 GiB - 4 MiB` on `V3`/`V4Lite`/`V5e`, `536,608,768 * 16 = 8 GiB - 4 MiB` on `V2`).
-        let raw_reserved_start = layout
+        // Compute firmware/runtime ABI high-HBM window byte size from `hbm_reserved_word_offset`,
+        // `TpuChipPartsProto.shared_memories[HBM]` usable ceiling (`31.50 GiB` on `V6e`), and
+        // `TpuChipConfigProto.continuation_queues[*].per_core[*].shared_memory_region` so
+        // `UserTensorPool` never overlaps `ContinuationQueue` circular rings or VF firmware HBM.
+        let (chip_hbm_word_bytes, _) = hbm_word_and_dma_granule_bytes(generation);
+        let mut high_reserved_floor = layout
             .hbm_reserved_word_offset
             .0
             .saturating_mul(interleave.hbm_word_bytes);
-        let raw_high_delta = part_cap.saturating_sub(raw_reserved_start);
+        if high_reserved_floor == 0 || high_reserved_floor >= part_cap {
+            high_reserved_floor = part_cap.saturating_sub(4 * 1024 * 1024);
+        }
+        if partition_count == 1
+            && let Ok(parts) = load_chip_parts_for_generation(generation)
+            && let Some(hbm_sm) = parts.shared_memories.iter().find(|sm| sm.r#type == 1)
+            && let Some(sm_parts) = &hbm_sm.parts
+        {
+            let sm_word = u64::try_from(sm_parts.bytes_per_word.max(1)).unwrap_or(chip_hbm_word_bytes);
+            let sm_cnt = u64::try_from(sm_parts.word_count.max(0)).unwrap_or(0);
+            let sm_cap = sm_cnt.saturating_mul(sm_word);
+            if sm_cap > 0 && sm_cap < part_cap && part_cap.saturating_sub(sm_cap) <= part_cap / 8 {
+                high_reserved_floor = high_reserved_floor.min(sm_cap);
+            }
+        }
+        if partition_count == 1 {
+            for cq in &chip_cfg.continuation_queues {
+                for pc in &cq.per_core {
+                    if let Some(smr) = &pc.shared_memory_region {
+                        let ring_byte_off = u64::try_from(smr.word_offset.max(0))
+                            .unwrap_or(0)
+                            .saturating_mul(chip_hbm_word_bytes);
+                        if ring_byte_off > part_cap / 2 && ring_byte_off < part_cap {
+                            high_reserved_floor = high_reserved_floor.min(ring_byte_off);
+                        }
+                    }
+                }
+            }
+        }
+        let raw_high_delta = part_cap.saturating_sub(high_reserved_floor);
+        let max_high_window = (part_cap / 4).max(16 * 1024 * 1024);
         let nominal_high_abi_bytes = align_up_u64(
-            raw_high_delta.clamp(4 * 1024 * 1024, 16 * 1024 * 1024),
+            raw_high_delta.clamp(4 * 1024 * 1024, max_high_window),
             granule,
         );
 

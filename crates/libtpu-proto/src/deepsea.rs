@@ -91,13 +91,15 @@ pub use super::descriptor::generated_prost_schemas::hardware::chips::infra::gcsr
     Block as GcsrBlock, FieldConstraint, MemField as GcsrMemField, Node as GcsrNode, RegField,
 };
 pub use super::descriptor::generated_prost_schemas::libtpu::ext::deepsea::{
-    BarnaCoreChannelConfigProto, BarnaCoreExecutableProto, DmaDescriptorRingConfigProto,
-    HardwareIsaBitfieldSpecProto, HostCommandEnvelopeProto, IciRouteHopProto, IciRoutingTableProto,
-    LloBundleScheduleProto, LloLiveIntervalProto, LloModuloStageProto, LloRegisterAllocationProto,
-    LloScheduledInstructionProto, LloSoftwarePipelineScheduleProto, LloSpillSlotProto,
-    SiliconErrorEnvelopeProto, SiliconKernelCaptureProto, SiliconMmioTraceRecordProto,
-    SparseCoreDmaDescriptorProto, SparseCoreProgramProto, SparseCoreTileExecutionScheduleProto,
-    SparseCoreV3ExecutableConfigProto, TpuSerializedExecutableProto, VliwBundleEncodingSpecProto,
+    BarnaCoreChannelConfigProto, BarnaCoreExecutableProto, ContinuationQueueSessionProto,
+    DmaDescriptorRingConfigProto, HardwareIsaBitfieldSpecProto, HostCommandEnvelopeProto,
+    IciRouteHopProto, IciRoutingTableProto, LloBundleScheduleProto, LloLiveIntervalProto,
+    LloModuloStageProto, LloRegisterAllocationProto, LloScheduledInstructionProto,
+    LloSoftwarePipelineScheduleProto, LloSpillSlotProto, SiliconErrorEnvelopeProto,
+    SiliconKernelCaptureProto, SiliconMmioTraceRecordProto, SparseCoreDmaDescriptorProto,
+    SparseCoreProgramProto, SparseCoreTileExecutionScheduleProto, SparseCoreV3ExecutableConfigProto,
+    TpuSerializedExecutableProto, VfFirmwareQueueOffsetsProto, VfFirmwareQueueTelemetryProto,
+    VliwBundleEncodingSpecProto,
 };
 pub use super::descriptor::generated_prost_schemas::platforms_deepsea::jellyfish::isa::{
     BarnaCoreAddressHandlerBundle as JellyfishBarnaCoreBundleProto,

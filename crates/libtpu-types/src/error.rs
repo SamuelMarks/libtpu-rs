@@ -24,6 +24,9 @@ mod constructors_silicon;
 /// Outlined `#[cold]` boxed diagnostic constructors for `libtpu==0.0.55` (`PJRT_Api` `v0.120`) variants.
 ///
 mod constructors_v055;
+/// Outlined `#[cold]` boxed diagnostic constructors for SR-IOV VF `FirmwareQueue`, `ContinuationQueue`, and BAR2 `UHI` variants.
+///
+mod constructors_vf_continuation;
 /// Outlined `#[cold]` boxed diagnostic constructors for `WebGPU`, `WGSL`, and `WebAssembly` variants.
 ///
 mod constructors_web_wgsl;
@@ -1575,6 +1578,26 @@ pub enum LibTpuError {
     #[display("{_0}")]
     #[from(ignore)]
     RelocatableLinkerFixupFailed(#[error(not(source))] Box<RelocatableLinkerFixupDetail>),
+    /// SR-IOV VF `FirmwareQueue::Open` / `ChangeQueueStatusWithTimeout` state transition failure (`VfFirmwareQueueOpenError`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    VfFirmwareQueueOpenError(#[error(not(source))] Box<VfFirmwareQueueOpenDetail>),
+    /// Non-OK completion status or timeout on an `asic_fw::deepsea::queue` command (`VfFirmwareCommandFailed`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    VfFirmwareCommandFailed(#[error(not(source))] Box<VfFirmwareCommandDetail>),
+    /// Failure staging `ReservedSmem`, loading `continuation_bootloader`, or starting a sequencer core (`ContinuationBootloaderLaunchError`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    ContinuationBootloaderLaunchError(#[error(not(source))] Box<ContinuationBootloaderDetail>),
+    /// Failure enqueuing or completing a `ContinuationDescriptor` on `ContinuationQueue` (`ContinuationQueueDispatchError`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    ContinuationQueueDispatchError(#[error(not(source))] Box<ContinuationQueueDispatchDetail>),
+    /// `v4` (`Pufferfish`) BAR2 `UHI` `HostQueue` / `UhiSyncFlag` / `RunProgramFromHaltedState` fault (`UhiSynchronousDriverError`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    UhiSynchronousDriverError(#[error(not(source))] Box<UhiSynchronousDriverDetail>),
 }
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
 /// `variant_size_differences = "deny"` for zero-allocation `Ok` paths.

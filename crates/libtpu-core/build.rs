@@ -51,6 +51,34 @@ const CHIP_PARTS_FILENAMES: &[&str] = &[
     "6acc60406_chip_parts.binarypb",
 ];
 
+/// Ordered `15` canonical `continuation_bootloader_program_*.binarypb` descriptors (with
+/// uncompressed `TpuMemorySegmentSetProto` `CODE` segments packed together by outer Brotli `q=11`).
+const CONTINUATION_BOOTLOADER_FILENAMES: &[&str] = &[
+    "continuation_bootloader_program_tensorcore_jellyfish_default.binarypb",
+    "continuation_bootloader_program_tensorcore_dragonfish_default.binarypb",
+    "continuation_bootloader_program_tensorcore_pufferfish_default.binarypb",
+    "continuation_bootloader_program_tensorcore_pufferfish_lite_default.binarypb",
+    "continuation_bootloader_program_tensorcore_viperfish_lite_default.binarypb",
+    "continuation_bootloader_program_tensorcore_viperfish_default.binarypb",
+    "continuation_bootloader_program_tensorcore_viperfish_legacy.binarypb",
+    "continuation_bootloader_program_tensorcore_viperfish_megachip_tccontrol.binarypb",
+    "continuation_bootloader_program_tensorcore_ghostlite_default.binarypb",
+    "continuation_bootloader_program_tensorcore_ghostlite_megachip_tccontrol.binarypb",
+    "continuation_bootloader_program_tensorcore_6acc60406_default.binarypb",
+    "continuation_bootloader_program_tensorcore_6acc60406_megachip_tccontrol.binarypb",
+    "continuation_bootloader_program_sparsecore_viperfish_default.binarypb",
+    "continuation_bootloader_program_sparsecore_ghostlite_default.binarypb",
+    "continuation_bootloader_program_sparsecore_6acc60406_default.binarypb",
+];
+
+/// Ordered `4` hardware-verified continuation prologue/epilogue/NOP envelope templates (`CENV`).
+const CONTINUATION_ENVELOPE_FILENAMES: &[&str] = &[
+    "continuation_envelope_pfc.bin",
+    "continuation_envelope_vlc.bin",
+    "continuation_envelope_vfc.bin",
+    "continuation_envelope_glc.bin",
+];
+
 /// Appends `[u16 name_len][name_utf8][u32 payload_len][payload]` records for `filenames` in `dir` to `out`.
 ///
 /// # Arguments
@@ -99,6 +127,8 @@ fn main() -> std::io::Result<()> {
 
     append_named_archives(&cfg_dir, CHIP_CONFIG_FILENAMES, &mut raw_pack)?;
     append_named_archives(&cfg_dir, CHIP_PARTS_FILENAMES, &mut raw_pack)?;
+    append_named_archives(&cfg_dir, CONTINUATION_BOOTLOADER_FILENAMES, &mut raw_pack)?;
+    append_named_archives(&cfg_dir, CONTINUATION_ENVELOPE_FILENAMES, &mut raw_pack)?;
 
     let mut compressed = Vec::new();
     {
