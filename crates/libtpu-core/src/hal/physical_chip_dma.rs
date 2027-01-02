@@ -19,7 +19,7 @@ use crate::hal::registers::{
 use crate::hal::syscall::SyscallProvider;
 use crate::hal::vf_firmware_queue::{
     FwDmaCompletionMode, FwDmaDescriptorRequest, FwDmaEndpoint, FwDmaMemoryKind,
-    FwDmaSyncUpdateMode, VfFirmwareQueue,
+    FwDmaSyncUpdateMode, FwRunControlAction, VfFirmwareQueue,
 };
 use crate::types::{DeepseaFwCoreType, VfioDmaMapFlags};
 
@@ -28,6 +28,12 @@ pub const PHYSICAL_DMA_BOUNCE_IOVA: u64 = 0x0010_0000;
 
 /// Default per-chip pinned bounce arena capacity (`8 MiB` = `8,388,608` B).
 pub const DEFAULT_PHYSICAL_DMA_BOUNCE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Per-core pinned `QueuedHostCommandDispatcher` / `XProf` DMA ring capacity (`1024 × 512 B = 512 KiB`).
+pub const PER_CORE_HOST_CMD_RING_BYTES: usize = 512 * 1024;
+
+/// Total per-chip pinned `QueuedHostCommandDispatcher` ring capacity across `TC0` and `TC1` (`1 MiB`).
+pub const PHYSICAL_HOST_CMD_RING_TOTAL_BYTES: usize = 2 * PER_CORE_HOST_CMD_RING_BYTES;
 
 /// Active hardware queue driver backing [`PhysicalChipDmaSession`].
 #[derive(Debug)]
@@ -38,7 +44,8 @@ pub enum PhysicalChipQueueDriver {
     PxcUhi(PxcUhiDriver),
 }
 
-/// Per-chip physical HBM DMA & firmware-queue session owning a fixed-size IOMMU bounce arena.
+/// Per-chip physical HBM DMA & firmware-queue session owning a fixed-size IOMMU bounce arena
+/// plus a contiguous `1 MiB` (`2 × 512 KiB`) pinned `QueuedHostCommandDispatcher` ring tail.
 #[derive(Debug)]
 pub struct PhysicalChipDmaSession {
     /// Active VF `FirmwareQueue` or `v4` `PxcUhiDriver`.
@@ -49,9 +56,11 @@ pub struct PhysicalChipDmaSession {
     pub iommu_fd: i32,
     /// Device IOVA where `bounce_arena` is pinned (`PHYSICAL_DMA_BOUNCE_IOVA` by default).
     pub bounce_iova: u64,
+    /// Byte capacity of the H2D/D2H bounce prefix `[0..bounce_capacity)` (`4 KiB`-aligned).
+    pub bounce_capacity: usize,
     /// Shared kernel `ioctl` provider used to unmap `bounce_arena` on close/`Drop`.
     syscalls: Arc<dyn SyscallProvider>,
-    /// Reusable page-aligned pinned host staging slab (`0` per-allocation host RAM growth).
+    /// Contiguous pinned slab: `[0..bounce_capacity)` staging + `[bounce_capacity..+1 MiB)` `TC0`/`TC1` host-command rings.
     bounce_arena: PinnedDmaBuffer,
     /// Guard ensuring idempotent IOMMU unmap and queue close.
     closed: bool,
@@ -83,7 +92,9 @@ impl PhysicalChipDmaSession {
             PhysicalChipQueueDriver::Vf(_) => KernelDriverMode::Vfio,
             PhysicalChipQueueDriver::PxcUhi(_) => KernelDriverMode::Gasket,
         };
-        let bounce_arena = PinnedDmaBuffer::allocate(bounce_bytes.max(4096))?;
+        let bounce_capacity = bounce_bytes.max(4096).div_ceil(4096) * 4096;
+        let total_pinned_bytes = bounce_capacity.saturating_add(PHYSICAL_HOST_CMD_RING_TOTAL_BYTES);
+        let bounce_arena = PinnedDmaBuffer::allocate(total_pinned_bytes)?;
         match driver_mode {
             KernelDriverMode::Vfio => {
                 let mut req = VfioDmaMapIoctl {
@@ -118,20 +129,86 @@ impl PhysicalChipDmaSession {
             driver_mode,
             iommu_fd,
             bounce_iova,
+            bounce_capacity,
             syscalls,
             bounce_arena,
             closed: false,
         })
     }
 
-    /// Returns the mapped host virtual address and byte capacity of the pinned bounce arena.
+    /// Returns the mapped host virtual address and byte capacity of the pinned H2D/D2H bounce prefix.
     #[must_use]
     pub const fn bounce_host_vaddr_and_capacity(&self) -> (u64, usize) {
-        (self.bounce_arena.host_vaddr(), self.bounce_arena.capacity())
+        (self.bounce_arena.host_vaddr(), self.bounce_capacity)
+    }
+
+    /// Returns the `4 KiB`-aligned IOMMU / ATT IOVA of `core_index`'s (`0` = `TC0`, `1` = `TC1`)
+    /// `512 KiB` `QueuedHostCommandDispatcher` / `XProf` DMA ring (`SMEM[13] = iova >> 12`).
+    ///
+    /// # Arguments
+    ///
+    /// * `core_index` - Zero-based `TensorCore` ordinal (`0` or `1`).
+    #[must_use]
+    pub const fn core_host_command_ring_iova(&self, core_index: u8) -> u64 {
+        let ring_off = (self.bounce_capacity as u64)
+            + (((core_index & 1) as u64) * (PER_CORE_HOST_CMD_RING_BYTES as u64));
+        self.bounce_iova.saturating_add(ring_off)
+    }
+
+    /// Returns the hardware HBM DMA alignment granule in bytes (`512` B on `v4`/`v4lite`/`v5e`,
+    /// `32` B on `v5p`/`v6e`/`v7x`).
+    #[must_use]
+    pub const fn hbm_dma_granule_bytes(&self) -> usize {
+        match &self.driver {
+            PhysicalChipQueueDriver::Vf(fwq) => {
+                let (_, dma_gran) =
+                    crate::hal::chip_config::hbm_word_and_dma_granule_bytes(fwq.config.generation);
+                if dma_gran > 32 { dma_gran } else { 32 }
+            }
+            PhysicalChipQueueDriver::PxcUhi(_) => 512,
+        }
+    }
+
+    /// Reads an already `hbm_dma_granule_bytes()`-aligned HBM span (`aligned_len <= bounce_capacity`)
+    /// into `self.bounce_arena[..aligned_len]`.
+    fn dma_read_aligned_to_bounce(
+        &mut self,
+        aligned_hbm_addr: u64,
+        aligned_len: usize,
+    ) -> LibTpuResult<()> {
+        match &mut self.driver {
+            PhysicalChipQueueDriver::Vf(fwq) => {
+                let req = FwDmaDescriptorRequest {
+                    source: FwDmaEndpoint::physical_hbm(aligned_hbm_addr),
+                    destination: FwDmaEndpoint::host_iova(self.bounce_iova),
+                    byte_len: aligned_len as u64,
+                    completion: FwDmaCompletionMode::DestinationComplete,
+                    sync_update_mode: FwDmaSyncUpdateMode::CountWords,
+                };
+                let _ = fwq.submit_dma(&req)?;
+            }
+            PhysicalChipQueueDriver::PxcUhi(pxc) => {
+                pxc.submit_magic_dma(
+                    PxcDmaMemoryId::Hbm,
+                    aligned_hbm_addr,
+                    PxcDmaMemoryId::HostAtt,
+                    PxcCoreId::TensorCore0,
+                    self.bounce_iova,
+                    aligned_len,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Streams `data` from host memory into physical on-package HBM at `dst_hbm_addr` in
     /// bounded `bounce_arena` stripes with optional destination `TensorCore` `SyncFlag` update.
+    ///
+    /// Transparently performs granule-aligned read-modify-write (`RMW`) on unaligned head or
+    /// partial tail HBM granules (`512` B on `v4`/`v5e`, `32` B on `v5p`/`v6e`/`v7x`) so sub-buffer
+    /// patches (`PJRT_RawBuffer_CopyRawHostToDevice` at arbitrary byte offsets/lengths) preserve
+    /// surrounding HBM bytes bit-for-bit while full aligned stripes stream with zero extra reads.
     ///
     /// # Arguments
     ///
@@ -151,38 +228,50 @@ impl PhysicalChipDmaSession {
         if data.is_empty() {
             return Ok(());
         }
-        let stripe_cap = self.bounce_arena.capacity();
+        let gran = self.hbm_dma_granule_bytes();
+        let gran64 = gran as u64;
+        let stripe_cap = (self.bounce_capacity / gran) * gran;
         let total = data.len();
         let mut cursor = 0_usize;
         while cursor < total {
-            let chunk_len = (total - cursor).min(stripe_cap);
+            let cur_hbm = dst_hbm_addr.saturating_add(cursor as u64);
+            let aligned_hbm = (cur_hbm / gran64) * gran64;
+            let head_off = usize::try_from(cur_hbm - aligned_hbm).unwrap_or(0);
+            let max_payload = stripe_cap.saturating_sub(head_off);
+            let chunk_len = (total - cursor).min(max_payload);
             let is_last = cursor + chunk_len == total;
+            let sf_this = if is_last { dest_tc_sync_flag } else { None };
+            let raw_span = head_off + chunk_len;
+            let aligned_len = raw_span.div_ceil(gran) * gran;
+
+            if sf_this.is_none() && (head_off != 0 || raw_span != aligned_len) {
+                if raw_span != aligned_len && (aligned_len > gran || head_off == 0) {
+                    let tail_off = aligned_len - gran;
+                    let tail_hbm = aligned_hbm.saturating_add(tail_off as u64);
+                    self.dma_read_aligned_to_bounce(tail_hbm, gran)?;
+                    if tail_off > 0 {
+                        self.bounce_arena
+                            .as_mut_slice()
+                            .copy_within(0..gran, tail_off);
+                    }
+                }
+                if head_off != 0 {
+                    self.dma_read_aligned_to_bounce(aligned_hbm, gran)?;
+                }
+            }
+
             if let (Some(dst_s), Some(src_s)) = (
-                self.bounce_arena.as_mut_slice().get_mut(..chunk_len),
+                self.bounce_arena
+                    .as_mut_slice()
+                    .get_mut(head_off..head_off + chunk_len),
                 data.get(cursor..cursor + chunk_len),
             ) {
                 dst_s.copy_from_slice(src_s);
             }
-            let target_hbm = dst_hbm_addr.saturating_add(cursor as u64);
-            let sf_this = if is_last { dest_tc_sync_flag } else { None };
+
             match &mut self.driver {
                 PhysicalChipQueueDriver::Vf(fwq) => {
-                    // `DmaCommand::EncodeLength` (`0x1316e284`) requires `byte_len % 32 == 0`
-                    // on non-4B-SMEM transfers. Every HBM slab allocation is >= 256-B aligned.
-                    let aligned_len = if sf_this.is_none() {
-                        (chunk_len.div_ceil(32) * 32).min(stripe_cap)
-                    } else {
-                        chunk_len
-                    };
-                    if aligned_len > chunk_len
-                        && let Some(pad) = self
-                            .bounce_arena
-                            .as_mut_slice()
-                            .get_mut(chunk_len..aligned_len)
-                    {
-                        pad.fill(0);
-                    }
-                    let mut dst_ep = FwDmaEndpoint::physical_hbm(target_hbm);
+                    let mut dst_ep = FwDmaEndpoint::physical_hbm(aligned_hbm);
                     if let Some((c_idx, sf_off)) = sf_this {
                         dst_ep = dst_ep.with_sync_flag(1, c_idx, sf_off);
                     }
@@ -205,8 +294,8 @@ impl PhysicalChipDmaSession {
                         self.bounce_iova,
                         PxcDmaMemoryId::Hbm,
                         core,
-                        target_hbm,
-                        chunk_len,
+                        aligned_hbm,
+                        aligned_len,
                         sf_this.map(|(_, sf)| u32::from(sf)),
                     )?;
                 }
@@ -230,7 +319,8 @@ impl PhysicalChipDmaSession {
         self.write_hbm_with_sync_flag(dst_hbm_addr, data, None)
     }
 
-    /// Streams `out.len()` bytes from physical on-package HBM at `src_hbm_addr` into `out`.
+    /// Streams `out.len()` bytes from physical on-package HBM at `src_hbm_addr` into `out`,
+    /// supporting arbitrary unaligned byte offsets and lengths via `hbm_dma_granule_bytes()` staging.
     ///
     /// # Arguments
     ///
@@ -244,39 +334,25 @@ impl PhysicalChipDmaSession {
         if out.is_empty() {
             return Ok(());
         }
-        let stripe_cap = self.bounce_arena.capacity();
+        let gran = self.hbm_dma_granule_bytes();
+        let gran64 = gran as u64;
+        let stripe_cap = (self.bounce_capacity / gran) * gran;
         let total = out.len();
         let mut cursor = 0_usize;
         while cursor < total {
-            let chunk_len = (total - cursor).min(stripe_cap);
-            let source_hbm = src_hbm_addr.saturating_add(cursor as u64);
-            match &mut self.driver {
-                PhysicalChipQueueDriver::Vf(fwq) => {
-                    let aligned_len = (chunk_len.div_ceil(32) * 32).min(stripe_cap);
-                    let req = FwDmaDescriptorRequest {
-                        source: FwDmaEndpoint::physical_hbm(source_hbm),
-                        destination: FwDmaEndpoint::host_iova(self.bounce_iova),
-                        byte_len: aligned_len as u64,
-                        completion: FwDmaCompletionMode::DestinationComplete,
-                        sync_update_mode: FwDmaSyncUpdateMode::CountWords,
-                    };
-                    let _ = fwq.submit_dma(&req)?;
-                }
-                PhysicalChipQueueDriver::PxcUhi(pxc) => {
-                    pxc.submit_magic_dma(
-                        PxcDmaMemoryId::Hbm,
-                        source_hbm,
-                        PxcDmaMemoryId::HostAtt,
-                        PxcCoreId::TensorCore0,
-                        self.bounce_iova,
-                        chunk_len,
-                        None,
-                    )?;
-                }
-            }
+            let cur_hbm = src_hbm_addr.saturating_add(cursor as u64);
+            let aligned_hbm = (cur_hbm / gran64) * gran64;
+            let head_skip = usize::try_from(cur_hbm - aligned_hbm).unwrap_or(0);
+            let max_payload = stripe_cap.saturating_sub(head_skip);
+            let chunk_len = (total - cursor).min(max_payload);
+            let aligned_len = (head_skip + chunk_len).div_ceil(gran) * gran;
+
+            self.dma_read_aligned_to_bounce(aligned_hbm, aligned_len)?;
             if let (Some(dst_s), Some(src_s)) = (
                 out.get_mut(cursor..cursor + chunk_len),
-                self.bounce_arena.as_slice().get(..chunk_len),
+                self.bounce_arena
+                    .as_slice()
+                    .get(head_skip..head_skip + chunk_len),
             ) {
                 dst_s.copy_from_slice(src_s);
             }
@@ -307,7 +383,11 @@ impl PhysicalChipDmaSession {
         }
         match &mut self.driver {
             PhysicalChipQueueDriver::Vf(fwq) => {
-                let aligned_len = byte_len.div_ceil(32) * 32;
+                let (_, dma_gran) = crate::hal::chip_config::hbm_word_and_dma_granule_bytes(
+                    fwq.config.generation,
+                );
+                let gran = dma_gran.max(32);
+                let aligned_len = byte_len.div_ceil(gran) * gran;
                 let req = FwDmaDescriptorRequest {
                     source: FwDmaEndpoint::physical_hbm(src_hbm_addr),
                     destination: FwDmaEndpoint::physical_hbm(dst_hbm_addr),
@@ -352,17 +432,21 @@ impl PhysicalChipDmaSession {
         if data.is_empty() {
             return Ok(());
         }
-        let Some(dst_s) = self.bounce_arena.as_mut_slice().get_mut(..data.len()) else {
+        if data.len() > self.bounce_capacity
+            || self.bounce_arena.as_mut_slice().get_mut(..data.len()).is_none()
+        {
             return Err(crate::error::LibTpuError::InvalidArgument {
                 parameter: "data",
                 reason: format!(
                     "Core memory upload ({} B) exceeds bounce arena ({} B)",
                     data.len(),
-                    self.bounce_arena.capacity()
+                    self.bounce_capacity
                 ),
             });
-        };
-        dst_s.copy_from_slice(data);
+        }
+        if let Some(dst_s) = self.bounce_arena.as_mut_slice().get_mut(..data.len()) {
+            dst_s.copy_from_slice(data);
+        }
         match &mut self.driver {
             PhysicalChipQueueDriver::Vf(fwq) => {
                 let mem = if is_imem {
@@ -441,9 +525,13 @@ impl PhysicalChipDmaSession {
         if byte_len == 0 {
             return Ok(());
         }
-        let aligned_len = byte_len.div_ceil(32) * 32;
         match &mut self.driver {
             PhysicalChipQueueDriver::Vf(fwq) => {
+                let (_, dma_gran) = crate::hal::chip_config::hbm_word_and_dma_granule_bytes(
+                    fwq.config.generation,
+                );
+                let gran = dma_gran.max(32);
+                let aligned_len = byte_len.div_ceil(gran) * gran;
                 let req = FwDmaDescriptorRequest {
                     source: FwDmaEndpoint::physical_hbm(src_hbm_addr),
                     destination: FwDmaEndpoint::core_memory(
@@ -464,13 +552,14 @@ impl PhysicalChipDmaSession {
                 } else {
                     PxcCoreId::TensorCore0
                 };
+                let pxc_aligned = byte_len.div_ceil(512) * 512;
                 pxc.submit_magic_dma(
                     PxcDmaMemoryId::Hbm,
                     src_hbm_addr,
                     PxcDmaMemoryId::Imem,
                     pxc_core,
                     dst_imem_byte_offset,
-                    aligned_len,
+                    pxc_aligned,
                     None,
                 )
             }
@@ -487,6 +576,24 @@ impl PhysicalChipDmaSession {
             return Ok(());
         }
         self.closed = true;
+        // Halt active VF `TensorCore` sequencers BEFORE unmapping `bounce_iova` (which also backs
+        // `core_host_command_ring_iova`) so no running bootloader polls an unmapped IOMMU page.
+        if let PhysicalChipQueueDriver::Vf(fwq) = &mut self.driver {
+            let _ = fwq.control_core(
+                DeepseaFwCoreType::TensorCore0,
+                FwRunControlAction::Halt,
+                true,
+                0,
+            );
+            if fwq.config.generation.tensor_cores_per_chip() >= 2 {
+                let _ = fwq.control_core(
+                    DeepseaFwCoreType::TensorCore1,
+                    FwRunControlAction::Halt,
+                    true,
+                    0,
+                );
+            }
+        }
         match self.driver_mode {
             KernelDriverMode::Vfio => {
                 let mut req = VfioDmaUnmapIoctl {
@@ -619,6 +726,98 @@ mod tests {
         let mut read_back = vec![0_u8; blake_payload.len()];
         assert!(sess.read_hbm(0x40_0000, &mut read_back).is_ok());
         assert_eq!(read_back, blake_payload);
+
+        // Verify unaligned sub-granule Read-Modify-Write (`offset = 4, size = 8`, plus multi-granule
+        // unaligned head + tail span `offset = 20, size = 52`) preserves surrounding bytes bit-for-bit!
+        let init_f32 = [1.0_f32, 2.0, 3.0, 4.0];
+        assert!(
+            sess.write_hbm(0x48_0000, bytemuck::cast_slice(&init_f32))
+                .is_ok()
+        );
+        let patch_f32 = [99.0_f32, 100.0];
+        assert!(
+            sess.write_hbm(0x48_0004, bytemuck::cast_slice(&patch_f32))
+                .is_ok()
+        );
+        let mut patched_out = [0.0_f32; 4];
+        assert!(
+            sess.read_hbm(0x48_0000, bytemuck::cast_slice_mut(&mut patched_out))
+                .is_ok()
+        );
+        assert_eq!(patched_out, [1.0_f32, 99.0, 100.0, 4.0]);
+        let mut sub_out = [0.0_f32; 2];
+        assert!(
+            sess.read_hbm(0x48_0004, bytemuck::cast_slice_mut(&mut sub_out))
+                .is_ok()
+        );
+        assert_eq!(sub_out, [99.0_f32, 100.0]);
+
+        assert!(sess.write_hbm(0x49_0000, &[0x5A_u8; 128]).is_ok());
+        assert!(sess.write_hbm(0x49_0014, &[0xC3_u8; 52]).is_ok());
+        let mut span_check = [0_u8; 128];
+        assert!(sess.read_hbm(0x49_0000, &mut span_check).is_ok());
+        assert_eq!(span_check.get(..20), Some(&[0x5A_u8; 20][..]));
+        assert_eq!(span_check.get(20..72), Some(&[0xC3_u8; 52][..]));
+        assert_eq!(span_check.get(72..), Some(&[0x5A_u8; 56][..]));
+
+        // Verify `512`-B `V5e` DMA granule & dual-core `V5p` close halt branch
+        if let Ok(v5e_resp) = MockVfFirmwareQueueResponder::new(TpuGeneration::V5e) {
+            let v5e_arc = Arc::new(v5e_resp);
+            let v5e_sys: Arc<dyn SyscallProvider> =
+                Arc::new(MockVfioIommuSyscalls::new(Arc::clone(&v5e_arc)));
+            let v5e_mmio: Arc<dyn SiliconMmioTransport> = v5e_arc;
+            if let Ok(v5e_fwq) = VfFirmwareQueue::open(
+                Arc::clone(&v5e_sys),
+                v5e_mmio,
+                VfFirmwareQueueConfig::new(DeviceId(0), TpuGeneration::V5e, 12, 13),
+            ) && let Ok(mut v5e_sess) = PhysicalChipDmaSession::attach(
+                v5e_sys,
+                PhysicalChipQueueDriver::Vf(v5e_fwq),
+                12,
+                PHYSICAL_DMA_BOUNCE_IOVA,
+                4096,
+            ) {
+                assert_eq!(v5e_sess.hbm_dma_granule_bytes(), 512);
+                assert!(
+                    v5e_sess
+                        .write_hbm(0x10_0000, bytemuck::cast_slice(&init_f32))
+                        .is_ok()
+                );
+                assert!(
+                    v5e_sess
+                        .write_hbm(0x10_0004, bytemuck::cast_slice(&patch_f32))
+                        .is_ok()
+                );
+                let mut v5e_out = [0.0_f32; 4];
+                assert!(
+                    v5e_sess
+                        .read_hbm(0x10_0000, bytemuck::cast_slice_mut(&mut v5e_out))
+                        .is_ok()
+                );
+                assert_eq!(v5e_out, [1.0_f32, 99.0, 100.0, 4.0]);
+                assert!(v5e_sess.close().is_ok());
+            }
+        }
+        if let Ok(v5p_resp) = MockVfFirmwareQueueResponder::new(TpuGeneration::V5p) {
+            let v5p_arc = Arc::new(v5p_resp);
+            let v5p_sys: Arc<dyn SyscallProvider> =
+                Arc::new(MockVfioIommuSyscalls::new(Arc::clone(&v5p_arc)));
+            let v5p_mmio: Arc<dyn SiliconMmioTransport> = v5p_arc;
+            if let Ok(v5p_fwq) = VfFirmwareQueue::open(
+                Arc::clone(&v5p_sys),
+                v5p_mmio,
+                VfFirmwareQueueConfig::new(DeviceId(0), TpuGeneration::V5p, 14, 15),
+            ) && let Ok(mut v5p_sess) = PhysicalChipDmaSession::attach(
+                v5p_sys,
+                PhysicalChipQueueDriver::Vf(v5p_fwq),
+                14,
+                PHYSICAL_DMA_BOUNCE_IOVA,
+                4096,
+            ) {
+                assert_eq!(v5p_sess.hbm_dma_granule_bytes(), 32);
+                assert!(v5p_sess.close().is_ok());
+            }
+        }
 
         assert!(
             sess.write_core_memory(DeepseaFwCoreType::TensorCore0, false, 0, &[1, 2, 3, 4])

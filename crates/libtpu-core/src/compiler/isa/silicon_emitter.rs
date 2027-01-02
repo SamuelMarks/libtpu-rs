@@ -23,12 +23,24 @@ pub mod kernel_lowering_pxc;
 pub mod lifted_specs;
 /// Roofline-optimal hardware-looped `MXU` & Megacore systolic GEMM lowering (`185.7–724.9 TFLOP/s`).
 pub mod roofline_mxu;
+/// Double-buffered VMEM macro-tiled & weight-stationary co-issued `Vxc` / `Glc` `MXU` pipeline.
+pub mod roofline_mxu_macro;
+/// Full `256×256` Trillium (`v6e` `glc` / `v7x` `gfc`) double-buffered VMEM macro-tiled `MXU` pipeline.
+pub mod roofline_mxu_macro_glc;
+/// `Vxc` (`v5e` `vlc` / `v5p` `vfc` Megacore) `32`-cycle dual-MXU-port macro-tiled `MXU` pipeline.
+pub mod roofline_mxu_macro_vxc;
 /// `Pufferfish` (`TPU v4` / `v4lite`, `51`-byte bundle) hardware-looped `MXU` & Megacore GEMM lowering.
 pub mod roofline_mxu_pxc;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests_glc_pxc;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests_pxc_megacore;
 
 pub use self::envelope_linker::{
     DecodedSiliconBundle, DecodedSiliconProgram, PxcBundleBuilder51, SiliconBundleBuilder64,
@@ -136,11 +148,14 @@ impl CompiledProgram {
 fn try_extract_pure_gemm_chain(
     program: &CompiledProgram,
 ) -> Option<(Vec<SiliconGemmStageSpec>, usize)> {
-    if program.output_slots.len() != 1 || program.instruction_bundles.is_empty() {
+    let &[live_out_slot] = program.output_slots.as_slice() else {
+        return None;
+    };
+    if program.instruction_bundles.is_empty() {
         return None;
     }
     let num_params = program.parameter_shapes.len();
-    let mut raw_dots: Vec<(&TpuInstructionBundle, bool)> = Vec::new();
+    let mut raw_dots: Vec<(&TpuInstructionBundle, bool, usize)> = Vec::new();
     let bundles = &program.instruction_bundles;
     let mut idx = 0_usize;
     while let Some(b) = bundles.get(idx) {
@@ -167,7 +182,23 @@ fn try_extract_pure_gemm_chain(
             idx += 1;
             continue;
         }
-        if b.opcode != TpuOpCode::DotGeneralF32 || b.operand_slots.len() != 2 {
+        if b.opcode != TpuOpCode::DotGeneralF32
+            || b.operand_slots.len() != 2
+            || !b.attrs.dot_lhs_batch_dims.is_empty()
+            || !b.attrs.dot_rhs_batch_dims.is_empty()
+            || !(b.attrs.dot_lhs_contracting_dims.is_empty()
+                || b.attrs.dot_lhs_contracting_dims.as_slice() == [1])
+            || !(b.attrs.dot_rhs_contracting_dims.is_empty()
+                || b.attrs.dot_rhs_contracting_dims.as_slice() == [0])
+            || b.attrs.dual_gemm_backward.is_some()
+            || b.attrs.ironwood_mx_dot.is_some()
+            || !kernel_lowering::is_pure_bf16_pack_dot_fused_dag(b)
+            || b.attrs.dot_fp8_quantize.any()
+            || !matches!(
+                b.attrs.rhs_cast_fold,
+                DotOperandCastFoldKind::NoCastFold | DotOperandCastFoldKind::Bf16ToF32Accum
+            )
+        {
             return None;
         }
         let mut pack_bf16 = b
@@ -175,11 +206,13 @@ fn try_extract_pure_gemm_chain(
             .output_shape
             .as_ref()
             .is_some_and(|s| s.element_type == ElementType::Bf16);
+        let mut effective_out_slot = b.output_slot;
         if let Some(next_b) = bundles.get(idx + 1) {
             if is_bf16_cast_epilogue_bundle(next_b, b.output_slot) {
                 pack_bf16 = true;
+                effective_out_slot = next_b.output_slot;
                 idx += 2;
-                raw_dots.push((b, pack_bf16));
+                raw_dots.push((b, pack_bf16, effective_out_slot));
                 continue;
             }
             if next_b.opcode == TpuOpCode::DotGeneralF32
@@ -189,11 +222,14 @@ fn try_extract_pure_gemm_chain(
                 pack_bf16 = true;
             }
         }
-        raw_dots.push((b, pack_bf16));
+        raw_dots.push((b, pack_bf16, effective_out_slot));
         idx += 1;
     }
 
-    if raw_dots.is_empty() || raw_dots.len() > 16 {
+    if raw_dots.is_empty()
+        || raw_dots.len() > 16
+        || raw_dots.last().map(|&(_, _, s)| s) != Some(live_out_slot)
+    {
         return None;
     }
 
@@ -203,7 +239,7 @@ fn try_extract_pure_gemm_chain(
     let mut max_inter_bytes = 0_usize;
     let mut stages = Vec::with_capacity(stage_count);
 
-    for (s_idx, &(dot_b, pack_bf16)) in raw_dots.iter().enumerate() {
+    for (s_idx, &(dot_b, pack_bf16, _eff_out)) in raw_dots.iter().enumerate() {
         let lhs_slot = dot_b.operand_slots.first().copied()?;
         let rhs_slot = dot_b.operand_slots.get(1).copied()?;
         if rhs_slot >= num_params {
@@ -227,6 +263,17 @@ fn try_extract_pure_gemm_chain(
                 .cloned()?;
             (262_107_u32.saturating_sub(lhs_slot as u32), sh)
         } else {
+            let &(_, _, prev_eff_out) = raw_dots.get(s_idx - 1)?;
+            if lhs_slot != prev_eff_out
+                || !matches!(
+                    dot_b.attrs.lhs_cast_fold,
+                    DotOperandCastFoldKind::NoCastFold
+                        | DotOperandCastFoldKind::Bf16ToF32Accum
+                        | DotOperandCastFoldKind::F32MasterWeightToBf16Pair
+                )
+            {
+                return None;
+            }
             let prev: &SiliconGemmStageSpec = stages.get(s_idx - 1)?;
             let prev_dt = if prev.pack_output_bf16 {
                 ElementType::Bf16
@@ -266,10 +313,43 @@ fn try_extract_pure_gemm_chain(
                 }
             })
         };
-        if lhs_sh.dims.len() != 2 || rhs_sh.dims.len() != 2 {
+        if lhs_sh.dims.len() != 2
+            || rhs_sh.dims.len() != 2
+            || out_sh.dims.len() != 2
+            || lhs_sh.element_type != rhs_sh.element_type
+            || !matches!(
+                lhs_sh.element_type,
+                ElementType::Bf16
+                    | ElementType::F32
+                    | ElementType::F8E4M3Fn
+                    | ElementType::F8E5M2
+                    | ElementType::S8
+            )
+            || !matches!(
+                out_sh.element_type,
+                ElementType::Bf16 | ElementType::F32 | ElementType::S32
+            )
+        {
+            return None;
+        }
+        if s_idx == 0
+            && !matches!(
+                dot_b.attrs.lhs_cast_fold,
+                DotOperandCastFoldKind::NoCastFold | DotOperandCastFoldKind::Bf16ToF32Accum
+            )
+        {
             return None;
         }
         let (rows_m, inner_k, cols_n) = extract_2d_mnk(&lhs_sh, &rhs_sh, &out_sh);
+        if rows_m < 128
+            || cols_n < 128
+            || inner_k < 128
+            || (rows_m % 128) != 0
+            || (cols_n % 128) != 0
+            || (inner_k % 128) != 0
+        {
+            return None;
+        }
         let steps_from_end = stage_count - 1 - s_idx;
         let out_smem = if steps_from_end % 2 == 1 {
             scratch_smem

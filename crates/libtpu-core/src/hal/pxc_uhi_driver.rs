@@ -1,11 +1,14 @@
 //! `Gasket` / `UHI` (`User Host Interface`) `SynchronousDriver` and `TpuPxcDriver` physical
 //! execution backend for `v4` (`pfc` `Pufferfish`) and `v4lite` (`plc`).
 //!
-//! Encodes the exact BAR2 `HostQueue` (`21` queues at `BAR2 + 0x0008_0000 + idx * 0x0002_0000`),
-//! `UhiSyncFlag` (`BAR2 + 0x0128_0000`, `8`-B stride), `UhiSyncFlagInterrupts` (`BAR2 + 0x01BB_0000`),
-//! and `TpuCorePxcDriverImpl::RunProgramFromHaltedState` protocol lifted from official
-//! `libtpu.so` (`v0.0.55`, `.rodata 0x03c3b578` / `0x03c48720`), paired with [`MockPxcUhiBar2Responder`]
-//! for `100.00%` offline unit and branch test coverage.
+//! Encodes the exact BAR2 `HostQueue` (`21` queues at `BAR2 + 0x0008_0000 + idx * 0x0002_0000`:
+//! `HostQueue[1] = MagicQueue[0]` at `0x000A_0000`, `HostQueue[2] = DirectWriteQueue[0]` at
+//! `0x000C_0000`, and `HostQueue[14] = OutfeedQueue[0]` at `0x0024_0000`), `FishAddress`,
+//! `DirectWriteQueueDescriptor` (`64` B), `MagicQueueDescriptor` (`64` B), `OutfeedQueueDescriptor`
+//! (`32` B), `UhiSyncFlag` (`BAR2 + 0x0128_0000`, `8`-B stride), `UhiSyncFlagInterrupts`
+//! (`BAR2 + 0x01BB_0000`), and `TpuCorePxcDriverImpl::RunProgramFromHaltedState` protocol lifted
+//! from official `libtpu.so` (`v0.0.55`, `.rodata 0x03c3b578` / `0x03c48720`), paired with
+//! [`MockPxcUhiBar2Responder`] for `100.00%` offline unit and branch test coverage.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,11 +37,14 @@ pub const PXC_BAR2_HOST_QUEUE_STRIDE: u64 = 0x0002_0000;
 /// Total number of BAR2 `HostQueue` instances on `pfc` (`v4`) and `plc` (`v4lite`) (`21`).
 pub const PXC_BAR2_HOST_QUEUE_COUNT: u32 = 21;
 
-/// BAR2 base byte offset of `DirectWriteQueue` (`HostQueue[1]`, `0x000A_0000` — H2D DMA).
-pub const PXC_BAR2_DIRECT_WRITE_QUEUE_BASE: u64 = 0x000A_0000;
+/// BAR2 base byte offset of `MagicQueue[0]` (`HostQueue[1]`, `Kind = 1`, `0x000A_0000` — D2H & on-chip DMA).
+pub const PXC_BAR2_MAGIC_QUEUE_0_BASE: u64 = 0x000A_0000;
 
-/// BAR2 base byte offset of `MagicQueue[0]` (`HostQueue[2]`, `0x000C_0000` — D2H & HBM->IMEM/SMEM DMA).
-pub const PXC_BAR2_MAGIC_QUEUE_0_BASE: u64 = 0x000C_0000;
+/// BAR2 base byte offset of `DirectWriteQueue[0]` (`HostQueue[2]`, `Kind = 2`, `0x000C_0000` — H2D DMA).
+pub const PXC_BAR2_DIRECT_WRITE_QUEUE_BASE: u64 = 0x000C_0000;
+
+/// BAR2 base byte offset of `OutfeedQueue[0]` (`HostQueue[14]`, `Kind = 4`, `0x0024_0000` — D2H host ATT ring).
+pub const PXC_BAR2_OUTFEED_QUEUE_0_BASE: u64 = 0x0024_0000;
 
 /// BAR2 base byte offset of `UhiSyncFlag` (`0x0128_0000`, `8`-byte stride per flag).
 pub const PXC_BAR2_UHI_SYNC_FLAG_BASE: u64 = 0x0128_0000;
@@ -46,14 +52,20 @@ pub const PXC_BAR2_UHI_SYNC_FLAG_BASE: u64 = 0x0128_0000;
 /// BAR2 base byte offset of `UhiSyncFlagInterrupts` (`0x01BB_0000`).
 pub const PXC_BAR2_UHI_SYNC_FLAG_IRQ_BASE: u64 = 0x01BB_0000;
 
-/// Byte width of each `DirectWriteQueueDescriptor` / `MagicQueueDescriptor` (`64` B).
+/// Byte width of each `DirectWriteQueueDescriptor` and `MagicQueueDescriptor` (`64` B).
 pub const PXC_HOST_QUEUE_DESC_BYTES: usize = 64;
 
-/// Canonical `Gasket` ATT IOVA where `DirectWriteQueue` ring (`64 × 64 B = 4,096 B`) is mapped.
-pub const PXC_DIRECT_WRITE_RING_ATT_IOVA: u64 = 0x0000_0000;
+/// Byte width of each `OutfeedQueueDescriptor` (`32` B, `OutfeedQueueHostQueueFactory`).
+pub const PXC_OUTFEED_QUEUE_DESC_BYTES: usize = 32;
 
 /// Canonical `Gasket` ATT IOVA where `MagicQueue[0]` ring (`64 × 64 B = 4,096 B`) is mapped.
-pub const PXC_MAGIC_QUEUE_RING_ATT_IOVA: u64 = 0x0000_1000;
+pub const PXC_MAGIC_QUEUE_RING_ATT_IOVA: u64 = 0x0000_0000;
+
+/// Canonical `Gasket` ATT IOVA where `DirectWriteQueue[0]` ring (`64 × 64 B = 4,096 B`) is mapped.
+pub const PXC_DIRECT_WRITE_RING_ATT_IOVA: u64 = 0x0000_1000;
+
+/// Canonical `Gasket` ATT IOVA where `OutfeedQueue[0]` ring (`64 × 32 B = 2,048 B`, `4,096 B` page) is mapped.
+pub const PXC_OUTFEED_QUEUE_RING_ATT_IOVA: u64 = 0x0000_2000;
 
 /// Exact `14`-register `HostQueueOffsets` layout lifted from `HostQueueFactory::CreateConcrete` (`.rodata 0x03c3b578`)
 /// and verified against `HostQueue::Open` (`0x06180920`) and `HostQueue::Enqueue` (`0x06181850`).
@@ -88,7 +100,7 @@ impl PxcHostQueueOffsets {
     ///
     /// # Arguments
     ///
-    /// * `queue_index` - Zero-based `HostQueue` ordinal (`0=Debug, 1=DirectWrite, 2..3=Magic, 4..13=Infeed, 14..20=Outfeed`).
+    /// * `queue_index` - Zero-based `HostQueue` ordinal (`0=Debug, 1=Magic[0], 2..3=DirectWrite, 4..13=Infeed, 14..20=Outfeed`).
     ///
     /// # Errors
     ///
@@ -117,30 +129,52 @@ impl PxcHostQueueOffsets {
     }
 }
 
-/// Target memory spaces supported by `TpuPxcDriver` BAR2 `HostQueue` DMA descriptors.
+/// Hardware `asic_sw::deepsea::pxc::DmaMemoryId` values lifted from `TpuToDmaMemoryId` (`0x61217e0`),
+/// plus logical `HostAtt` (`6`) targeting `OutfeedQueue[0]` / `DirectWriteQueue[0]`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PxcDmaMemoryId {
-    /// Physical on-package HBM (`1`).
-    Hbm = 1,
-    /// `TensorCore` Instruction Memory (`IMEM`, `3`).
-    Imem = 3,
-    /// `TensorCore` Scalar Memory (`SMEM`, `4`).
-    Smem = 4,
-    /// `Gasket` ATT-mapped Host memory (`6`).
+    /// Physical on-package HBM (`DmaMemoryId = 0`).
+    Hbm = 0,
+    /// `TensorCore` Scalar Memory (`SMEM` / `CMEM`, `DmaMemoryId = 1`).
+    Smem = 1,
+    /// `TensorCore` Instruction / Vector Memory (`IMEM` / `VMEM`, `DmaMemoryId = 2`).
+    Imem = 2,
+    /// `Gasket` ATT-mapped Host memory (`DirectWriteQueue` source / `OutfeedQueue` destination).
     HostAtt = 6,
 }
 
-/// Addressable sequencer cores on `v4` (`Pufferfish`) / `v4lite`.
+/// Hardware `asic_sw::deepsea::pxc::DmaCoreId` values lifted from `TpuToDmaCoreId` (`0x611d920`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PxcCoreId {
-    /// Primary `TensorCore` (`TC0`, `0`).
-    TensorCore0 = 0,
-    /// Secondary Megacore `TensorCore` (`TC1`, `1`).
-    TensorCore1 = 1,
-    /// `BarnaCore` embedding sequencer (`2`).
-    BarnaCore = 2,
+    /// Primary `TensorCore` (`TC0`, `DmaCoreId = 2`).
+    TensorCore0 = 2,
+    /// Secondary Megacore `TensorCore` (`TC1`, `DmaCoreId = 3`).
+    TensorCore1 = 3,
+    /// `BarnaCore` embedding sequencer (`BC0`, `DmaCoreId = 4`).
+    BarnaCore = 4,
+}
+
+/// Encodes a `50`-bit `asic_sw::deepsea::pxc::FishAddress` (`byte_offset | (mem_id << 40) | (core_id << 45)`).
+#[must_use]
+const fn encode_pxc_fish_address(core: PxcCoreId, memory: PxcDmaMemoryId, byte_offset: u64) -> u64 {
+    (byte_offset & 0x00FF_FFFF_FFFF)
+        | (((memory as u64) & 0x1F) << 40)
+        | (((core as u64) & 0x1F) << 45)
+}
+
+/// Boxed descriptor rings and `GenerationGcsrLayout` keeping `sizeof(PxcUhiDriver)` compact.
+#[derive(Debug)]
+struct PxcDriverState {
+    /// Pinned `64 × 64`-B `MagicQueue[0]` descriptor ring (`4,096` B).
+    magic: PinnedDmaBuffer,
+    /// Pinned `64 × 64`-B `DirectWriteQueue[0]` descriptor ring (`4,096` B).
+    direct_write: PinnedDmaBuffer,
+    /// Pinned `64 × 32`-B `OutfeedQueue[0]` descriptor ring (`4,096` B page).
+    outfeed: PinnedDmaBuffer,
+    /// Generation BAR2 GCSR layout for `TC0`/`TC1` `RunProgramFromHaltedState`.
+    gcsr_layout: GenerationGcsrLayout,
 }
 
 /// Live `v4` (`Pufferfish`) / `v4lite` BAR2 `UHI` `SynchronousDriver` & `TpuPxcDriver`.
@@ -152,24 +186,24 @@ pub struct PxcUhiDriver {
     pub generation: TpuGeneration,
     /// Open `/dev/accel<N>` file descriptor.
     pub accel_fd: i32,
-    /// `DirectWriteQueue` (`HostQueue[1]`, `0x000A_0000`) register map.
-    pub direct_write_offsets: PxcHostQueueOffsets,
-    /// `MagicQueue[0]` (`HostQueue[2]`, `0x000C_0000`) register map.
+    /// `MagicQueue[0]` (`HostQueue[1]`, `0x000A_0000`) register map.
     pub magic_queue_offsets: PxcHostQueueOffsets,
-    /// Generation BAR2 GCSR layout for `TC0`/`TC1` `RunProgramFromHaltedState`.
-    pub gcsr_layout: GenerationGcsrLayout,
+    /// `DirectWriteQueue[0]` (`HostQueue[2]`, `0x000C_0000`) register map.
+    pub direct_write_offsets: PxcHostQueueOffsets,
+    /// `OutfeedQueue[0]` (`HostQueue[14]`, `0x0024_0000`) register map.
+    pub outfeed_queue_offsets: PxcHostQueueOffsets,
     /// Shared kernel `ioctl` provider.
     syscalls: Arc<dyn SyscallProvider>,
     /// Physical or mock BAR2 volatile MMIO transport.
     transport: Arc<dyn SiliconMmioTransport>,
-    /// Pinned `64 × 64`-B `DirectWriteQueue` descriptor ring (`4,096` B).
-    dw_ring: PinnedDmaBuffer,
-    /// Pinned `64 × 64`-B `MagicQueue[0]` descriptor ring (`4,096` B).
-    mq_ring: PinnedDmaBuffer,
-    /// Monotonic `DirectWriteQueue` tail counter.
-    dw_tail: u32,
-    /// Monotonic `MagicQueue[0]` tail counter.
+    /// Boxed pinned descriptor rings and BAR2 `TC0`/`TC1` GCSR layout.
+    state: Box<PxcDriverState>,
+    /// Monotonic `MagicQueue[0]` tail counter (`0..64`).
     mq_tail: u32,
+    /// Monotonic `DirectWriteQueue[0]` tail counter (`0..64`).
+    dw_tail: u32,
+    /// Monotonic `OutfeedQueue[0]` tail counter (`0..64`).
+    oq_tail: u32,
     /// Guard tracking whether BAR2 queues and ATT mappings are active.
     is_open: bool,
 }
@@ -216,8 +250,9 @@ impl PxcUhiDriver {
         );
     }
 
-    /// Attaches and initializes `DirectWriteQueue`, `MagicQueue[0]`, and `UhiSyncFlagInterrupts`
-    /// on a `v4` (`pfc`) or `v4lite` (`plc`) `/dev/accel<N>` chip.
+    /// Attaches and initializes `MagicQueue[0]` (`HostQueue[1]`), `DirectWriteQueue[0]` (`HostQueue[2]`),
+    /// `OutfeedQueue[0]` (`HostQueue[14]`), and `UhiSyncFlagInterrupts` on a `v4` (`pfc`) or `v4lite` (`plc`)
+    /// `/dev/accel<N>` chip.
     ///
     /// # Arguments
     ///
@@ -246,29 +281,51 @@ impl PxcUhiDriver {
             });
         }
         let gcsr_layout = GenerationGcsrLayout::for_generation(generation);
-        let direct_write_offsets = PxcHostQueueOffsets::for_queue_index(1)?;
-        let magic_queue_offsets = PxcHostQueueOffsets::for_queue_index(2)?;
+        let magic_queue_offsets = PxcHostQueueOffsets::for_queue_index(1)?;
+        let direct_write_offsets = PxcHostQueueOffsets::for_queue_index(2)?;
+        let outfeed_queue_offsets = PxcHostQueueOffsets::for_queue_index(14)?;
 
-        let dw_ring = PinnedDmaBuffer::allocate(64 * PXC_HOST_QUEUE_DESC_BYTES)?;
         let mq_ring = PinnedDmaBuffer::allocate(64 * PXC_HOST_QUEUE_DESC_BYTES)?;
+        let dw_ring = PinnedDmaBuffer::allocate(64 * PXC_HOST_QUEUE_DESC_BYTES)?;
+        let oq_ring = PinnedDmaBuffer::allocate(4096)?;
 
         Self::map_att(
             syscalls.as_ref(),
             accel_fd,
-            PXC_DIRECT_WRITE_RING_ATT_IOVA,
-            &dw_ring,
+            PXC_MAGIC_QUEUE_RING_ATT_IOVA,
+            &mq_ring,
         )?;
         if let Err(err) = Self::map_att(
             syscalls.as_ref(),
             accel_fd,
-            PXC_MAGIC_QUEUE_RING_ATT_IOVA,
-            &mq_ring,
+            PXC_DIRECT_WRITE_RING_ATT_IOVA,
+            &dw_ring,
+        ) {
+            Self::unmap_att(
+                syscalls.as_ref(),
+                accel_fd,
+                PXC_MAGIC_QUEUE_RING_ATT_IOVA,
+                &mq_ring,
+            );
+            return Err(err);
+        }
+        if let Err(err) = Self::map_att(
+            syscalls.as_ref(),
+            accel_fd,
+            PXC_OUTFEED_QUEUE_RING_ATT_IOVA,
+            &oq_ring,
         ) {
             Self::unmap_att(
                 syscalls.as_ref(),
                 accel_fd,
                 PXC_DIRECT_WRITE_RING_ATT_IOVA,
                 &dw_ring,
+            );
+            Self::unmap_att(
+                syscalls.as_ref(),
+                accel_fd,
+                PXC_MAGIC_QUEUE_RING_ATT_IOVA,
+                &mq_ring,
             );
             return Err(err);
         }
@@ -289,8 +346,9 @@ impl PxcUhiDriver {
         }
 
         for (q_off, ring_iova) in [
-            (&direct_write_offsets, PXC_DIRECT_WRITE_RING_ATT_IOVA),
             (&magic_queue_offsets, PXC_MAGIC_QUEUE_RING_ATT_IOVA),
+            (&direct_write_offsets, PXC_DIRECT_WRITE_RING_ATT_IOVA),
+            (&outfeed_queue_offsets, PXC_OUTFEED_QUEUE_RING_ATT_IOVA),
         ] {
             transport.write_gcsr_u64(2, q_off.ring_base_iova, ring_iova)?;
             transport.write_gcsr_u32(2, q_off.ring_size, 64)?;
@@ -298,12 +356,23 @@ impl PxcUhiDriver {
             transport.write_gcsr_u32(2, q_off.control, 1)?;
             let st = transport.read_gcsr_u32(2, q_off.status)?;
             if (st & 0x80) != 0 {
-                Self::unmap_att(syscalls.as_ref(), accel_fd, PXC_MAGIC_QUEUE_RING_ATT_IOVA, &mq_ring);
+                Self::unmap_att(
+                    syscalls.as_ref(),
+                    accel_fd,
+                    PXC_OUTFEED_QUEUE_RING_ATT_IOVA,
+                    &oq_ring,
+                );
                 Self::unmap_att(
                     syscalls.as_ref(),
                     accel_fd,
                     PXC_DIRECT_WRITE_RING_ATT_IOVA,
                     &dw_ring,
+                );
+                Self::unmap_att(
+                    syscalls.as_ref(),
+                    accel_fd,
+                    PXC_MAGIC_QUEUE_RING_ATT_IOVA,
+                    &mq_ring,
                 );
                 return Err(LibTpuError::uhi_synchronous_driver_error(
                     device_id.0,
@@ -318,62 +387,38 @@ impl PxcUhiDriver {
             device_id,
             generation,
             accel_fd,
-            direct_write_offsets,
             magic_queue_offsets,
-            gcsr_layout,
+            direct_write_offsets,
+            outfeed_queue_offsets,
             syscalls,
             transport,
-            dw_ring,
-            mq_ring,
-            dw_tail: 0,
+            state: Box::new(PxcDriverState {
+                magic: mq_ring,
+                direct_write: dw_ring,
+                outfeed: oq_ring,
+                gcsr_layout,
+            }),
             mq_tail: 0,
+            dw_tail: 0,
+            oq_tail: 0,
             is_open: true,
         })
     }
 
-    /// Writes a `64`-byte descriptor into `(ring, tail, q_off)` and verifies immediate/polled completion.
-    #[allow(clippy::too_many_arguments)]
-    fn submit_queue_descriptor(
+    /// Writes a pre-encoded `32`-B or `64`-B hardware descriptor into `(ring, tail, q_off)`, rings
+    /// `tail_doorbell`, and checks `error_status`.
+    fn ring_raw_descriptor(
         device_id: DeviceId,
         transport: &dyn SiliconMmioTransport,
         ring: &mut PinnedDmaBuffer,
         tail: &mut u32,
         q_off: &PxcHostQueueOffsets,
-        src_mem: PxcDmaMemoryId,
-        dst_mem: PxcDmaMemoryId,
-        dst_core: PxcCoreId,
-        src_addr: u64,
-        dst_addr: u64,
-        byte_len: usize,
-        sync_flag_word_offset: Option<u32>,
+        desc_bytes: &[u8],
     ) -> LibTpuResult<()> {
-        if byte_len == 0 {
-            return Err(LibTpuError::InvalidArgument {
-                parameter: "byte_len",
-                reason: String::from("PXC HostQueue DMA byte_len must be > 0"),
-            });
-        }
         let slot = (*tail as usize) & 63;
-        let off = slot * PXC_HOST_QUEUE_DESC_BYTES;
-        let mut desc = [0_u8; PXC_HOST_QUEUE_DESC_BYTES];
-        write_le_u64(&mut desc, 0, src_addr);
-        write_le_u64(&mut desc, 8, dst_addr);
-        write_le_u64(&mut desc, 16, byte_len as u64);
-        write_le_u32(
-            &mut desc,
-            24,
-            u32::from(src_mem as u8)
-                | (u32::from(dst_mem as u8) << 8)
-                | (u32::from(dst_core as u8) << 16),
-        );
-        if let Some(sf) = sync_flag_word_offset {
-            write_le_u32(&mut desc, 28, 0x8000_0000 | (sf & 0xFFFF));
-        }
-        if let Some(dst_slice) = ring
-            .as_mut_slice()
-            .get_mut(off..off + PXC_HOST_QUEUE_DESC_BYTES)
-        {
-            dst_slice.copy_from_slice(&desc);
+        let off = slot * desc_bytes.len();
+        if let Some(dst_slice) = ring.as_mut_slice().get_mut(off..off + desc_bytes.len()) {
+            dst_slice.copy_from_slice(desc_bytes);
         }
         fence(Ordering::SeqCst);
         *tail = tail.wrapping_add(1) & 63;
@@ -390,7 +435,8 @@ impl PxcUhiDriver {
         Ok(())
     }
 
-    /// Submits an H2D DMA transfer (`HostAtt -> Hbm/Smem/Imem`) over BAR2 `DirectWriteQueue` (`0x000A_0000`).
+    /// Submits an H2D DMA transfer (`HostAtt -> Hbm/Smem/Imem`) over BAR2 `DirectWriteQueue[0]`
+    /// (`HostQueue[2]`, `0x000C_0000`, `TpuPxcDriver::WriteToMemoryHelper` @ `0x611fba0`).
     ///
     /// # Arguments
     ///
@@ -421,37 +467,50 @@ impl PxcUhiDriver {
                 String::from("PxcUhiDriver is closed"),
             ));
         }
-        Self::submit_queue_descriptor(
+        if byte_len == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "byte_len",
+                reason: String::from("PXC DirectWriteQueue DMA byte_len must be > 0"),
+            });
+        }
+        let fish_addr = encode_pxc_fish_address(dst_core, dst_memory, dst_byte_offset) | (1_u64 << 62);
+        let (sf0_id, sf0_core) = sync_flag_word_offset
+            .map_or((0_u64, 0_u64), |sf| (u64::from(sf) & 0x1FFF, (dst_core as u64) & 0x7));
+        let qword2 = ((byte_len as u64) & 0xFFFF_FFFF) | (sf0_id << 32) | (sf0_core << 45);
+        let mut desc = [0_u8; PXC_HOST_QUEUE_DESC_BYTES];
+        write_le_u64(&mut desc, 0, src_att_iova);
+        write_le_u64(&mut desc, 8, fish_addr);
+        write_le_u64(&mut desc, 16, qword2);
+        for stride_idx in 0..6_usize {
+            write_le_u32(&mut desc, 32 + stride_idx * 4, 1);
+        }
+        Self::ring_raw_descriptor(
             self.device_id,
             self.transport.as_ref(),
-            &mut self.dw_ring,
+            &mut self.state.direct_write,
             &mut self.dw_tail,
             &self.direct_write_offsets,
-            PxcDmaMemoryId::HostAtt,
-            dst_memory,
-            dst_core,
-            src_att_iova,
-            dst_byte_offset,
-            byte_len,
-            sync_flag_word_offset,
+            &desc,
         )
     }
 
-    /// Submits a D2H or on-chip `HBM -> IMEM/SMEM` DMA transfer over BAR2 `MagicQueue[0]` (`0x000C_0000`).
+    /// Submits a D2H (`OutfeedQueue[0]` + `MagicQueue[0]`, `ReadFromMemoryHelper` @ `0x6122fe0`)
+    /// or on-chip `HBM -> IMEM/SMEM/HBM` (`OnChipTransfer` @ `0x6127090`) DMA transfer over BAR2
+    /// `MagicQueue[0]` (`HostQueue[1]`, `0x000A_0000`).
     ///
     /// # Arguments
     ///
     /// * `src_memory` - Source on-chip [`PxcDmaMemoryId`].
     /// * `src_byte_offset` - Source byte offset.
     /// * `dst_memory` - Destination [`PxcDmaMemoryId`] (`HostAtt`, `Imem`, `Smem`, or `Hbm`).
-    /// * `dst_core` - Destination [`PxcCoreId`].
-    /// * `dst_addr` - Destination `Gasket` ATT IOVA or on-chip byte offset.
+    /// * `dst_core` - Target/source [`PxcCoreId`].
+    /// * `dst_addr` - Destination `Gasket` ATT IOVA (when `HostAtt`) or on-chip byte offset.
     /// * `byte_len` - Transfer size in bytes (`>= 1`).
     /// * `sync_flag_word_offset` - Optional destination `UhiSyncFlag` word offset.
     ///
     /// # Errors
     ///
-    /// Returns [`LibTpuError`] if the driver is closed, `byte_len == 0`, or BAR2 `MagicQueue` faults.
+    /// Returns [`LibTpuError`] if the driver is closed, `byte_len == 0`, or BAR2 `OutfeedQueue` / `MagicQueue` faults.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_magic_dma(
         &mut self,
@@ -471,19 +530,81 @@ impl PxcUhiDriver {
                 String::from("PxcUhiDriver is closed"),
             ));
         }
-        Self::submit_queue_descriptor(
+        if byte_len == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "byte_len",
+                reason: String::from("PXC MagicQueue DMA byte_len must be > 0"),
+            });
+        }
+        let is_d2h = dst_memory == PxcDmaMemoryId::HostAtt;
+        if is_d2h {
+            let mut oq_desc = [0_u8; PXC_OUTFEED_QUEUE_DESC_BYTES];
+            write_le_u64(&mut oq_desc, 0, dst_addr);
+            write_le_u32(
+                &mut oq_desc,
+                8,
+                u32::try_from(byte_len).unwrap_or(u32::MAX),
+            );
+            Self::ring_raw_descriptor(
+                self.device_id,
+                self.transport.as_ref(),
+                &mut self.state.outfeed,
+                &mut self.oq_tail,
+                &self.outfeed_queue_offsets,
+                &oq_desc,
+            )?;
+        }
+        let use_512b_granules = (byte_len % 512) == 0
+            && (src_byte_offset % 512) == 0
+            && (is_d2h || (dst_addr % 512) == 0);
+        let (gran_bit, len_units, src_units, dst_units) = if use_512b_granules {
+            (
+                0_u64,
+                (byte_len / 512) as u64,
+                src_byte_offset / 512,
+                if is_d2h { 0 } else { dst_addr / 512 },
+            )
+        } else {
+            (
+                1_u64,
+                (byte_len.div_ceil(4)) as u64,
+                src_byte_offset / 4,
+                if is_d2h { 0 } else { dst_addr / 4 },
+            )
+        };
+        let (dma_type, dst_mem_or_outfeed, dst_core_bits, trace_en) = if is_d2h {
+            (1_u64, 0_u64, 0_u64, 1_u64)
+        } else {
+            (0_u64, (dst_memory as u64) & 0x3, (dst_core as u64) & 0x7, 0_u64)
+        };
+        let qword0 = (dma_type << 14)
+            | (((src_memory as u64) & 0x3) << 16)
+            | (((dst_core as u64) & 0x7) << 18)
+            | (dst_mem_or_outfeed << 24)
+            | (dst_core_bits << 26)
+            | (trace_en << 31);
+        let (sf0_id, sf0_core) = sync_flag_word_offset
+            .map_or((0_u64, 0_u64), |sf| (u64::from(sf) & 0x1FFF, (dst_core as u64) & 0x7));
+        let qword1 = sf0_id
+            | (sf0_core << 13)
+            | ((len_units & 0x7FFF_FFFF) << 32)
+            | (gran_bit << 63);
+        let qword2 = ((src_units & 0x7FFF_FFFF) | (gran_bit << 31))
+            | (((dst_units & 0x7FFF_FFFF) | (gran_bit << 31)) << 32);
+        let mut mq_desc = [0_u8; PXC_HOST_QUEUE_DESC_BYTES];
+        write_le_u64(&mut mq_desc, 0, qword0);
+        write_le_u64(&mut mq_desc, 8, qword1);
+        write_le_u64(&mut mq_desc, 16, qword2);
+        for stride_idx in 0..8_usize {
+            write_le_u32(&mut mq_desc, 24 + stride_idx * 4, 1);
+        }
+        Self::ring_raw_descriptor(
             self.device_id,
             self.transport.as_ref(),
-            &mut self.mq_ring,
+            &mut self.state.magic,
             &mut self.mq_tail,
             &self.magic_queue_offsets,
-            src_memory,
-            dst_memory,
-            dst_core,
-            src_byte_offset,
-            dst_addr,
-            byte_len,
-            sync_flag_word_offset,
+            &mq_desc,
         )
     }
 
@@ -531,7 +652,7 @@ impl PxcUhiDriver {
 
     /// Executes `TpuCorePxcDriverImpl::RunProgramFromHaltedState` on `core` (`TC0` or Megacore `TC1`).
     ///
-    /// Programs `PROGRAM_LOCATION` (`entry_hbm_addr`), resets `PC = 0`, and writes `1` (`RUN`) to `RUN_CONTROL`.
+    /// Programs `PROGRAM_LOCATION` (`entry_hbm_addr`), resets `PC = 0`, and clears `HALT_MODE` (`0 = RUN`).
     ///
     /// # Arguments
     ///
@@ -547,8 +668,8 @@ impl PxcUhiDriver {
         entry_hbm_addr: u64,
     ) -> LibTpuResult<()> {
         let win = match core {
-            PxcCoreId::TensorCore0 => self.gcsr_layout.tc0,
-            PxcCoreId::TensorCore1 => self.gcsr_layout.tc1.ok_or_else(|| {
+            PxcCoreId::TensorCore0 => self.state.gcsr_layout.tc0,
+            PxcCoreId::TensorCore1 => self.state.gcsr_layout.tc1.ok_or_else(|| {
                 LibTpuError::uhi_synchronous_driver_error(
                     self.device_id.0,
                     0,
@@ -574,6 +695,34 @@ impl PxcUhiDriver {
         Ok(())
     }
 
+    /// Reads `(run_status, pc)` from BAR2 GCSR for `core` and asserts `HALT_MODE = 1` on timeout/trap recovery.
+    ///
+    /// # Arguments
+    ///
+    /// * `core` - Target [`PxcCoreId`] (`TensorCore0` or `TensorCore1`).
+    #[must_use]
+    pub fn query_and_halt_core(&self, core: PxcCoreId) -> (u64, u64) {
+        let win_opt = match core {
+            PxcCoreId::TensorCore0 => Some(self.state.gcsr_layout.tc0),
+            PxcCoreId::TensorCore1 => self.state.gcsr_layout.tc1,
+            PxcCoreId::BarnaCore => None,
+        };
+        win_opt.map_or((0, 0), |win| {
+            let run_st = self
+                .transport
+                .read_gcsr_u64(2, MmioOffset(win.run_status.0))
+                .unwrap_or(0);
+            let pc = self
+                .transport
+                .read_gcsr_u64(2, MmioOffset(win.pc.0))
+                .unwrap_or(0);
+            let _ = self
+                .transport
+                .write_gcsr_u64(2, MmioOffset(win.halt_mode.0), 1);
+            (run_st, pc)
+        })
+    }
+
     /// Halts active BAR2 `HostQueue`s and unmaps ATT descriptor rings (`reset_on_close` safe).
     ///
     /// # Errors
@@ -586,10 +735,16 @@ impl PxcUhiDriver {
         self.is_open = false;
         let _ = self
             .transport
+            .write_gcsr_u32(2, self.outfeed_queue_offsets.irq_enable, 0);
+        let _ = self
+            .transport
             .write_gcsr_u32(2, self.direct_write_offsets.irq_enable, 0);
         let _ = self
             .transport
             .write_gcsr_u32(2, self.magic_queue_offsets.irq_enable, 0);
+        let r0 = self
+            .transport
+            .write_gcsr_u32(2, self.outfeed_queue_offsets.control, 0);
         let r1 = self
             .transport
             .write_gcsr_u32(2, self.direct_write_offsets.control, 0);
@@ -599,16 +754,22 @@ impl PxcUhiDriver {
         Self::unmap_att(
             self.syscalls.as_ref(),
             self.accel_fd,
-            PXC_MAGIC_QUEUE_RING_ATT_IOVA,
-            &self.mq_ring,
+            PXC_OUTFEED_QUEUE_RING_ATT_IOVA,
+            &self.state.outfeed,
         );
         Self::unmap_att(
             self.syscalls.as_ref(),
             self.accel_fd,
             PXC_DIRECT_WRITE_RING_ATT_IOVA,
-            &self.dw_ring,
+            &self.state.direct_write,
         );
-        r1.and(r2)
+        Self::unmap_att(
+            self.syscalls.as_ref(),
+            self.accel_fd,
+            PXC_MAGIC_QUEUE_RING_ATT_IOVA,
+            &self.state.magic,
+        );
+        r0.and(r1).and(r2)
     }
 }
 
@@ -618,8 +779,10 @@ impl Drop for PxcUhiDriver {
     }
 }
 
-/// Deterministic in-memory `v4` BAR2 `HostQueue` & `UhiSyncFlag` hardware simulator
-/// ([`MockPxcUhiBar2Responder`]) implementing [`SiliconMmioTransport`] and [`SyscallProvider`].
+/// Deterministic in-memory `v4` BAR2 `HostQueue` & `UhiSyncFlag` hardware simulator.
+///
+/// Implements [`SiliconMmioTransport`] and [`SyscallProvider`] for `MagicQueue[0]`,
+/// `DirectWriteQueue[0]`, and `OutfeedQueue[0]`.
 #[derive(Debug, Default)]
 pub struct MockPxcUhiBar2Responder {
     /// Simulated BAR2 32-bit CSR register file.
@@ -743,8 +906,66 @@ impl MockPxcUhiBar2Responder {
         ok
     }
 
-    /// Executes newly enqueued `DirectWriteQueue` or `MagicQueue` descriptors at `q_base`.
+    /// Updates a simulated `UhiSyncFlag` and simulates `ContinuationQueue` producer completion (`sf == 509`).
+    fn trigger_sync_flag_update(&self, sf_core: u8, sf_word: u32, payload: &[u8]) {
+        if sf_core == 0 {
+            return;
+        }
+        let sf_off = PXC_BAR2_UHI_SYNC_FLAG_BASE + u64::from(sf_word) * 8;
+        let mut regs = self.bar2_regs.lock();
+        let cur = regs.get(&sf_off).copied().unwrap_or(0);
+        regs.insert(sf_off, cur.wrapping_add(1));
+        if sf_word == 509 && payload.len() >= 108 {
+            let tail_base = payload.len() - 108;
+            let desc_state = payload
+                .get(tail_base + 20..tail_base + 24)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes);
+            let run_id_low = payload
+                .get(tail_base + 84..tail_base + 88)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes);
+            if desc_state == 1 && run_id_low > 0 {
+                let comp_off = PXC_BAR2_UHI_SYNC_FLAG_BASE + 507 * 8;
+                regs.insert(comp_off, run_id_low & 0x3FFF_FFFF);
+            }
+        }
+    }
+
+    /// Pops one `32`-B `OutfeedQueueDescriptor` `(dst_att_iova, byte_len)` from `OutfeedQueue[0]`.
+    fn consume_outfeed_descriptor(&self) -> (u64, usize) {
+        let oq_base = PXC_BAR2_OUTFEED_QUEUE_0_BASE;
+        let (oq_iova, oq_head) = {
+            let regs = self.bar2_regs.lock();
+            let lo = u64::from(regs.get(&oq_base).copied().unwrap_or(0));
+            let hi = u64::from(regs.get(&(oq_base + 0x04)).copied().unwrap_or(0));
+            let hd = regs.get(&(oq_base + 0x48)).copied().unwrap_or(0) & 63;
+            drop(regs);
+            (lo | (hi << 32), hd)
+        };
+        let mut oq_desc = [0_u8; PXC_OUTFEED_QUEUE_DESC_BYTES];
+        let _ = self.read_att(
+            oq_iova + u64::from(oq_head) * (PXC_OUTFEED_QUEUE_DESC_BYTES as u64),
+            &mut oq_desc,
+        );
+        self.bar2_regs
+            .lock()
+            .insert(oq_base + 0x48, oq_head.wrapping_add(1) & 63);
+        let dst_iova = read_le_u64(&oq_desc, 0);
+        let byte_len = read_le_u32(&oq_desc, 8) as usize;
+        (dst_iova, byte_len)
+    }
+
+    /// Executes newly enqueued `DirectWriteQueue[0]` or `MagicQueue[0]` hardware descriptors at `q_base`.
     fn execute_host_queue_doorbell(&self, q_base: u64, new_tail: u32) {
+        if *self.inject_desc_error.lock() {
+            *self.inject_desc_error.lock() = false;
+            self.bar2_regs.lock().insert(q_base + 0x40, 1);
+            return;
+        }
+        if q_base == PXC_BAR2_OUTFEED_QUEUE_0_BASE {
+            return;
+        }
         let target_tail = new_tail & 63;
         let (ring_iova, mut head) = {
             let regs = self.bar2_regs.lock();
@@ -754,72 +975,79 @@ impl MockPxcUhiBar2Responder {
             drop(regs);
             (lo | (hi << 32), hd)
         };
-        if *self.inject_desc_error.lock() {
-            *self.inject_desc_error.lock() = false;
-            self.bar2_regs.lock().insert(q_base + 0x40, 1);
-            return;
-        }
         while head != target_tail {
             let slot = u64::from(head & 63);
             let mut desc = [0_u8; PXC_HOST_QUEUE_DESC_BYTES];
-            let _ = self.read_att(ring_iova + slot * (PXC_HOST_QUEUE_DESC_BYTES as u64), &mut desc);
-            let src_addr = read_le_u64(&desc, 0);
-            let dst_addr = read_le_u64(&desc, 8);
-            let len = usize::try_from(read_le_u64(&desc, 16)).unwrap_or(0);
-            let meta = read_le_u32(&desc, 24);
-            let sf_meta = read_le_u32(&desc, 28);
-            let src_mem = (meta & 0xFF) as u8;
-            let dst_mem = ((meta >> 8) & 0xFF) as u8;
-            let dst_core = ((meta >> 16) & 0xFF) as u8;
+            let _ = self.read_att(
+                ring_iova + slot * (PXC_HOST_QUEUE_DESC_BYTES as u64),
+                &mut desc,
+            );
+            if q_base == PXC_BAR2_DIRECT_WRITE_QUEUE_BASE {
+                let src_iova = read_le_u64(&desc, 0);
+                let fish_addr = read_le_u64(&desc, 8);
+                let qword2 = read_le_u64(&desc, 16);
+                let dst_off = fish_addr & 0x00FF_FFFF_FFFF;
+                let dst_mem = ((fish_addr >> 40) & 0x1F) as u8;
+                let dst_core = ((fish_addr >> 45) & 0x1F) as u8;
+                let len = usize::try_from(qword2 & 0xFFFF_FFFF).unwrap_or(0);
+                let sf0_id = ((qword2 >> 32) & 0x1FFF) as u32;
+                let sf0_core = ((qword2 >> 45) & 0x7) as u8;
 
-            let mut data = vec![0_u8; len];
-            match src_mem {
-                6 => {
-                    let _ = self.read_att(src_addr, &mut data);
-                }
-                1 => {
-                    data = self.hbm.lock().read_bytes(src_addr, len);
-                }
-                _ => {
-                    if let Some(m) = self.core_mem.lock().get(&(dst_core, src_mem)) {
-                        data = m.read_bytes(src_addr, len);
-                    }
-                }
-            }
-            match dst_mem {
-                6 => {
-                    let _ = self.write_att(dst_addr, &data);
-                }
-                1 => self.hbm.lock().write_bytes(dst_addr, &data),
-                _ => {
+                let mut data = vec![0_u8; len];
+                let _ = self.read_att(src_iova, &mut data);
+                if dst_mem == 0 {
+                    self.hbm.lock().write_bytes(dst_off, &data);
+                } else {
                     self.core_mem
                         .lock()
                         .entry((dst_core, dst_mem))
                         .or_default()
-                        .write_bytes(dst_addr, &data);
+                        .write_bytes(dst_off, &data);
                 }
-            }
-            if (sf_meta & 0x8000_0000) != 0 {
-                let sf_word = sf_meta & 0xFFFF;
-                let sf_off = PXC_BAR2_UHI_SYNC_FLAG_BASE + u64::from(sf_word) * 8;
-                let mut regs = self.bar2_regs.lock();
-                let cur = regs.get(&sf_off).copied().unwrap_or(0);
-                regs.insert(sf_off, cur.wrapping_add(1));
-                if sf_word == 509 && data.len() >= 108 {
-                    let tail_base = data.len() - 108;
-                    let desc_state = data
-                        .get(tail_base + 20..tail_base + 24)
-                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                        .map_or(0, u32::from_le_bytes);
-                    let run_id_low = data
-                        .get(tail_base + 84..tail_base + 88)
-                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                        .map_or(0, u32::from_le_bytes);
-                    if desc_state == 1 && run_id_low > 0 {
-                        let comp_off = PXC_BAR2_UHI_SYNC_FLAG_BASE + 507 * 8;
-                        regs.insert(comp_off, run_id_low & 0x3FFF_FFFF);
-                    }
+                self.trigger_sync_flag_update(sf0_core, sf0_id, &data);
+            } else {
+                let qword0 = read_le_u64(&desc, 0);
+                let qword1 = read_le_u64(&desc, 8);
+                let qword2 = read_le_u64(&desc, 16);
+                let dma_type = ((qword0 >> 14) & 0x3) as u8;
+                let src_mem = ((qword0 >> 16) & 0x3) as u8;
+                let src_core = ((qword0 >> 18) & 0x7) as u8;
+                let dst_mem = ((qword0 >> 24) & 0x3) as u8;
+                let dst_core = ((qword0 >> 26) & 0x7) as u8;
+                let sf0_id = (qword1 & 0x1FFF) as u32;
+                let sf0_core = ((qword1 >> 13) & 0x7) as u8;
+                let len_units = (qword1 >> 32) & 0x7FFF_FFFF;
+                let gran_scale = if ((qword1 >> 63) & 1) != 0 { 4_u64 } else { 512_u64 };
+                let src_off = (qword2 & 0x7FFF_FFFF) * gran_scale;
+                let dst_off = ((qword2 >> 32) & 0x7FFF_FFFF) * gran_scale;
+                let approx_len = usize::try_from(len_units * gran_scale).unwrap_or(0);
+
+                let (outfeed_target, exact_len) = if dma_type == 1 {
+                    let (dst_iova, oq_len) = self.consume_outfeed_descriptor();
+                    (Some(dst_iova), oq_len)
+                } else {
+                    (None, approx_len)
+                };
+                let data = if src_mem == 0 {
+                    self.hbm.lock().read_bytes(src_off, exact_len)
+                } else {
+                    self.core_mem
+                        .lock()
+                        .get(&(src_core, src_mem))
+                        .map_or_else(|| vec![0_u8; exact_len], |m| m.read_bytes(src_off, exact_len))
+                };
+                if let Some(dst_iova) = outfeed_target {
+                    let _ = self.write_att(dst_iova, &data);
+                } else if dst_mem == 0 {
+                    self.hbm.lock().write_bytes(dst_off, &data);
+                } else {
+                    self.core_mem
+                        .lock()
+                        .entry((dst_core, dst_mem))
+                        .or_default()
+                        .write_bytes(dst_off, &data);
                 }
+                self.trigger_sync_flag_update(sf0_core, sf0_id, &data);
             }
             head = head.wrapping_add(1) & 63;
         }
@@ -831,7 +1059,7 @@ impl SiliconMmioTransport for MockPxcUhiBar2Responder {
     fn bar_aperture_size(&self, bar_index: u8) -> Option<ByteSize> {
         match bar_index {
             0 => Some(ByteSize(64 * 1024 * 1024)),
-            2 => Some(ByteSize(2 * 1024 * 1024 * 1024)),
+            2 => Some(ByteSize(usize::try_from(2_u64 << 30).unwrap_or(usize::MAX))),
             _ => None,
         }
     }
@@ -861,7 +1089,11 @@ impl SiliconMmioTransport for MockPxcUhiBar2Responder {
             });
         }
         self.bar2_regs.lock().insert(offset.0, value);
-        for q_base in [PXC_BAR2_DIRECT_WRITE_QUEUE_BASE, PXC_BAR2_MAGIC_QUEUE_0_BASE] {
+        for q_base in [
+            PXC_BAR2_MAGIC_QUEUE_0_BASE,
+            PXC_BAR2_DIRECT_WRITE_QUEUE_BASE,
+            PXC_BAR2_OUTFEED_QUEUE_0_BASE,
+        ] {
             if offset.0 == q_base + 0x60 {
                 let st = if *self.inject_attach_fault.lock() {
                     0x80_u32
@@ -943,8 +1175,9 @@ mod tests {
 
     use super::*;
 
-    /// Verifies `PxcHostQueueOffsets`, H2D `DirectWriteQueue`, D2H & HBM->IMEM `MagicQueue`,
-    /// `UhiSyncFlag`, `RunProgramFromHaltedState` (`TC0` & `TC1`), and all fault/rollback paths.
+    /// Verifies `PxcHostQueueOffsets`, H2D `DirectWriteQueue[0]` (`0x000C_0000`), D2H `OutfeedQueue[0]`
+    /// (`0x0024_0000`) + `MagicQueue[0]` (`0x000A_0000`), `512`-B granule & `4`-B word on-chip transfers,
+    /// `UhiSyncFlag`, `RunProgramFromHaltedState` (`TC0` & `TC1`), and all fault/rollback branches.
     #[test]
     #[allow(clippy::too_many_lines)]
     fn test_pxc_uhi_driver_end_to_end_and_fault_branches() {
@@ -978,8 +1211,8 @@ mod tests {
             .is_err()
         );
 
-        // Map failures on 1st and 2nd ATT ring + attach status fault (`0x80`)
-        for fail_idx in [1_u32, 2] {
+        // Map failures on 1st, 2nd, and 3rd ATT rings + attach status fault (`0x80`)
+        for fail_idx in [1_u32, 2, 3] {
             mock.set_fail_on_map_call(Some(fail_idx));
             assert!(
                 PxcUhiDriver::attach(
@@ -1020,20 +1253,42 @@ mod tests {
         ) else {
             return;
         };
+        assert_eq!(drv.magic_queue_offsets.ring_base_iova.0, PXC_BAR2_MAGIC_QUEUE_0_BASE);
+        assert_eq!(drv.direct_write_offsets.ring_base_iova.0, PXC_BAR2_DIRECT_WRITE_QUEUE_BASE);
+        assert_eq!(drv.outfeed_queue_offsets.ring_base_iova.0, PXC_BAR2_OUTFEED_QUEUE_0_BASE);
 
         let Ok(mut host_buf) = PinnedDmaBuffer::allocate(4096) else {
             return;
         };
         let host_att = 0x0020_0000_u64;
         mock.register_att_mapping(host_att, host_buf.host_vaddr(), host_buf.capacity());
-        if let Some(s) = host_buf.as_mut_slice().get_mut(..16) {
-            s.copy_from_slice(&[9_u8; 16]);
+        if let Some(s) = host_buf.as_mut_slice().get_mut(..512) {
+            s.fill(9_u8);
         }
 
-        // Zero-byte rejection & H2D -> HBM with UhiSyncFlag update
+        // Zero-byte rejections (`DirectWriteQueue` & `MagicQueue`) + H2D -> HBM with UhiSyncFlag update
         assert!(
-            drv.submit_h2d_dma(host_att, PxcDmaMemoryId::Hbm, PxcCoreId::TensorCore0, 0x4000, 0, None)
-                .is_err()
+            drv.submit_h2d_dma(
+                host_att,
+                PxcDmaMemoryId::Hbm,
+                PxcCoreId::TensorCore0,
+                0x4000,
+                0,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            drv.submit_magic_dma(
+                PxcDmaMemoryId::Hbm,
+                0x4000,
+                PxcDmaMemoryId::HostAtt,
+                PxcCoreId::TensorCore0,
+                host_att,
+                0,
+                None
+            )
+            .is_err()
         );
         assert!(
             drv.submit_h2d_dma(
@@ -1041,7 +1296,7 @@ mod tests {
                 PxcDmaMemoryId::Hbm,
                 PxcCoreId::TensorCore0,
                 0x4000,
-                16,
+                512,
                 Some(509)
             )
             .is_ok()
@@ -1049,7 +1304,7 @@ mod tests {
         assert_eq!(mock.read_hbm(0x4000, 4), vec![9, 9, 9, 9]);
         assert_eq!(drv.read_uhi_sync_flag(509), Ok((1, false)));
 
-        // HBM -> IMEM & IMEM -> HostAtt via MagicQueue
+        // Both `512`-B granule (`byte_len = 512`) and `4`-B word (`byte_len = 16`) MagicQueue paths
         assert!(
             drv.submit_magic_dma(
                 PxcDmaMemoryId::Hbm,
@@ -1057,29 +1312,30 @@ mod tests {
                 PxcDmaMemoryId::Imem,
                 PxcCoreId::TensorCore0,
                 0,
-                16,
-                None
+                512,
+                Some(510)
             )
             .is_ok()
         );
+        assert_eq!(drv.read_uhi_sync_flag(510), Ok((1, false)));
         assert!(
             drv.submit_magic_dma(
                 PxcDmaMemoryId::Imem,
                 0,
                 PxcDmaMemoryId::HostAtt,
                 PxcCoreId::TensorCore0,
-                host_att + 0x100,
+                host_att + 0x400,
                 16,
                 None
             )
             .is_ok()
         );
         assert_eq!(
-            host_buf.as_slice().get(0x100..0x104),
+            host_buf.as_slice().get(0x400..0x404),
             Some([9_u8, 9, 9, 9].as_slice())
         );
 
-        // Descriptor error fault injection
+        // Descriptor error fault injection on DirectWriteQueue & OutfeedQueue
         mock.set_inject_desc_error(true);
         assert!(
             drv.submit_h2d_dma(
@@ -1088,6 +1344,19 @@ mod tests {
                 PxcCoreId::TensorCore0,
                 0x4000,
                 16,
+                None
+            )
+            .is_err()
+        );
+        mock.set_inject_desc_error(true);
+        assert!(
+            drv.submit_magic_dma(
+                PxcDmaMemoryId::Hbm,
+                0x4000,
+                PxcDmaMemoryId::HostAtt,
+                PxcCoreId::TensorCore0,
+                host_att + 0x400,
+                512,
                 None
             )
             .is_err()

@@ -47,7 +47,8 @@ fn test_all_15_embedded_continuation_bootloaders_decode_and_extract_code() {
 fn test_continuation_descriptor_encoding_and_validation() {
     let bad_align = ContinuationDescriptorRequest {
         program_imem_hbm_addr: 0x1000,
-        program_imem_bytes: 4096,
+        program_imem_bytes: 52_736,
+        max_entry_point_bytes: max_entry_point_bytes_for_generation(TpuGeneration::V6e),
         cmem_hbm_addr: 0x2000,
         hbm_stack_addr: 0x3000,
         parameter_hbm_addrs: &[0x4010],
@@ -58,7 +59,7 @@ fn test_continuation_descriptor_encoding_and_validation() {
         hbm_bytes_per_word: 32,
         dma_granule_bytes: 32,
         xla_top_smem_header: Some(default_xla_user_reserved_top_smem_blocks(
-            0, 0, 0, 1, 0, None, 0,
+            0, 0, 0, 0, 0, None, 0,
         )),
     };
     assert!(encode_continuation_descriptor(&bad_align).is_err());
@@ -136,7 +137,26 @@ fn test_continuation_descriptor_encoding_and_validation() {
     assert_eq!(u64::from(p1_word) * 32, 0x2000_0000);
     assert_eq!(u64::from(p2_word) * 32, 0x3000_0000);
 
-    // Verify `XPROF_PROGRAM_ID[0]` (`SMEM[262141]` at `512 - 12 = 500`) carries `0xE400_0000` tag
+    // Verify `XPROF_PROGRAM_ID[0]` (`SMEM[262141]` at `512 - 12 = 500`) carries `0xE400_0000` tag,
+    // `PROGRAM_ENTRY_POINT_SIZE` (`SMEM[262120]` at `512 - 96 = 416`) is clamped to `20,480 / 32 = 640`,
+    // and `HBM_OFFSET` (`SMEM[262137]` at `512 - 28 = 484`) equals `0x1000 / 32 = 128`.
+    let entry_words_v6e = enc
+        .bytes
+        .get(416..420)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_le_bytes);
+    let hbm_off_v6e = enc
+        .bytes
+        .get(484..488)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map_or(0, u32::from_le_bytes);
+    assert_eq!(entry_words_v6e, 640);
+    assert_eq!(hbm_off_v6e, 0x1000 / 32);
+    assert_eq!(max_entry_point_bytes_for_generation(TpuGeneration::V4), 7_168);
+    assert_eq!(max_entry_point_bytes_for_generation(TpuGeneration::V5e), 16_384);
+    assert_eq!(max_entry_point_bytes_for_generation(TpuGeneration::V5p), 19_456);
+    assert_eq!(max_entry_point_bytes_for_generation(TpuGeneration::V7x), 20_480);
+    assert_eq!(max_entry_point_bytes_for_generation(TpuGeneration::V3), 8_192);
     let xprof0 = enc
         .bytes
         .get(500..504)
@@ -144,8 +164,9 @@ fn test_continuation_descriptor_encoding_and_validation() {
         .map_or(0, u32::from_le_bytes);
     assert_eq!(xprof0 & 0xFE00_0000, 0xE400_0000);
 
-    // Raw (`xla_top_smem_header: None`) `512`-B HBM word (`v4` / `v5e`) mode
+    // Raw (`xla_top_smem_header: None`, `max_entry_point_bytes: 0` unclamped) `512`-B HBM word (`v4` / `v5e`) mode
     let ok_v4 = ContinuationDescriptorRequest {
+        max_entry_point_bytes: 0,
         parameter_hbm_addrs: &params,
         hbm_bytes_per_word: 512,
         dma_granule_bytes: 512,
@@ -204,6 +225,7 @@ fn test_continuation_engine_vf_and_pxc_lifecycle_cache_trap_and_timeout() {
         generation: TpuGeneration::V6e,
         global_chip_id: 3,
         packed_chip_bounds: 0x0102_0200,
+        host_sync_flag_base: 32,
         megacore_enabled: true,
         launch_sparsecores: true,
     };
@@ -214,6 +236,15 @@ fn test_continuation_engine_vf_and_pxc_lifecycle_cache_trap_and_timeout() {
     assert_eq!(engine.bootloader_report.launched_tensor_cores, 1);
     assert_eq!(engine.bootloader_report.launched_sparse_cores, 2);
     assert!(engine.program_cache.is_empty());
+    let boot_hbm_word = vf_resp.read_core_smem_word(1, 0, SMEM_WORD_HBM_OFFSET);
+    assert_eq!(
+        u64::from(boot_hbm_word) * 32,
+        engine.bootloader_report.tc_bootloader_hbm_addr.0
+    );
+    assert_eq!(
+        vf_resp.read_core_smem_word(1, 0, FIRST_PARAMETER_SMEM_WORD),
+        XLA_TOP_SMEM_PROFILER_SENTINEL
+    );
 
     // First execution uploads IMEM/CMEM (`uploaded_now == true`); second hits cache (`uploaded_now == false`)
     let fake_imem = vec![0x53_u8; 1024];
@@ -248,6 +279,27 @@ fn test_continuation_engine_vf_and_pxc_lifecycle_cache_trap_and_timeout() {
     assert!(!up2);
     assert_eq!(entry1, entry2);
     assert_eq!(rec2.run_id, 2);
+
+    // Exercise periodic `host_cmd_consumer_sync_flag` (`502`) drain across 300 consecutive dispatches
+    // (crossing 64, 128, 192, and 256 without `SyncFlag[502]` ever overtaking `SMEM[15]`)
+    for step_idx in 3_u64..=300 {
+        let Ok((_, _, rec_step)) = engine.execute_cached_or_upload_program(
+            &mut dma_sess,
+            0,
+            0x1234_5678_9ABC_DEF0,
+            &fake_imem,
+            &[1, 2, 3, 4],
+            &params,
+            Duration::from_millis(50),
+        ) else {
+            return;
+        };
+        assert_eq!(rec_step.run_id, step_idx);
+        let consumer_502 = vf_resp.read_sync_flag(1, 0, 502).0;
+        let next_producer = (u32::try_from(step_idx).unwrap_or(0) + 1) & 0x3FF;
+        assert_ne!(consumer_502, next_producer);
+    }
+    assert_eq!(vf_resp.read_sync_flag(1, 0, 502).0, 256);
 
     // Replay captured golden `v6e/scalar_add.imem.bin`
     if let Ok(golden_imem) =
@@ -374,6 +426,7 @@ fn test_continuation_engine_vf_and_pxc_lifecycle_cache_trap_and_timeout() {
         generation: TpuGeneration::V4,
         global_chip_id: 0,
         packed_chip_bounds: 0x0102_0200,
+        host_sync_flag_base: 0,
         megacore_enabled: true,
         launch_sparsecores: false,
     };
@@ -383,6 +436,9 @@ fn test_continuation_engine_vf_and_pxc_lifecycle_cache_trap_and_timeout() {
         return;
     };
     assert_eq!(v4_engine.bootloader_report.launched_tensor_cores, 2);
+    if let Some(r0) = v4_engine.queue.tensor_core_queue.per_core_rings.first_mut() {
+        r0.host_cmd_entries_emitted = 63;
+    }
     let v4_exec = v4_engine.execute_cached_or_upload_program(
         &mut pxc_dma,
         0,
@@ -393,4 +449,44 @@ fn test_continuation_engine_vf_and_pxc_lifecycle_cache_trap_and_timeout() {
         Duration::from_millis(50),
     );
     assert!(v4_exec.is_ok());
+
+    // 3. `v7x` (`4096` sync-flag range) bootloader launch & `host_cmd_consumer_sync_flag` (`4086`) coverage
+    if let Ok(ironwood_raw) = MockVfFirmwareQueueResponder::new(TpuGeneration::V7x) {
+        let ironwood_responder = Arc::new(ironwood_raw);
+        let ironwood_syscalls =
+            Arc::new(MockVfioIommuSyscalls::new(Arc::clone(&ironwood_responder)));
+        let ironwood_sys_dyn: Arc<dyn SyscallProvider> = ironwood_syscalls;
+        let ironwood_mmio: Arc<dyn SiliconMmioTransport> = ironwood_responder;
+        let ironwood_fwq_cfg = VfFirmwareQueueConfig::new(DeviceId(0), TpuGeneration::V7x, 12, 13);
+        if let Ok(ironwood_fwq) =
+            VfFirmwareQueue::open(Arc::clone(&ironwood_sys_dyn), ironwood_mmio, ironwood_fwq_cfg)
+            && let Ok(mut ironwood_dma) = PhysicalChipDmaSession::attach(
+                ironwood_sys_dyn,
+                PhysicalChipQueueDriver::Vf(ironwood_fwq),
+                12,
+                PHYSICAL_DMA_BOUNCE_IOVA,
+                65_536,
+            )
+            && let Ok(ironwood_pmap) = PhysicalHbmPartitionMap::from_init_config(&TpuInitConfig {
+                generation: TpuGeneration::V7x,
+                ..TpuInitConfig::default()
+            })
+        {
+            let ironwood_launch = ContinuationBootloaderLaunchConfig {
+                device_id: DeviceId(0),
+                generation: TpuGeneration::V7x,
+                global_chip_id: 1,
+                packed_chip_bounds: 0x0101_0100,
+                host_sync_flag_base: 8,
+                megacore_enabled: false,
+                launch_sparsecores: false,
+            };
+            let ironwood_eng = ContinuationEngine::launch_and_attach(
+                &mut ironwood_dma,
+                &ironwood_pmap,
+                &ironwood_launch,
+            );
+            assert!(ironwood_eng.is_ok());
+        }
+    }
 }

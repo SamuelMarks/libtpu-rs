@@ -333,8 +333,8 @@ def lift_pxc_uhi_host_queues_from_elf(elf_bytes: bytes) -> dict[str, dict[str, o
             "queue_bases": [f"0x{int(b):08x}" for b in bases],
             "queue_kinds": {
                 "debug_host_queue": [f"0x{int(bases[0]):08x}"],
-                "direct_write_queue_h2d": [f"0x{int(bases[1]):08x}"],
-                "magic_queue_d2h_and_imem": [f"0x{int(bases[2]):08x}", f"0x{int(bases[3]):08x}"],
+                "magic_queue_d2h_and_onchip": [f"0x{int(bases[1]):08x}"],
+                "direct_write_queue_h2d": [f"0x{int(bases[2]):08x}", f"0x{int(bases[3]):08x}"],
                 "infeed_queues": [f"0x{int(b):08x}" for b in bases[4:14]],
                 "outfeed_queues": [f"0x{int(b):08x}" for b in bases[14:21]],
             },

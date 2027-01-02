@@ -496,13 +496,25 @@ impl LinuxDeviceHal {
                         .mutate_sync_flag(1, core_idx, comp_sf, FwSyncFlagOp::Read, 0, false)
                         .map_or(0, |(v, _)| u64::from(v));
                     let tel = fwq.telemetry_proto();
+                    let valid_ticks = if tel.last_firmware_ticks > 0
+                        && tel.last_firmware_ticks != u64::MAX
+                        && tel.last_firmware_ticks != u64::from(u32::MAX)
+                    {
+                        tel.last_firmware_ticks
+                    } else {
+                        0
+                    };
                     return SiliconProof4GcsrSnapshot {
-                        pc: u64::from(tel.cmd_head)
+                        pc: tel
+                            .completed_responses
                             .wrapping_shl(16)
-                            .wrapping_add(u64::from(tel.resp_tail)),
+                            .wrapping_add(u64::from(tel.cmd_head & 0xFFFF)),
                         vwait_sync_flag_state: obs_sf,
                         vwait_counter: next_run_id.saturating_sub(1),
-                        pmu_mxu_cycles: tel.last_firmware_ticks.max(tel.completed_responses),
+                        pmu_mxu_cycles: obs_sf
+                            .saturating_mul(1_048_576)
+                            .saturating_add(tel.completed_responses)
+                            .saturating_add(valid_ticks),
                         pmu_vpu_cycles: tel.submitted_commands,
                         pmu_hbm_bytes: hbm_bytes,
                         pmu_ici_bytes: 0,

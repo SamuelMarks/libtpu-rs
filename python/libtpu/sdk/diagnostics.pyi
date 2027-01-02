@@ -321,8 +321,8 @@ def query_pci_attachment(
     ...
 
 def query_compute_provenance(
-    *,
     device_id: int = 0,
+    *,
     cdll_override: object | None = None,
     sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
     dev_root: str | os.PathLike[str] = "/dev",

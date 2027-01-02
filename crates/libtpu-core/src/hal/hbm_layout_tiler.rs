@@ -11,11 +11,33 @@
 
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::emulator::SimdIsaLevel;
-use crate::types::{ElementType, TpuGeneration};
+use crate::types::{ElementType, Shape, TpuGeneration};
 
 /// Byte threshold (`1 MiB`) above which `tile_host_matrix_to_hbm` and `untile_hbm_to_host_matrix`
 /// parallelize across scoped worker threads by tile-row bands.
 pub const PARALLEL_HBM_TILER_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+/// Returns `true` when `shape` qualifies for automatic [`HbmTileGeometry::Tiled8x128`] HBM tiling.
+///
+/// Matches static `2D` matrices (`rows >= 128`, `cols >= 128`, both exact multiples of `128`,
+/// `8`-/ `16`-/ `32`-bit elements) that map 1:1 into `Tiled8x128` across `v4`–`v7x`.
+///
+/// # Arguments
+///
+/// * `shape` - Candidate logical tensor [`Shape`].
+#[must_use]
+pub fn should_use_hardware_tiled_8x128_hbm(shape: &Shape) -> bool {
+    if shape.dims.len() != 2 || shape.dynamic_dims.iter().any(|&d| d) {
+        return false;
+    }
+    let rows = shape.dims.first().copied().unwrap_or(0);
+    let cols = shape.dims.get(1).copied().unwrap_or(0);
+    rows >= 128
+        && cols >= 128
+        && (rows % 128) == 0
+        && (cols % 128) == 0
+        && matches!(shape.element_type.bit_size(), 8 | 16 | 32)
+}
 
 /// Hardware 2D systolic `VMEM`/`HBM` tile geometry (`(8, 128)` vs Trillium `(16, 256)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -610,14 +632,60 @@ pub fn untile_hbm_to_host_matrix(
     let tile_bytes = sublanes * lanes * 4;
     let mut dst = vec![0_u8; rows * cols * elem_bytes];
 
-    for tr in 0..tile_rows {
-        for tc in 0..tile_cols {
-            let t_idx = tr * tile_cols + tc;
-            if let Some(src_tile) = tiled.get(t_idx * tile_bytes..(t_idx + 1) * tile_bytes) {
-                unpack_single_tile_scalar_portable(
-                    src_tile, rows, cols, elem_bytes, pack, sublanes, lanes, order, tr, tc,
-                    &mut dst,
-                );
+    if order == HostMatrixOrder::RowMajor
+        && required_bytes >= PARALLEL_HBM_TILER_THRESHOLD_BYTES
+        && tile_rows >= 4
+        && (rows % eff_tile_r) == 0
+    {
+        let host_band_bytes = eff_tile_r * cols * elem_bytes;
+        let tiled_band_bytes = tile_cols * tile_bytes;
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(2, 8);
+        let rows_per_worker = tile_rows.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (w_idx, dst_chunk) in dst
+                .chunks_mut(rows_per_worker * host_band_bytes)
+                .enumerate()
+            {
+                let start_tr = w_idx * rows_per_worker;
+                scope.spawn(move || {
+                    for (loc_idx, dst_band) in
+                        dst_chunk.chunks_exact_mut(host_band_bytes).enumerate()
+                    {
+                        let tr = start_tr + loc_idx;
+                        for tc in 0..tile_cols {
+                            let t_off = tr * tiled_band_bytes + tc * tile_bytes;
+                            if let Some(src_tile) = tiled.get(t_off..t_off + tile_bytes) {
+                                unpack_single_tile_scalar_portable(
+                                    src_tile,
+                                    eff_tile_r,
+                                    cols,
+                                    elem_bytes,
+                                    pack,
+                                    sublanes,
+                                    lanes,
+                                    HostMatrixOrder::RowMajor,
+                                    0,
+                                    tc,
+                                    dst_band,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for tr in 0..tile_rows {
+            for tc in 0..tile_cols {
+                let t_idx = tr * tile_cols + tc;
+                if let Some(src_tile) = tiled.get(t_idx * tile_bytes..(t_idx + 1) * tile_bytes) {
+                    unpack_single_tile_scalar_portable(
+                        src_tile, rows, cols, elem_bytes, pack, sublanes, lanes, order, tr, tc,
+                        &mut dst,
+                    );
+                }
             }
         }
     }

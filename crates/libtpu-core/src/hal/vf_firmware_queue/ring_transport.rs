@@ -658,49 +658,60 @@ impl VfFirmwareQueue {
     /// Executes the full chip & VF discovery handshake (`VfAttributes` × 3, `GlobalChipId`,
     /// `ContextStatus`, `SystemAttribute`, `ErrorControl`, `GetThrottle`, and `SetThrottle(100)`).
     ///
+    /// On SR-IOV VF firmware revisions where `FirmwareVfAttributesCommand` (`opcode = 19`) returns
+    /// `UNIMPLEMENTED` (`domain = 0x2, code = 0x13`, e.g. `v5e` `vlc`), falls back to the hardware
+    /// generation defaults (`32` VF host sync flags `[0..32)` and `generation.hbm_bytes_per_chip()`).
+    ///
     /// # Errors
     ///
-    /// Returns [`LibTpuError`] if any mandatory `VfAttributes` query or queue transport times out/faults.
+    /// Returns [`LibTpuError`] if the queue transport times out or reports a state-page fault.
     pub fn discover_chip_and_vf_attributes(&mut self) -> LibTpuResult<DiscoveredVfAttributes> {
         let _ = self.submit_optional_vf_query(encode_get_throttle_command())?;
         let thr_opt = self.submit_optional_vf_query(encode_set_throttle_command(100))?;
         let sys_opt = self.submit_optional_vf_query(encode_system_attribute_slice_mode())?;
-        let sf_resp = self.submit_sync(encode_vf_attributes_command(
+        let sf_opt = self.submit_optional_vf_query(encode_vf_attributes_command(
             VfAttributesQueryKind::HostSyncFlagRange,
         ))?;
-        let tot_resp = self.submit_sync(encode_vf_attributes_command(
+        let tot_opt = self.submit_optional_vf_query(encode_vf_attributes_command(
             VfAttributesQueryKind::TotalHbmSize,
         ))?;
-        let adj_resp = self.submit_sync(encode_vf_attributes_command(
+        let adj_opt = self.submit_optional_vf_query(encode_vf_attributes_command(
             VfAttributesQueryKind::AdjustedHbmSize,
         ))?;
         let gid_opt = self.submit_optional_vf_query(encode_global_chip_id_read())?;
         let ctx_opt = self.submit_optional_vf_query(encode_context_status_command())?;
         let _ = self.submit_optional_vf_query(encode_error_control_command(0xFFFF_FFFF))?;
 
-        let (sf_start, sf_count) = if (sf_resp.inline_data[0] & 0x0F) == 1
-            && read_le_u64(&sf_resp.inline_data, 8) != 0
-        {
-            (
-                read_le_u32(&sf_resp.inline_data, 8),
-                read_le_u32(&sf_resp.inline_data, 12),
-            )
-        } else {
-            (
-                read_le_u32(&sf_resp.inline_data, 0),
-                read_le_u32(&sf_resp.inline_data, 4),
-            )
-        };
-        let tot_hbm = if (tot_resp.inline_data[0] & 0x0F) == 1 && tot_resp.inline_u64_hi() != 0 {
-            tot_resp.inline_u64_hi()
-        } else {
-            tot_resp.inline_u64_lo()
-        };
-        let adj_hbm = if (adj_resp.inline_data[0] & 0x0F) == 1 && adj_resp.inline_u64_hi() != 0 {
-            adj_resp.inline_u64_hi()
-        } else {
-            adj_resp.inline_u64_lo()
-        };
+        let (sf_start, sf_count) = sf_opt.map_or((0_u32, 32_u32), |sf_resp| {
+            if (sf_resp.inline_data[0] & 0x0F) == 1
+                && read_le_u64(&sf_resp.inline_data, 8) != 0
+            {
+                (
+                    read_le_u32(&sf_resp.inline_data, 8),
+                    read_le_u32(&sf_resp.inline_data, 12),
+                )
+            } else {
+                (
+                    read_le_u32(&sf_resp.inline_data, 0),
+                    read_le_u32(&sf_resp.inline_data, 4),
+                )
+            }
+        });
+        let default_hbm = self.config.generation.hbm_bytes_per_chip();
+        let tot_hbm = tot_opt.map_or(default_hbm, |tot_resp| {
+            if (tot_resp.inline_data[0] & 0x0F) == 1 && tot_resp.inline_u64_hi() != 0 {
+                tot_resp.inline_u64_hi()
+            } else {
+                tot_resp.inline_u64_lo()
+            }
+        });
+        let adj_hbm = adj_opt.map_or(tot_hbm, |adj_resp| {
+            if (adj_resp.inline_data[0] & 0x0F) == 1 && adj_resp.inline_u64_hi() != 0 {
+                adj_resp.inline_u64_hi()
+            } else {
+                adj_resp.inline_u64_lo()
+            }
+        });
         let gid = gid_opt.map_or(0, |gid_resp| {
             if (gid_resp.inline_data[0] & 0x0F) == 1
                 && (gid_resp.inline_u64_hi() != 0 || read_le_u32(&gid_resp.inline_data, 4) == 0)

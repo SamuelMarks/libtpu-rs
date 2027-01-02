@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use super::bootloader_loader::{
     ContinuationDescriptorRequest, default_xla_user_reserved_top_smem_blocks,
-    encode_continuation_descriptor,
+    encode_continuation_descriptor, max_entry_point_bytes_for_generation,
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::chip_config::hbm_word_and_dma_granule_bytes;
 use crate::hal::physical_chip_dma::{PhysicalChipDmaSession, PhysicalChipQueueDriver};
+use crate::proto::generated_prost_schemas::tpu::tpu_chip_config_proto;
 use crate::proto::TpuChipConfigProto;
 use crate::types::{DeviceId, TpuGeneration};
 
@@ -27,6 +28,8 @@ pub struct CoreContinuationRingSpec {
     pub last_program_fingerprint: Option<u64>,
     /// Monotonic `30`-bit `run_id` counter on this core (`1..0x3FFF_FFFF`).
     pub next_run_id: u64,
+    /// Cumulative `QueuedHostCommandDispatcher` prologue entries (`1` per launch when `PROGRAM_SHARED_REGISTRY_OFFSET == 0`) emitted on this core.
+    pub host_cmd_entries_emitted: u32,
 }
 
 /// Extracted `TpuChipConfigProto::ContinuationQueue` metadata for one core family (`TensorCore` or `SparseCore`).
@@ -44,6 +47,8 @@ pub struct QueueFamilySpec {
     pub producer_sync_flag_base: u16,
     /// Number of rotating producer `SyncFlag`s (`1` on `v4`–`v6e`, `32` on `v7x`).
     pub producer_sync_flag_count: u16,
+    /// `HostCommand::Queue::consumer_sync_flag_word_offset` (`504` on `v4`, `502` on `v5e`–`v6e`, `4086` on `v7x`).
+    pub host_cmd_consumer_sync_flag: u16,
     /// Per-core circular HBM rings.
     pub per_core_rings: Vec<CoreContinuationRingSpec>,
 }
@@ -97,6 +102,27 @@ impl ContinuationQueueEngine {
     ) -> LibTpuResult<Self> {
         let (hbm_bytes_per_word, dma_granule_bytes) = hbm_word_and_dma_granule_bytes(generation);
         let hbm_word_usize = usize::try_from(hbm_bytes_per_word).unwrap_or(512);
+        let default_tc_hc_sf: u16 = match generation {
+            TpuGeneration::V4 | TpuGeneration::V4Lite => 504,
+            TpuGeneration::V7x => 4086,
+            TpuGeneration::V2
+            | TpuGeneration::V3
+            | TpuGeneration::V5e
+            | TpuGeneration::V5p
+            | TpuGeneration::V6e => 502,
+        };
+        let tc_host_cmd_sf = chip_cfg
+            .host_commands
+            .iter()
+            .find(|hc| hc.core_type == 1)
+            .and_then(|hc| match &hc.subtype {
+                Some(tpu_chip_config_proto::host_command::Subtype::Queue(q)) => {
+                    u16::try_from(q.consumer_sync_flag_word_offset.max(0)).ok()
+                }
+                _ => None,
+            })
+            .filter(|&sf| sf > 0)
+            .unwrap_or(default_tc_hc_sf);
         let mut tc_q = None;
         let mut sc_q = None;
         for cq in &chip_cfg.continuation_queues {
@@ -116,6 +142,7 @@ impl ContinuationQueueEngine {
                         write_cursor_bytes: 0,
                         last_program_fingerprint: None,
                         next_run_id: 1,
+                        host_cmd_entries_emitted: 0,
                     });
                 }
             }
@@ -140,6 +167,7 @@ impl ContinuationQueueEngine {
                 .unwrap_or(507),
                 producer_sync_flag_count: u16::try_from(cq.producer_sync_flag_count.max(1))
                     .unwrap_or(1),
+                host_cmd_consumer_sync_flag: tc_host_cmd_sf,
                 per_core_rings: rings,
             };
             if cq.core_type == 1 && tc_q.is_none() {
@@ -224,7 +252,7 @@ impl ContinuationQueueEngine {
             0,
             0,
             u32::from(core_index),
-            (run_id & 0xFFFF_FFFF) as u32,
+            0,
             root_out_word,
             cmem_word_opt,
             0,
@@ -232,6 +260,7 @@ impl ContinuationQueueEngine {
         let encoded = encode_continuation_descriptor(&ContinuationDescriptorRequest {
             program_imem_hbm_addr,
             program_imem_bytes,
+            max_entry_point_bytes: max_entry_point_bytes_for_generation(self.generation),
             cmem_hbm_addr,
             hbm_stack_addr,
             parameter_hbm_addrs,
@@ -292,6 +321,8 @@ impl ContinuationQueueEngine {
             expected_low30,
             timeout,
         )?;
+        let hc_sf = self.tensor_core_queue.host_cmd_consumer_sync_flag;
+        let mut advance_hc_to = None;
         if let Some(ring_after) = self
             .tensor_core_queue
             .per_core_rings
@@ -299,6 +330,20 @@ impl ContinuationQueueEngine {
         {
             ring_after.last_program_fingerprint = Some(program_fingerprint);
             ring_after.next_run_id = if run_id >= 0x3FFF_FFFE { 1 } else { run_id + 1 };
+            ring_after.host_cmd_entries_emitted =
+                ring_after.host_cmd_entries_emitted.wrapping_add(1);
+            if ring_after.host_cmd_entries_emitted.trailing_zeros() >= 6 {
+                advance_hc_to = Some(ring_after.host_cmd_entries_emitted & 0x3FF);
+            }
+        }
+        if let Some(new_hc_head) = advance_hc_to {
+            Self::update_host_cmd_consumer_sync_flag(
+                dma_session,
+                sflag_core_id,
+                core_index,
+                hc_sf,
+                new_hc_head,
+            );
         }
         Ok(ContinuationDispatchReceipt {
             run_id,
@@ -364,7 +409,7 @@ impl ContinuationQueueEngine {
                 0,
                 0,
                 u32::from(core_u8),
-                (run_id & 0xFFFF_FFFF) as u32,
+                0,
                 root_out_word,
                 cmem_word_opt,
                 0,
@@ -372,6 +417,7 @@ impl ContinuationQueueEngine {
             let encoded = encode_continuation_descriptor(&ContinuationDescriptorRequest {
                 program_imem_hbm_addr,
                 program_imem_bytes,
+                max_entry_point_bytes: max_entry_point_bytes_for_generation(self.generation),
                 cmem_hbm_addr,
                 hbm_stack_addr: hbm_stack_base_addr
                     .saturating_add(u64::from(core_u8) * stack_stride_bytes),
@@ -437,6 +483,8 @@ impl ContinuationQueueEngine {
                 expected_low30,
                 timeout,
             )?;
+            let hc_sf = self.tensor_core_queue.host_cmd_consumer_sync_flag;
+            let mut advance_hc_to = None;
             if let Some(ring_after) = self
                 .tensor_core_queue
                 .per_core_rings
@@ -444,6 +492,20 @@ impl ContinuationQueueEngine {
             {
                 ring_after.last_program_fingerprint = Some(program_fingerprint);
                 ring_after.next_run_id = if run_id >= 0x3FFF_FFFE { 1 } else { run_id + 1 };
+                ring_after.host_cmd_entries_emitted =
+                    ring_after.host_cmd_entries_emitted.wrapping_add(2);
+                if ring_after.host_cmd_entries_emitted.trailing_zeros() >= 8 {
+                    advance_hc_to = Some(ring_after.host_cmd_entries_emitted & 0x3FF);
+                }
+            }
+            if let Some(new_hc_head) = advance_hc_to {
+                Self::update_host_cmd_consumer_sync_flag(
+                    dma_session,
+                    sflag_core_id,
+                    core_u8,
+                    hc_sf,
+                    new_hc_head,
+                );
             }
             if idx == 0 {
                 primary_receipt = ContinuationDispatchReceipt {
@@ -476,6 +538,7 @@ impl ContinuationQueueEngine {
             let observed =
                 Self::read_completion_sync_flag(dma_session, sflag_core_id, core_index, comp_sf)?;
             if (observed & 0x4000_0000) != 0 {
+                let hw_diag = Self::capture_and_halt_wedged_core(dma_session, core_index);
                 return Err(LibTpuError::continuation_queue_dispatch_error(
                     device_id.0,
                     core_index,
@@ -484,7 +547,7 @@ impl ContinuationQueueEngine {
                     u64::from(expected_low30),
                     u64::from(observed),
                     format!(
-                        "Hardware continuation trap bit (0x40000000) asserted in completion SyncFlag ({observed:#010x})"
+                        "Hardware continuation trap bit (0x40000000) asserted in completion SyncFlag ({observed:#010x}); {hw_diag}"
                     ),
                 ));
             }
@@ -493,6 +556,7 @@ impl ContinuationQueueEngine {
                 return Ok(observed);
             }
             if Instant::now() >= deadline {
+                let hw_diag = Self::capture_and_halt_wedged_core(dma_session, core_index);
                 return Err(LibTpuError::continuation_queue_dispatch_error(
                     device_id.0,
                     core_index,
@@ -501,16 +565,88 @@ impl ContinuationQueueEngine {
                     u64::from(expected_low30),
                     u64::from(observed),
                     format!(
-                        "Timed out after {} ms waiting for completion SyncFlag {comp_sf} >= {expected_low30} (observed {obs_count})",
+                        "Timed out after {} ms waiting for completion SyncFlag {comp_sf} >= {expected_low30} (observed {obs_count}); {hw_diag}",
                         timeout.as_millis()
                     ),
                 ));
             }
             spins = spins.saturating_add(1);
-            if spins < 64 {
+            if spins < 8 {
                 std::hint::spin_loop();
-            } else {
+            } else if spins < 24 {
                 std::thread::sleep(Duration::from_micros(10));
+            } else if spins < 64 {
+                std::thread::sleep(Duration::from_micros(50));
+            } else {
+                std::thread::sleep(Duration::from_micros(250));
+            }
+        }
+    }
+
+    /// Advances `HostCommand::Queue::consumer_sync_flag_word_offset` (`502` / `504` / `4086`)
+    /// matching `QueuedHostCommandDispatcher::UpdateConsumerHead` (`0x11a20090`) so
+    /// `ContinuationEnvelope` `DELAY_UNTIL_NOT_EQUAL` (`PC = 284`) never fills the `1,024`-entry ring.
+    fn update_host_cmd_consumer_sync_flag(
+        dma_session: &mut PhysicalChipDmaSession,
+        sflag_core_id: u8,
+        core_index: u8,
+        word_offset: u16,
+        new_consumer_head: u32,
+    ) {
+        use crate::hal::vf_firmware_queue::FwSyncFlagOp;
+        match &mut dma_session.driver {
+            PhysicalChipQueueDriver::Vf(fwq) => {
+                let _ = fwq.mutate_sync_flag(
+                    sflag_core_id,
+                    core_index,
+                    word_offset,
+                    FwSyncFlagOp::Write,
+                    new_consumer_head,
+                    false,
+                );
+            }
+            PhysicalChipQueueDriver::PxcUhi(pxc) => {
+                let _ = pxc.write_uhi_sync_flag(
+                    u32::from(word_offset),
+                    new_consumer_head,
+                    false,
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Captures live sequencer `RunStatus` diagnostics on timeout/trap and halts the wedged core cleanly.
+    fn capture_and_halt_wedged_core(
+        dma_session: &mut PhysicalChipDmaSession,
+        core_index: u8,
+    ) -> String {
+        use crate::hal::vf_firmware_queue::FwRunControlAction;
+        use crate::types::DeepseaFwCoreType;
+        match &mut dma_session.driver {
+            PhysicalChipQueueDriver::Vf(fwq) => {
+                let core = if core_index == 1 {
+                    DeepseaFwCoreType::TensorCore1
+                } else {
+                    DeepseaFwCoreType::TensorCore0
+                };
+                let status_diag = match fwq.query_core_run_status_with_raw(core) {
+                    Ok((running, raw_lo)) => {
+                        format!("tc{core_index}_running={running}, raw_run_status={raw_lo:#018x}")
+                    }
+                    Err(err) => format!("tc{core_index}_run_status_err={err}"),
+                };
+                let _ = fwq.control_core(core, FwRunControlAction::Halt, true, 0);
+                status_diag
+            }
+            PhysicalChipQueueDriver::PxcUhi(pxc) => {
+                let core = if core_index == 1 {
+                    crate::hal::pxc_uhi_driver::PxcCoreId::TensorCore1
+                } else {
+                    crate::hal::pxc_uhi_driver::PxcCoreId::TensorCore0
+                };
+                let (run_st, pc) = pxc.query_and_halt_core(core);
+                format!("pxc_tc{core_index}_run_status={run_st:#x}, pc={pc:#x}")
             }
         }
     }

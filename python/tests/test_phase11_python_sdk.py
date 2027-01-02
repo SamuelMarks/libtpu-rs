@@ -919,23 +919,29 @@ def test_query_execution_backend_provenance_all_branches(
         sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=True
     )
     assert rep_reg["backend"] == "VirtualEmulator"
-    # Accepted when require_char_device=False
+    # Accepted when require_char_device=False -> auto-activates physical silicon!
     rep_phys = sdk_diag.query_execution_backend(
         sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
     )
     assert rep_phys["backend"] == "PhysicalTpuSilicon"
     assert rep_phys["pci_attachment"] == "LinuxVfioPci"
-    assert rep_phys["compute_provenance"] == "HostCpuSimdRuntime"
+    assert rep_phys["compute_provenance"] == "PhysicalAsicTensorCore"
     assert rep_phys["is_physical_silicon"] is True
     assert rep_phys["pci_devices_detected"] == 2
 
-    # Gasket `/dev/accel0`, `--xla_tpu_hw_dispatch=true`, `pci_attached_cpu`, & external proxy
+    # Gasket `/dev/accel0`, `--xla_tpu_hw_dispatch=false`, `pci_attached_cpu`, & external proxy
     (dev_dir / "accel0").write_bytes(b"")
     rep_gasket = sdk_diag.query_execution_backend(
         sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
     )
     assert rep_gasket["pci_attachment"] == "LinuxGasketAccel"
-    assert rep_gasket["compute_provenance"] == "HostCpuSimdRuntime"
+    assert rep_gasket["compute_provenance"] == "PhysicalAsicTensorCore"
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_tpu_hw_dispatch=false")
+    rep_hw_off = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+    )
+    assert rep_hw_off["compute_provenance"] == "HostCpuSimdRuntime"
 
     monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_driver_mode=pci_attached_cpu")
     rep_pci_cpu = sdk_diag.query_execution_backend(

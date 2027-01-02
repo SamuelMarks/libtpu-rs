@@ -2307,6 +2307,8 @@ def run_worker_pass(
     owned_during = read_accel_ownership(sysfs_accel_glob)
 
     is_official = label.startswith("og")
+    if not is_official:
+        sys.path.append(str(Path(__file__).resolve().parents[1] / "python"))
     outcomes: dict[str, WorkloadOutcome] = {}
     for spec in specs:
         outcomes[spec["name"]] = execute_workload_spec(

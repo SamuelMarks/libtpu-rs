@@ -802,7 +802,9 @@ impl PjrtCoreLoadedExecutable {
             out_buckets.push(bucket);
         }
 
-        let memo_1dev_key = if self.pure_small_1dev_eligible {
+        let is_phys_asic = self.hal.compute_execution_provenance(device_id)
+            == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore;
+        let memo_1dev_key = if !is_phys_asic && self.pure_small_1dev_eligible {
             Self::build_1dev_pure_lineage_key(prog.parameter_shapes.len(), inputs, &out_to_donor)
         } else {
             None
@@ -819,9 +821,32 @@ impl PjrtCoreLoadedExecutable {
             return Ok(hit);
         }
 
-        let cached_outputs = self
-            .hal
-            .execute_program_with_cached_outputs(device_id, prog, &in_addrs, &out_addrs, 98_304)?;
+        let cached_outputs = match self.hal.execute_program_with_cached_outputs(
+            device_id,
+            prog,
+            &in_addrs,
+            &out_addrs,
+            98_304,
+        ) {
+            Ok(outputs) => outputs,
+            Err(LibTpuError::DeepseaHardwareIsaEncodeError(detail)) => {
+                if self.hal.execution_target_mode()
+                    == crate::config::TpuExecutionTargetMode::PhysicalSiliconStrict
+                {
+                    return Err(LibTpuError::DeepseaHardwareIsaEncodeError(detail));
+                }
+                return self.execute_auto_mode_host_offloaded_fallback(
+                    device_id,
+                    memory_id,
+                    inputs,
+                    &out_to_donor,
+                    &out_addrs,
+                    &out_buckets,
+                    is_phys_asic,
+                );
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut out_buffers: PjrtCoreOutputVec =
             smallvec::SmallVec::with_capacity(prog.output_shapes.len());
@@ -837,7 +862,7 @@ impl PjrtCoreLoadedExecutable {
                     donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx);
                 let _ = claimed?;
             }
-            let out_buf = PjrtCoreBuffer::new(
+            let mut out_buf = PjrtCoreBuffer::new(
                 device_id,
                 memory_id,
                 out_shape.clone(),
@@ -847,9 +872,22 @@ impl PjrtCoreLoadedExecutable {
             out_buf
                 .ephemeral_hbm_bucket
                 .store(bucket.unwrap_or(NO_EPHEMERAL_HBM_BUCKET), Ordering::Release);
-            if let Some(Some(host_bytes)) = cached_outputs
-                .as_ref()
-                .and_then(|list| list.get(out_idx).map(Option::as_deref))
+            if is_phys_asic && crate::hal::should_use_hardware_tiled_8x128_hbm(out_shape) {
+                let rows = usize::try_from(out_shape.dims.first().copied().unwrap_or(0))
+                    .unwrap_or(0);
+                let cols = usize::try_from(out_shape.dims.get(1).copied().unwrap_or(0))
+                    .unwrap_or(0);
+                out_buf.hbm_tiled_layout = Some((
+                    crate::hal::HbmTileGeometry::Tiled8x128,
+                    rows,
+                    cols,
+                    crate::hal::HostMatrixOrder::RowMajor,
+                    out_shape.unpadded_byte_size().0,
+                ));
+            } else if !is_phys_asic
+                && let Some(Some(host_bytes)) = cached_outputs
+                    .as_ref()
+                    .and_then(|list| list.get(out_idx).map(Option::as_deref))
             {
                 out_buf.cache_inline_small_bytes(host_bytes);
             }
@@ -857,6 +895,103 @@ impl PjrtCoreLoadedExecutable {
         }
         if let Some(key) = memo_1dev_key {
             self.store_pure_small_1dev_cache(device_id, memory_id, key, &out_buffers);
+        }
+        Ok(out_buffers)
+    }
+
+    /// Executes an honest host-offloaded call frame (`TpuCoreVmState`, updating global host VM/GEMM
+    /// counters) and stages all output buffers back into physical HBM (in `(8, 128)` `Tiled8x128`
+    /// format when applicable) when `--tpu_driver_mode=auto` encounters an op without direct silicon
+    /// VLIW lowering.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `memory_id` - Requested output [`MemorySpaceId`].
+    /// * `inputs` - Input [`PjrtCoreBuffer`] references.
+    /// * `out_to_donor` - Resolved buffer donation plan.
+    /// * `out_addrs` - Pre-allocated output [`DeviceAddress`] slots.
+    /// * `out_buckets` - Ephemeral HBM bucket tags corresponding to `out_addrs`.
+    /// * `is_phys_asic` - Whether `device_id` is backed by physical TPU HBM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if input D2H readback, donation claim, tiling, or output H2D write fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_auto_mode_host_offloaded_fallback(
+        &self,
+        device_id: DeviceId,
+        memory_id: MemorySpaceId,
+        inputs: &[&PjrtCoreBuffer],
+        out_to_donor: &[DonatedOutputEntry<'_>],
+        out_addrs: &[DeviceAddress],
+        out_buckets: &[Option<u8>],
+        is_phys_asic: bool,
+    ) -> LibTpuResult<PjrtCoreOutputVec> {
+        let prog = &self.executable.program;
+        let mut host_inputs = Vec::with_capacity(inputs.len());
+        for &buf in inputs {
+            host_inputs.push(buf.to_host_bytes()?);
+        }
+        let mut vm = crate::hal::TpuCoreVmState::new();
+        let raw_outputs = vm.execute_compiled_program(prog, host_inputs, prog.output_shapes.len());
+        let mut out_buffers: PjrtCoreOutputVec =
+            smallvec::SmallVec::with_capacity(prog.output_shapes.len());
+        for (out_idx, ((out_shape, &addr), &bucket)) in prog
+            .output_shapes
+            .iter()
+            .zip(out_addrs.iter())
+            .zip(out_buckets.iter())
+            .enumerate()
+        {
+            if let Some((donor_p_idx, donor_buf)) = out_to_donor.get(out_idx).copied().flatten() {
+                let _ = donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx)?;
+            }
+            let unpadded = out_shape.unpadded_byte_size().0;
+            let mut clipped = raw_outputs.get(out_idx).cloned().unwrap_or_default();
+            clipped.resize(unpadded, 0);
+            let mut out_buf = PjrtCoreBuffer::new(
+                device_id,
+                memory_id,
+                out_shape.clone(),
+                addr,
+                Arc::clone(&self.hal),
+            );
+            out_buf
+                .ephemeral_hbm_bucket
+                .store(bucket.unwrap_or(NO_EPHEMERAL_HBM_BUCKET), Ordering::Release);
+            if !clipped.is_empty() {
+                if is_phys_asic && crate::hal::should_use_hardware_tiled_8x128_hbm(out_shape) {
+                    let rows = usize::try_from(out_shape.dims.first().copied().unwrap_or(0))
+                        .unwrap_or(0);
+                    let cols = usize::try_from(out_shape.dims.get(1).copied().unwrap_or(0))
+                        .unwrap_or(0);
+                    let tiled = crate::hal::tile_host_matrix_to_hbm(
+                        &clipped,
+                        rows,
+                        cols,
+                        out_shape.element_type,
+                        crate::hal::HostMatrixOrder::RowMajor,
+                        crate::hal::HbmTileGeometry::Tiled8x128,
+                        None,
+                    )?;
+                    let tiled_len = tiled.len();
+                    self.hal.write_device_memory(device_id, addr, &tiled)?;
+                    out_buf.hbm_tiled_layout = Some((
+                        crate::hal::HbmTileGeometry::Tiled8x128,
+                        rows,
+                        cols,
+                        crate::hal::HostMatrixOrder::RowMajor,
+                        tiled_len,
+                    ));
+                } else {
+                    self.hal.write_device_memory(device_id, addr, &clipped)?;
+                    if !is_phys_asic {
+                        out_buf.cache_inline_small_bytes(&clipped);
+                    }
+                }
+            }
+            out_buffers.push(out_buf);
         }
         Ok(out_buffers)
     }
@@ -1031,16 +1166,44 @@ impl PjrtCoreLoadedExecutable {
             let unpadded = out_shape.unpadded_byte_size().0;
             let mut clipped = raw_bytes.clone();
             clipped.resize(unpadded, 0);
-            if !clipped.is_empty() {
-                self.hal.write_device_memory(device_id, addr, &clipped)?;
-            }
-            out_buffers.push(PjrtCoreBuffer::new(
+            let is_phys_asic = self.hal.compute_execution_provenance(device_id)
+                == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore;
+            let mut out_buf = PjrtCoreBuffer::new(
                 device_id,
                 memory_id,
                 out_shape.clone(),
                 addr,
                 Arc::clone(&self.hal),
-            ));
+            );
+            if !clipped.is_empty() {
+                if is_phys_asic && crate::hal::should_use_hardware_tiled_8x128_hbm(out_shape) {
+                    let rows = usize::try_from(out_shape.dims.first().copied().unwrap_or(0))
+                        .unwrap_or(0);
+                    let cols = usize::try_from(out_shape.dims.get(1).copied().unwrap_or(0))
+                        .unwrap_or(0);
+                    let tiled = crate::hal::tile_host_matrix_to_hbm(
+                        &clipped,
+                        rows,
+                        cols,
+                        out_shape.element_type,
+                        crate::hal::HostMatrixOrder::RowMajor,
+                        crate::hal::HbmTileGeometry::Tiled8x128,
+                        None,
+                    )?;
+                    let tiled_len = tiled.len();
+                    self.hal.write_device_memory(device_id, addr, &tiled)?;
+                    out_buf.hbm_tiled_layout = Some((
+                        crate::hal::HbmTileGeometry::Tiled8x128,
+                        rows,
+                        cols,
+                        crate::hal::HostMatrixOrder::RowMajor,
+                        tiled_len,
+                    ));
+                } else {
+                    self.hal.write_device_memory(device_id, addr, &clipped)?;
+                }
+            }
+            out_buffers.push(out_buf);
         }
         Ok(out_buffers)
     }

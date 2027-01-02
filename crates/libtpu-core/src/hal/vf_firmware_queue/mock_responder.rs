@@ -73,6 +73,8 @@ struct MockVfFirmwareState {
     open_fault_status: Option<u32>,
     /// Fault injection: force next submitted command to return `(status_domain, status_code)`.
     next_command_error: Option<(u16, u16)>,
+    /// Fault injection: reject every command matching `(raw_opcode, (status_domain, status_code))`.
+    rejected_opcode_rule: Option<(u16, (u16, u16))>,
     /// Strongly-typed fault-injection bitmask ([`MockVfFaultFlags`]).
     fault_flags: MockVfFaultFlags,
 }
@@ -126,6 +128,7 @@ impl MockVfFirmwareQueueResponder {
                 fw_resp_tail: 0,
                 open_fault_status: None,
                 next_command_error: None,
+                rejected_opcode_rule: None,
                 fault_flags: MockVfFaultFlags::empty(),
             }),
         })
@@ -172,6 +175,16 @@ impl MockVfFirmwareQueueResponder {
     /// * `err` - Optional `(status_domain, status_code)` error tuple.
     pub fn set_next_command_error(&self, err: Option<(u16, u16)>) {
         self.state.lock().next_command_error = err;
+    }
+
+    /// Configures persistent rejection of a specific `raw_opcode` with `(status_domain, status_code)`
+    /// (e.g. `(19, (2, 19))` simulating `v5e` `vlc` `UNIMPLEMENTED` on `FirmwareVfAttributesCommand`).
+    ///
+    /// # Arguments
+    ///
+    /// * `rule` - Optional `(raw_opcode, (status_domain, status_code))` rule.
+    pub fn set_rejected_opcode_rule(&self, rule: Option<(u16, (u16, u16))>) {
+        self.state.lock().rejected_opcode_rule = rule;
     }
 
     /// Injects `FW_STATE_PAGE_FAULT_BIT` (`0x02`) into `state_page.status_flags` on the next doorbell.
@@ -266,6 +279,26 @@ impl MockVfFirmwareQueueResponder {
     #[must_use]
     pub fn read_hbm_bytes(&self, hbm_offset: u64, len: usize) -> Vec<u8> {
         self.state.lock().hbm.read_bytes(hbm_offset, len)
+    }
+
+    /// Reads a `32`-bit `SMEM` word from simulated `(hw_core_type, hw_core_idx)` (`(1, 0)` = `TensorCore0`).
+    ///
+    /// # Arguments
+    ///
+    /// * `hw_core_type` - Hardware core family (`1 = TensorCore`, `2 = SparseCore`).
+    /// * `hw_core_idx` - Zero-based core index within `hw_core_type`.
+    /// * `word_offset` - `32`-bit `SMEM` word offset (`0..262_144`).
+    #[must_use]
+    pub fn read_core_smem_word(&self, hw_core_type: u8, hw_core_idx: u8, word_offset: u32) -> u32 {
+        self.state
+            .lock()
+            .core_smem
+            .get(&(hw_core_type, hw_core_idx))
+            .and_then(|sm| {
+                let raw = sm.read_bytes(u64::from(word_offset) * 4, 4);
+                <[u8; 4]>::try_from(raw.as_slice()).ok()
+            })
+            .map_or(0, u32::from_le_bytes)
     }
 
     /// Reads the current `(counter, done)` tuple of a simulated `SyncFlag`.
@@ -457,6 +490,13 @@ impl MockVfFirmwareQueueResponder {
             st.fw_ticks = st.fw_ticks.saturating_add(125);
             let mut inline_data = [0_u8; 16];
             let (mut dom, mut code) = st.next_command_error.take().unwrap_or((0, 0));
+            if dom == 0
+                && code == 0
+                && let Some((rej_op, rej_err)) = st.rejected_opcode_rule
+                && cmd.raw_opcode() == rej_op
+            {
+                (dom, code) = rej_err;
+            }
 
             if dom == 0 && code == 0 {
                 match cmd.opcode() {
@@ -741,7 +781,7 @@ impl MockVfFirmwareQueueResponder {
 impl SiliconMmioTransport for MockVfFirmwareQueueResponder {
     fn bar_aperture_size(&self, bar_index: u8) -> Option<ByteSize> {
         match bar_index {
-            0 => Some(ByteSize(4 * 1024 * 1024 * 1024)),
+            0 => Some(ByteSize(usize::try_from(4_u64 << 30).unwrap_or(usize::MAX))),
             4 => Some(ByteSize(16 * 1024 * 1024)),
             _ => None,
         }

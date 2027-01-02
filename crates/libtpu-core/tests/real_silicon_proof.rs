@@ -30,6 +30,15 @@ mod real_silicon_proof_integration {
     /// Serializes exclusive `/dev/vfio/*` and `/dev/accel*` hardware tests within the test binary.
     static LIVE_HW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Scope guard ensuring `TpuHal::release_hardware_resources` runs on every exit path.
+    struct HalReleaseGuard(std::sync::Arc<dyn libtpu_core::hal::TpuHal>);
+
+    impl Drop for HalReleaseGuard {
+        fn drop(&mut self) {
+            self.0.release_hardware_resources();
+        }
+    }
+
     use libtpu_core::compiler::CompiledProgram;
     use libtpu_core::config::{ExecutionBackendProvenance, TpuExecutionTargetMode, TpuInitConfig};
     use libtpu_core::error::{LibTpuError, LibTpuResult};
@@ -333,6 +342,7 @@ mod real_silicon_proof_integration {
         let proc_status = Path::new("/proc/self/status");
 
         let strict_hal = try_create_default_hal(&cfg)?;
+        let _hal_release = HalReleaseGuard(std::sync::Arc::clone(&strict_hal));
         let pci_att = strict_hal.pci_device_attachment();
         let comp_prov = strict_hal.compute_execution_provenance(DeviceId(0));
         if comp_prov != ComputeExecutionProvenance::PhysicalAsicTensorCore {
@@ -414,16 +424,19 @@ mod real_silicon_proof_integration {
             .copied()
             .ok_or(LibTpuError::DeviceNotFound { device_id: 0 })?;
 
+        // First fresh-input execution stages the compiled IMEM in physical HBM (`TpuProgramCache`)
+        // and computes `out_a`; second fresh-input execution (`inputs_b -> out_b`, `1.125 GiB`
+        // distinct HBM inputs with `OutputMemoizationPolicy::Disabled`) measures pure warm physical
+        // `TensorCore` / `MXU` throughput and host-CPU `rusage` without host compiler overhead.
+        strict_hal.execute_program(DeviceId(0), &program, &inputs_a, &[out_a])?;
+
         let cpu_ns_before = RealSiliconProofSuite::sample_process_cpu_time_ns();
         let t_wall0 = Instant::now();
-        strict_hal.execute_program(DeviceId(0), &program, &inputs_a, &[out_a])?;
+        strict_hal.execute_program(DeviceId(0), &program, &inputs_b, &[out_b])?;
         let wall_ns = u64::try_from(t_wall0.elapsed().as_nanos())
             .unwrap_or(1)
             .max(1);
         let cpu_ns_after = RealSiliconProofSuite::sample_process_cpu_time_ns();
-
-        // Second fresh-input execution to prove non-memoized distinct outputs
-        strict_hal.execute_program(DeviceId(0), &program, &inputs_b, &[out_b])?;
         let mut head_a = [0_u8; 64];
         let mut head_b = [0_u8; 64];
         strict_hal.read_device_memory(DeviceId(0), out_a, &mut head_a)?;
@@ -548,6 +561,7 @@ mod real_silicon_proof_integration {
             "--tpu_driver_mode=hardware --xla_tpu_disable_dead_output_elision=true --xla_tpu_enable_pure_output_memoization=false",
         )?;
         let strict_hal = try_create_default_hal(&cfg)?;
+        let _hal_release = HalReleaseGuard(std::sync::Arc::clone(&strict_hal));
         assert_eq!(
             strict_hal.compute_execution_provenance(DeviceId(0)),
             ComputeExecutionProvenance::PhysicalAsicTensorCore
@@ -769,6 +783,286 @@ module @canary2_vec {
                     (got - expected).abs() == 0.0,
                     "Canary 3 matmul_{dim}x{dim}_bf16 mismatch at elem {i}: expected {expected}, got {got}"
                 );
+            }
+            for addr in [da, db, dc] {
+                let _ = strict_hal.deallocate_device_memory(DeviceId(0), addr);
+            }
+        }
+
+        // Canary 3b: Non-uniform pseudo-random `256x256` `BF16 -> F32` tiled (`Tiled8x128`) matmul!
+        {
+            use libtpu_core::hal::{
+                HbmTileGeometry, HostMatrixOrder, tile_host_matrix_to_hbm,
+                untile_hbm_to_host_matrix,
+            };
+            use libtpu_core::types::ElementType;
+
+            let dim = 256_usize;
+            let mm_mlir = "\
+module @canary3_random_mm_256 {
+  func.func public @main(%a: tensor<256x256xbf16>, %b: tensor<256x256xbf16>) -> tensor<256x256xf32> {
+    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<256x256xbf16>, tensor<256x256xbf16>) -> tensor<256x256xf32>
+    return %0 : tensor<256x256xf32>
+  }
+}";
+            let p_mm = CompiledProgram::compile("mlir", mm_mlir.as_bytes(), &[])?;
+            let mut a_f64 = vec![0.0_f64; dim * dim];
+            let mut b_f64 = vec![0.0_f64; dim * dim];
+            let mut a_row_bf16 = Vec::with_capacity(dim * dim * 2);
+            let mut b_row_bf16 = Vec::with_capacity(dim * dim * 2);
+            for r in 0..dim {
+                for c in 0..dim {
+                    let h_a = i32::try_from(
+                        (r.wrapping_mul(131).wrapping_add(c.wrapping_mul(17))) & 63,
+                    )
+                    .unwrap_or(0)
+                        - 32;
+                    let h_b = i32::try_from(
+                        (r.wrapping_mul(73).wrapping_add(c.wrapping_mul(251))) & 63,
+                    )
+                    .unwrap_or(0)
+                        - 32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let fa = (h_a as f32) * 0.0625_f32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let fb = (h_b as f32) * 0.0625_f32;
+                    let bits_a = u16::try_from(fa.to_bits() >> 16).unwrap_or(0);
+                    let bits_b = u16::try_from(fb.to_bits() >> 16).unwrap_or(0);
+                    a_row_bf16.extend_from_slice(&bits_a.to_le_bytes());
+                    b_row_bf16.extend_from_slice(&bits_b.to_le_bytes());
+                    if let Some(slot_a) = a_f64.get_mut(r * dim + c) {
+                        *slot_a = f64::from(f32::from_bits(u32::from(bits_a) << 16));
+                    }
+                    if let Some(slot_b) = b_f64.get_mut(r * dim + c) {
+                        *slot_b = f64::from(f32::from_bits(u32::from(bits_b) << 16));
+                    }
+                }
+            }
+            let a_tiled = tile_host_matrix_to_hbm(
+                &a_row_bf16,
+                dim,
+                dim,
+                ElementType::Bf16,
+                HostMatrixOrder::RowMajor,
+                HbmTileGeometry::Tiled8x128,
+                None,
+            )?;
+            let b_tiled = tile_host_matrix_to_hbm(
+                &b_row_bf16,
+                dim,
+                dim,
+                ElementType::Bf16,
+                HostMatrixOrder::RowMajor,
+                HbmTileGeometry::Tiled8x128,
+                None,
+            )?;
+            let out_sz = dim * dim * 4;
+            let da = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(a_tiled.len()),
+            )?;
+            let db = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(b_tiled.len()),
+            )?;
+            let dc = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(out_sz),
+            )?;
+            strict_hal.write_device_memory(DeviceId(0), da, &a_tiled)?;
+            strict_hal.write_device_memory(DeviceId(0), db, &b_tiled)?;
+            strict_hal.write_device_memory(DeviceId(0), dc, &vec![0_u8; out_sz])?;
+            strict_hal.execute_program(DeviceId(0), &p_mm, &[da, db], &[dc])?;
+            let mut c_tiled = vec![0_u8; out_sz];
+            strict_hal.read_device_memory(DeviceId(0), dc, &mut c_tiled)?;
+            let c_row_bytes = untile_hbm_to_host_matrix(
+                &c_tiled,
+                dim,
+                dim,
+                ElementType::F32,
+                HostMatrixOrder::RowMajor,
+                HbmTileGeometry::Tiled8x128,
+            )?;
+            let mut max_diff = 0.0_f64;
+            for r in 0..dim {
+                for c in 0..dim {
+                    let mut ref_acc = 0.0_f64;
+                    for k in 0..dim {
+                        let av = a_f64.get(r * dim + k).copied().unwrap_or(0.0);
+                        let bv = b_f64.get(k * dim + c).copied().unwrap_or(0.0);
+                        ref_acc = f64::mul_add(av, bv, ref_acc);
+                    }
+                    let byte_off = (r * dim + c) * 4;
+                    let mut arr = [0_u8; 4];
+                    if let Some(sub) = c_row_bytes.get(byte_off..byte_off + 4) {
+                        arr.copy_from_slice(sub);
+                    }
+                    let got = f64::from(f32::from_le_bytes(arr));
+                    let diff = (got - ref_acc).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                    assert!(
+                        diff <= 1.0e-2,
+                        "Canary 3b non-uniform 256x256 BF16->F32 mismatch at ({r},{c}): expected {ref_acc}, got {got} (|diff|={diff})"
+                    );
+                }
+            }
+            assert!(max_diff <= 1.0e-2);
+            for addr in [da, db, dc] {
+                let _ = strict_hal.deallocate_device_memory(DeviceId(0), addr);
+            }
+        }
+
+        // Canary 3c: Non-uniform pseudo-random `512x512` (`BF16 -> F32`) & `1024x1024` (`BF16 -> BF16`)
+        // macro-tiled (`qualifies_for_macro_tiled_bf16`) systolic verification!
+        for (dim, pack_bf16) in [(512_usize, false), (1024_usize, true)] {
+            use libtpu_core::hal::{
+                HbmTileGeometry, HostMatrixOrder, tile_host_matrix_to_hbm,
+                untile_hbm_to_host_matrix,
+            };
+            use libtpu_core::types::ElementType;
+
+            let mm_mlir = if pack_bf16 {
+                format!(
+                    "module @canary3c_macro_bf16_{dim} {{\n\
+                       func.func public @main(%a: tensor<{dim}x{dim}xbf16>, %b: tensor<{dim}x{dim}xbf16>) -> tensor<{dim}x{dim}xbf16> {{\n\
+                         %f = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<{dim}x{dim}xbf16>, tensor<{dim}x{dim}xbf16>) -> tensor<{dim}x{dim}xf32>\n\
+                         %c = stablehlo.convert %f : (tensor<{dim}x{dim}xf32>) -> tensor<{dim}x{dim}xbf16>\n\
+                         return %c : tensor<{dim}x{dim}xbf16>\n\
+                       }}\n\
+                     }}\n"
+                )
+            } else {
+                format!(
+                    "module @canary3c_macro_f32_{dim} {{\n\
+                       func.func public @main(%a: tensor<{dim}x{dim}xbf16>, %b: tensor<{dim}x{dim}xbf16>) -> tensor<{dim}x{dim}xf32> {{\n\
+                         %f = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<{dim}x{dim}xbf16>, tensor<{dim}x{dim}xbf16>) -> tensor<{dim}x{dim}xf32>\n\
+                         return %f : tensor<{dim}x{dim}xf32>\n\
+                       }}\n\
+                     }}\n"
+                )
+            };
+            let p_mm = CompiledProgram::compile("mlir", mm_mlir.as_bytes(), &[])?;
+            let mut a_f64 = vec![0.0_f64; dim * dim];
+            let mut b_f64 = vec![0.0_f64; dim * dim];
+            let mut a_row_bf16 = Vec::with_capacity(dim * dim * 2);
+            let mut b_row_bf16 = Vec::with_capacity(dim * dim * 2);
+            for r in 0..dim {
+                for c in 0..dim {
+                    let h_a = i32::try_from(
+                        (r.wrapping_mul(131).wrapping_add(c.wrapping_mul(17))) & 63,
+                    )
+                    .unwrap_or(0)
+                        - 32;
+                    let h_b = i32::try_from(
+                        (r.wrapping_mul(73).wrapping_add(c.wrapping_mul(251))) & 63,
+                    )
+                    .unwrap_or(0)
+                        - 32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let fa = (h_a as f32) * 0.03125_f32;
+                    #[allow(clippy::cast_precision_loss)]
+                    let fb = (h_b as f32) * 0.03125_f32;
+                    let bits_a = u16::try_from(fa.to_bits() >> 16).unwrap_or(0);
+                    let bits_b = u16::try_from(fb.to_bits() >> 16).unwrap_or(0);
+                    a_row_bf16.extend_from_slice(&bits_a.to_le_bytes());
+                    b_row_bf16.extend_from_slice(&bits_b.to_le_bytes());
+                    if let Some(slot_a) = a_f64.get_mut(r * dim + c) {
+                        *slot_a = f64::from(f32::from_bits(u32::from(bits_a) << 16));
+                    }
+                    if let Some(slot_b) = b_f64.get_mut(r * dim + c) {
+                        *slot_b = f64::from(f32::from_bits(u32::from(bits_b) << 16));
+                    }
+                }
+            }
+            let a_tiled = tile_host_matrix_to_hbm(
+                &a_row_bf16,
+                dim,
+                dim,
+                ElementType::Bf16,
+                HostMatrixOrder::RowMajor,
+                HbmTileGeometry::Tiled8x128,
+                None,
+            )?;
+            let b_tiled = tile_host_matrix_to_hbm(
+                &b_row_bf16,
+                dim,
+                dim,
+                ElementType::Bf16,
+                HostMatrixOrder::RowMajor,
+                HbmTileGeometry::Tiled8x128,
+                None,
+            )?;
+            let out_elem = if pack_bf16 {
+                ElementType::Bf16
+            } else {
+                ElementType::F32
+            };
+            let out_sz = dim * dim * if pack_bf16 { 2 } else { 4 };
+            let da = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(a_tiled.len()),
+            )?;
+            let db = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(b_tiled.len()),
+            )?;
+            let dc = strict_hal.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(out_sz),
+            )?;
+            strict_hal.write_device_memory(DeviceId(0), da, &a_tiled)?;
+            strict_hal.write_device_memory(DeviceId(0), db, &b_tiled)?;
+            strict_hal.write_device_memory(DeviceId(0), dc, &vec![0_u8; out_sz])?;
+            strict_hal.execute_program(DeviceId(0), &p_mm, &[da, db], &[dc])?;
+            let mut c_tiled = vec![0_u8; out_sz];
+            strict_hal.read_device_memory(DeviceId(0), dc, &mut c_tiled)?;
+            let c_row_bytes = untile_hbm_to_host_matrix(
+                &c_tiled,
+                dim,
+                dim,
+                out_elem,
+                HostMatrixOrder::RowMajor,
+                HbmTileGeometry::Tiled8x128,
+            )?;
+            // Sample 1,024 stratified coordinates across all macro-tiles and sublanes for fast exact verification
+            for sr in (0..dim).step_by(dim / 32) {
+                for sc in (0..dim).step_by(dim / 32) {
+                    let mut ref_acc = 0.0_f64;
+                    for k in 0..dim {
+                        let av = a_f64.get(sr * dim + k).copied().unwrap_or(0.0);
+                        let bv = b_f64.get(k * dim + sc).copied().unwrap_or(0.0);
+                        ref_acc = f64::mul_add(av, bv, ref_acc);
+                    }
+                    let got = if pack_bf16 {
+                        let bo = (sr * dim + sc) * 2;
+                        let mut a2 = [0_u8; 2];
+                        if let Some(sub) = c_row_bytes.get(bo..bo + 2) {
+                            a2.copy_from_slice(sub);
+                        }
+                        f64::from(f32::from_bits(u32::from(u16::from_le_bytes(a2)) << 16))
+                    } else {
+                        let bo = (sr * dim + sc) * 4;
+                        let mut a4 = [0_u8; 4];
+                        if let Some(sub) = c_row_bytes.get(bo..bo + 4) {
+                            a4.copy_from_slice(sub);
+                        }
+                        f64::from(f32::from_le_bytes(a4))
+                    };
+                    let tol = if pack_bf16 { 1.5e-1 } else { 2.5e-2 };
+                    let diff = (got - ref_acc).abs();
+                    assert!(
+                        diff <= tol,
+                        "Canary 3c macro-tiled {dim}x{dim} (pack_bf16={pack_bf16}) mismatch at ({sr},{sc}): expected {ref_acc}, got {got} (|diff|={diff})"
+                    );
+                }
             }
             for addr in [da, db, dc] {
                 let _ = strict_hal.deallocate_device_memory(DeviceId(0), addr);

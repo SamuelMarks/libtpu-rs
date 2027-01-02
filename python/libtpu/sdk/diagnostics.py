@@ -1446,12 +1446,12 @@ def query_execution_backend(
 
     init_args = os.environ.get("LIBTPU_INIT_ARGS", "")
     driver_mode = "auto"
-    hw_dispatch_forced = False
+    hw_dispatch_disabled = False
     for token in init_args.split():
         if token.startswith("--tpu_driver_mode="):
             driver_mode = token.split("=", 1)[1].strip()
         elif token.startswith("--xla_tpu_hw_dispatch="):
-            hw_dispatch_forced = token.split("=", 1)[1].strip() in ("1", "true")
+            hw_dispatch_disabled = token.split("=", 1)[1].strip() in ("0", "false")
         elif token.startswith("--tpu_require_real_hardware="):
             flag_val = token.split("=", 1)[1].strip()
             if flag_val in ("1", "true"):
@@ -1515,7 +1515,7 @@ def query_execution_backend(
     is_phys = pci_count > 0
     if ext_proxy:
         comp_prov = "ExternalPjrtPluginProxy"
-    elif is_phys and hw_dispatch_forced and mode_enum != "PciAttachedHostCpu":
+    elif is_phys and not hw_dispatch_disabled and mode_enum != "PciAttachedHostCpu":
         comp_prov = "PhysicalAsicTensorCore"
     else:
         comp_prov = "HostCpuSimdRuntime"
@@ -1572,8 +1572,8 @@ def query_pci_attachment(
 
 
 def query_compute_provenance(
-    *,
     device_id: int = 0,
+    *,
     cdll_override: object | None = None,
     sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
     dev_root: str | os.PathLike[str] = "/dev",

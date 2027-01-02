@@ -445,6 +445,7 @@ impl PhysicalPosixHardwareBackend {
                         generation,
                         global_chip_id,
                         packed_chip_bounds: packed_bounds,
+                        host_sync_flag_base: vf_attrs.host_sync_flag_start,
                         megacore_enabled,
                         launch_sparsecores: false,
                     };
@@ -487,6 +488,7 @@ impl PhysicalPosixHardwareBackend {
                         generation,
                         global_chip_id: u32::try_from(chip_idx).unwrap_or(0),
                         packed_chip_bounds: packed_bounds,
+                        host_sync_flag_base: 0,
                         megacore_enabled,
                         launch_sparsecores: false,
                     };

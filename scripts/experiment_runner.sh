@@ -3051,9 +3051,11 @@ else:
 raw_tflops = _bench_2048_tflops(True)
 uncomp_gibs = _bench_uncompressible_h2d_gibs()
 try:
+    import ctypes as _ct
     from libtpu.sdk import diagnostics as _diag
-    pci_att = _diag.query_pci_attachment()
-    raw_comp_prov = _diag.query_compute_provenance(0)
+    _cdll = _ct.CDLL(lib_path)
+    pci_att = _diag.query_pci_attachment(cdll_override=_cdll)
+    raw_comp_prov = _diag.query_compute_provenance(0, cdll_override=_cdll)
 except Exception:
     pci_att = 'OfflineUnattached'
     raw_comp_prov = 'HostCpuSimdRuntime'
@@ -3068,7 +3070,11 @@ prov = {
     'compute_provenance': comp_prov,
     'hardware_dispatch_mode': 'auto',
     'simd_isa_level': isa,
-    'hib_security_state': 'hypervisor_gated_guest_vm',
+    'hib_security_state': (
+        'vf_firmware_queue_open'
+        if comp_prov == 'physical_tpu_asic'
+        else 'hypervisor_gated_guest_vm'
+    ),
     'p2p_dmabuf_gibs': round(uncomp_gibs, 2),
     'p2p_uncompressible_h2d_gibs': round(uncomp_gibs, 2),
     'active_workers': min(max(os.cpu_count() or 1, 1), 32),
@@ -3089,6 +3095,9 @@ er_action_diff_frameworks() {
   _df_jax_flags="--warm-runs ${ER_WARM_RUNS:-5}"
   if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
     _df_jax_flags="${_df_jax_flags} --include-llm-scale --sparsecore-16m-output '${ER_REMOTE_ROOT}/results/sparsecore_16m_parity.json' --sku '${ER_ACCELERATOR_TYPE}'"
+  fi
+  if [ "${ER_INCLUDE_FULL_GEMM:-0}" = '1' ]; then
+    _df_jax_flags="${_df_jax_flags} --include-full-gemm"
   fi
   _df_llm_cmd=''
   if [ -n "${ER_LLM_HIDDEN_DIM:-}" ]; then

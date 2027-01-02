@@ -346,10 +346,10 @@
         "debug_host_queue": [
           "0x00080000"
         ],
-        "direct_write_queue_h2d": [
+        "magic_queue_d2h_and_onchip": [
           "0x000a0000"
         ],
-        "magic_queue_d2h_and_imem": [
+        "direct_write_queue_h2d": [
           "0x000c0000",
           "0x000e0000"
         ],
@@ -429,10 +429,10 @@
         "debug_host_queue": [
           "0x00080000"
         ],
-        "direct_write_queue_h2d": [
+        "magic_queue_d2h_and_onchip": [
           "0x000a0000"
         ],
-        "magic_queue_d2h_and_imem": [
+        "direct_write_queue_h2d": [
           "0x000c0000",
           "0x000e0000"
         ],

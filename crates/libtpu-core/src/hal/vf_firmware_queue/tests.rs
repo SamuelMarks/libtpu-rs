@@ -77,6 +77,10 @@ fn test_command_and_response_wire_codecs_and_dma_roundtrip() {
     let enc_h2d = encode_dma_command(&h2d);
     assert!(enc_h2d.is_ok());
     if let Ok(c) = enc_h2d {
+        assert_eq!(c.payload_u64(0) & (1_u64 << 12), 1_u64 << 12);
+        for (idx, &expected) in DEFAULT_DMA_STRIDE_DWORDS.iter().enumerate() {
+            assert_eq!(read_le_u32(&c.raw, 32 + (3 + idx) * 4), expected);
+        }
         assert_eq!(decode_dma_command(&c), Ok(h2d));
     }
 
@@ -94,7 +98,50 @@ fn test_command_and_response_wire_codecs_and_dma_roundtrip() {
     let enc_d2h = encode_dma_command(&d2h);
     assert!(enc_d2h.is_ok());
     if let Ok(c) = enc_d2h {
+        assert_eq!(c.payload_u64(0) & (1_u64 << 12), 1_u64 << 12);
         assert_eq!(decode_dma_command(&c), Ok(d2h));
+    }
+
+    let onchip_d2d = FwDmaDescriptorRequest {
+        source: FwDmaEndpoint::physical_hbm(0x8000),
+        destination: FwDmaEndpoint::core_memory(
+            DeepseaFwCoreType::TensorCore0,
+            FwDmaMemoryKind::Imem,
+            0,
+        ),
+        byte_len: 512,
+        completion: FwDmaCompletionMode::DestinationComplete,
+        sync_update_mode: FwDmaSyncUpdateMode::CountWords,
+    };
+    let encoded_onchip = encode_dma_command(&onchip_d2d);
+    assert!(encoded_onchip.is_ok());
+    if let Ok(c) = encoded_onchip {
+        assert_eq!(c.payload_u64(0) & (1_u64 << 12), 0);
+        for (idx, &expected) in DEFAULT_DMA_STRIDE_DWORDS.iter().enumerate() {
+            assert_eq!(read_le_u32(&c.raw, 32 + (3 + idx) * 4), expected);
+        }
+        assert_eq!(decode_dma_command(&c), Ok(onchip_d2d));
+    }
+
+    let smem_word = FwDmaDescriptorRequest {
+        source: FwDmaEndpoint::host_iova(0x0010_0000),
+        destination: FwDmaEndpoint::core_memory(
+            DeepseaFwCoreType::TensorCore0,
+            FwDmaMemoryKind::Smem,
+            0,
+        ),
+        byte_len: 4,
+        completion: FwDmaCompletionMode::DestinationComplete,
+        sync_update_mode: FwDmaSyncUpdateMode::CountWords,
+    };
+    let enc_smem_w = encode_dma_command(&smem_word);
+    assert!(enc_smem_w.is_ok());
+    if let Ok(c) = enc_smem_w {
+        assert_eq!(c.payload_u64(9) & (1_u64 << 56), 1_u64 << 56);
+        for idx in 0..12_usize {
+            assert_eq!(read_le_u32(&c.raw, 32 + (3 + idx) * 4), 1);
+        }
+        assert_eq!(decode_dma_command(&c), Ok(smem_word));
     }
 
     // Breakpoint enable/disable & GlobalChipId write codecs
@@ -431,9 +478,20 @@ fn test_vf_firmware_queue_fault_injection_and_rollback_branches() {
     responder.set_next_command_error(Some((3, 7)));
     assert!(fwq.submit_sync(encode_nop_command()).is_err());
 
-    // Optional VF query tolerates explicit firmware status rejection (`(3, 7)`) during discovery
+    // Optional VF query tolerates explicit firmware status rejection (`(3, 7)`) and `v5e` `vlc`
+    // `VfAttributes` (`opcode = 19`) `UNIMPLEMENTED` (`(2, 19)`) fallback during discovery
     responder.set_next_command_error(Some((3, 7)));
     assert!(fwq.discover_chip_and_vf_attributes().is_ok());
+    responder.set_rejected_opcode_rule(Some((19, (2, 19))));
+    let fallback_attrs = fwq.discover_chip_and_vf_attributes();
+    assert!(fallback_attrs.is_ok());
+    if let Ok(attrs) = fallback_attrs {
+        assert_eq!(attrs.host_sync_flag_start, 0);
+        assert_eq!(attrs.host_sync_flag_count, 32);
+        assert_eq!(attrs.total_hbm_bytes, cfg.generation.hbm_bytes_per_chip());
+        assert_eq!(attrs.adjusted_hbm_bytes, cfg.generation.hbm_bytes_per_chip());
+    }
+    responder.set_rejected_opcode_rule(None);
 
     // Unmapped host IOVA on DMA and IndirectState read/write triggers firmware status error
     let bad_dma = FwDmaDescriptorRequest {

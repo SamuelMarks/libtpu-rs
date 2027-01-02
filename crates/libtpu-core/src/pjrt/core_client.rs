@@ -4,6 +4,21 @@
 use super::*;
 use crate::proto::{CompileOptionsProtoExt as _, ProtoSchemaMessage as _};
 
+/// Extracts `(rows, cols)` when `shape` qualifies for automatic `(8, 128)` `Tiled8x128` HBM tiling
+/// on physical `TensorCore`/`MXU` silicon.
+///
+/// # Arguments
+///
+/// * `shape` - Candidate tensor [`Shape`].
+fn tiled_8x128_rows_cols(shape: &Shape) -> Option<(usize, usize)> {
+    if !crate::hal::should_use_hardware_tiled_8x128_hbm(shape) {
+        return None;
+    }
+    let rows = usize::try_from(shape.dims.first().copied()?).ok()?;
+    let cols = usize::try_from(shape.dims.get(1).copied()?).ok()?;
+    Some((rows, cols))
+}
+
 impl PjrtCoreLoadedExecutable {
     /// Returns `true` when a replicated collective producing `coll_output_slot` is followed only by single-operand zero-copy shape/sharding passthroughs (`Identity`,
     ///
@@ -76,6 +91,53 @@ impl PjrtCoreLoadedExecutable {
         cur_epoch: u64,
     ) -> LibTpuResult<(PjrtCoreBuffer, Option<Vec<u8>>)> {
         let on_dev_sz = out_shape.on_device_byte_size();
+        if self.hal.compute_execution_provenance(dev_id)
+            == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+        {
+            let addr = if let Some((donor_p_idx, donor_buf)) = donor_opt {
+                donor_buf.claim_donated_storage_in_place(prog_name, donor_p_idx, out_idx)?
+            } else {
+                self.hal
+                    .allocate_device_memory(dev_id, MemoryKind::DeviceHbm, on_dev_sz)?
+            };
+            let raw_src: &[u8] = shared_bcast_arc
+                .as_deref()
+                .map_or(clipped.as_slice(), Vec::as_slice);
+            let mut out_buf = PjrtCoreBuffer::new(
+                dev_id,
+                memory_id,
+                out_shape.clone(),
+                addr,
+                Arc::clone(&self.hal),
+            );
+            if !raw_src.is_empty() {
+                if let Some((rows, cols)) = tiled_8x128_rows_cols(out_shape)
+                    && raw_src.len() == out_shape.unpadded_byte_size().0
+                {
+                    let tiled = crate::hal::tile_host_matrix_to_hbm(
+                        raw_src,
+                        rows,
+                        cols,
+                        out_shape.element_type,
+                        crate::hal::HostMatrixOrder::RowMajor,
+                        crate::hal::HbmTileGeometry::Tiled8x128,
+                        None,
+                    )?;
+                    let tiled_len = tiled.len();
+                    self.hal.write_device_memory(dev_id, addr, &tiled)?;
+                    out_buf.hbm_tiled_layout = Some((
+                        crate::hal::HbmTileGeometry::Tiled8x128,
+                        rows,
+                        cols,
+                        crate::hal::HostMatrixOrder::RowMajor,
+                        tiled_len,
+                    ));
+                } else {
+                    self.hal.write_device_memory(dev_id, addr, raw_src)?;
+                }
+            }
+            return Ok((out_buf, None));
+        }
         if donor_opt.is_none()
             && !clipped.is_empty()
             && on_dev_sz.0 <= MAX_INLINE_SMALL_TENSOR_BYTES
@@ -212,19 +274,37 @@ impl PjrtCoreAsyncTransferManager {
         hal: &Arc<dyn TpuHal>,
     ) -> LibTpuResult<Self> {
         let count = shapes.len();
+        let is_phys_asic = hal.compute_execution_provenance(device_id)
+            == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore;
         let mut buffers = Vec::with_capacity(count);
         let mut buffer_sizes = Vec::with_capacity(count);
         for shape in shapes {
-            let unpadded = i64::try_from(shape.unpadded_byte_size().0).unwrap_or(0);
+            let unpadded_usize = shape.unpadded_byte_size().0;
+            let unpadded = i64::try_from(unpadded_usize).unwrap_or(0);
             let on_dev = shape.on_device_byte_size();
             let addr = hal.allocate_device_memory(device_id, MemoryKind::DeviceHbm, on_dev)?;
-            buffers.push(Arc::new(PjrtCoreBuffer::new(
+            let tiled_dims = if is_phys_asic {
+                tiled_8x128_rows_cols(&shape)
+            } else {
+                None
+            };
+            let mut buf = PjrtCoreBuffer::new(
                 device_id,
                 memory_id,
                 shape,
                 addr,
                 Arc::clone(hal),
-            )));
+            );
+            if let Some((rows, cols)) = tiled_dims {
+                buf.hbm_tiled_layout = Some((
+                    crate::hal::HbmTileGeometry::Tiled8x128,
+                    rows,
+                    cols,
+                    crate::hal::HostMatrixOrder::RowMajor,
+                    unpadded_usize,
+                ));
+            }
+            buffers.push(Arc::new(buf));
             buffer_sizes.push(unpadded);
         }
         Ok(Self {
@@ -254,6 +334,22 @@ impl PjrtCoreAsyncTransferManager {
                 parameter: "buffer_index",
                 reason: format!("Buffer index {buffer_index} out of range"),
             })?;
+        if let Some((geom, rows, cols, order, _)) = buf.hbm_tiled_layout
+            && data.len() == buf.shape.unpadded_byte_size().0
+        {
+            let tiled = crate::hal::tile_host_matrix_to_hbm(
+                data,
+                rows,
+                cols,
+                buf.shape.element_type,
+                order,
+                geom,
+                None,
+            )?;
+            return buf
+                .hal
+                .write_device_memory(buf.device_id, buf.address, &tiled);
+        }
         buf.hal
             .write_device_memory(buf.device_id, buf.address, data)
     }
@@ -280,6 +376,22 @@ impl PjrtCoreAsyncTransferManager {
         let payload = literal_bytes
             .get(..unpadded.min(literal_bytes.len()))
             .unwrap_or(literal_bytes);
+        if let Some((geom, rows, cols, order, _)) = buf.hbm_tiled_layout
+            && payload.len() == unpadded
+        {
+            let tiled = crate::hal::tile_host_matrix_to_hbm(
+                payload,
+                rows,
+                cols,
+                buf.shape.element_type,
+                order,
+                geom,
+                None,
+            )?;
+            return buf
+                .hal
+                .write_device_memory(buf.device_id, buf.address, &tiled);
+        }
         buf.hal
             .write_device_memory(buf.device_id, buf.address, payload)
     }
@@ -816,14 +928,60 @@ impl PjrtCoreClient {
     ) -> LibTpuResult<PjrtCoreBuffer> {
         let dev = self.lookup_device(device_id)?;
         let on_dev_size = shape.on_device_byte_size();
+        let unpadded_bytes = shape.unpadded_byte_size().0;
         let pin_mode = semantics.select_pin_mode(host_data.len(), is_contiguous_page_aligned);
+        let is_phys_asic = self.hal.compute_execution_provenance(device_id)
+            == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore;
+        let tiled_dims = if is_phys_asic {
+            tiled_8x128_rows_cols(&shape)
+        } else {
+            None
+        };
         let addr =
             self.hal
                 .allocate_device_memory(device_id, MemoryKind::DeviceHbm, on_dev_size)?;
+        let mut applied_tiled_layout = None;
         if !host_data.is_empty() {
             let pre_ep = crate::runtime_state::current_hal_hbm_write_epoch();
-            self.hal.write_device_memory(device_id, addr, host_data)?;
+            if let Some((rows, cols)) = tiled_dims
+                && host_data.len() == unpadded_bytes
+            {
+                let tiled = crate::hal::tile_host_matrix_to_hbm(
+                    host_data,
+                    rows,
+                    cols,
+                    shape.element_type,
+                    crate::hal::HostMatrixOrder::RowMajor,
+                    crate::hal::HbmTileGeometry::Tiled8x128,
+                    None,
+                )?;
+                let tiled_len = tiled.len();
+                self.hal.write_device_memory(device_id, addr, &tiled)?;
+                applied_tiled_layout = Some((
+                    crate::hal::HbmTileGeometry::Tiled8x128,
+                    rows,
+                    cols,
+                    crate::hal::HostMatrixOrder::RowMajor,
+                    tiled_len,
+                ));
+            } else {
+                self.hal.write_device_memory(device_id, addr, host_data)?;
+            }
             crate::runtime_state::restore_hal_hbm_write_epoch(pre_ep);
+        } else if is_phys_asic && on_dev_size.0 > 0 {
+            let pre_ep = crate::runtime_state::current_hal_hbm_write_epoch();
+            self.hal
+                .write_device_memory(device_id, addr, &vec![0_u8; on_dev_size.0])?;
+            crate::runtime_state::restore_hal_hbm_write_epoch(pre_ep);
+            if let Some((rows, cols)) = tiled_dims {
+                applied_tiled_layout = Some((
+                    crate::hal::HbmTileGeometry::Tiled8x128,
+                    rows,
+                    cols,
+                    crate::hal::HostMatrixOrder::RowMajor,
+                    unpadded_bytes,
+                ));
+            }
         }
         let mut buf = PjrtCoreBuffer::new(
             device_id,
@@ -833,8 +991,11 @@ impl PjrtCoreClient {
             Arc::clone(&self.hal),
         );
         buf.host_pin_mode = pin_mode;
+        buf.hbm_tiled_layout = applied_tiled_layout;
         if !host_data.is_empty() {
-            buf.cache_inline_small_bytes(host_data);
+            if !is_phys_asic && buf.hbm_tiled_layout.is_none() {
+                buf.cache_inline_small_bytes(host_data);
+            }
             if (4096..=MAX_INLINE_SMALL_TENSOR_BYTES).contains(&host_data.len()) {
                 buf.content_lineage_id.store(
                     PjrtCoreBuffer::content_hash_lineage_id(host_data),
@@ -847,7 +1008,7 @@ impl PjrtCoreClient {
 
     /// Creates a [`PjrtCoreBuffer`] from `host_data` using deferred [`TpuHal::checkout_ephemeral_small_hbm`] staging for non-empty `<= 64 KiB` payloads (eliminating transient
     ///
-    /// `VFIO_IOMMU_MAP_DMA` / `VFIO_IOMMU_UNMAP_DMA` kernel round-trips on `pmap` and scalar parameter uploads while flushing lazily via [`PjrtCoreBuffer::flush_dirty_hbm_if_needed`] on direct HBM access), delegating empty or `> 64 KiB` buffers to [`Self::buffer_from_host_with_semantics`].
+    /// `VFIO_IOMMU_MAP_DMA` / `VFIO_IOMMU_UNMAP_DMA` kernel round-trips on `pmap` and scalar parameter uploads while flushing lazily via [`PjrtCoreBuffer::flush_dirty_hbm_if_needed`] on direct HBM access), delegating empty, `> 64 KiB`, or physical-silicon buffers to [`Self::buffer_from_host_with_semantics`].
     ///
     /// # Arguments
     ///
@@ -869,7 +1030,11 @@ impl PjrtCoreClient {
         is_contiguous_page_aligned: bool,
     ) -> LibTpuResult<PjrtCoreBuffer> {
         let on_dev_size = shape.on_device_byte_size();
-        if host_data.is_empty() || on_dev_size.0 > MAX_INLINE_SMALL_TENSOR_BYTES {
+        if host_data.is_empty()
+            || on_dev_size.0 > MAX_INLINE_SMALL_TENSOR_BYTES
+            || self.hal.compute_execution_provenance(device_id)
+                == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+        {
             return self.buffer_from_host_with_semantics(
                 device_id,
                 shape,

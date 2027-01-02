@@ -87,6 +87,12 @@ pub const SMEM_WORD_CHIP_ID: u32 = 0;
 pub const SMEM_WORD_CORE_INDEX: u32 = 1;
 /// System low `SMEM` word `2`: `PHYSICAL_CHIP_BOUNDS`.
 pub const SMEM_WORD_PHYSICAL_CHIP_BOUNDS: u32 = 2;
+/// System low `SMEM` word `13` (`0x0D`): `HOST_COMMAND_IOVA_BASE` (`4 KiB` PFN `iova >> 12`, `InitializeReservedSmem` @ `0x11a0ea48`).
+pub const SMEM_WORD_HOST_COMMAND_IOVA_BASE: u32 = 13;
+/// System low `SMEM` word `14` (`0x0E`): `HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER` (`InitializeReservedSmem` @ `0x11a0ea82`).
+pub const SMEM_WORD_HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER: u32 = 14;
+/// System low `SMEM` word `15` (`0x0F`): `HOST_COMMAND_CACHED_PRODUCER_OFFSET` (`InitializeReservedSmem` @ `0x11a0ea92`).
+pub const SMEM_WORD_HOST_COMMAND_CACHED_PRODUCER_OFFSET: u32 = 15;
 
 /// `ReservedSmem` word `262,117`: `TENSOR_CORE_STACK_SIZE`.
 pub const SMEM_WORD_TENSOR_CORE_STACK_SIZE: u32 = 262_117;
@@ -122,6 +128,28 @@ pub const SMEM_WORD_XPROF_PROGRAM_ID: u32 = 262_141;
 /// Minimum `ContinuationDescriptor` DMA transfer alignment in bytes (`512` B).
 pub const MIN_CONTINUATION_DESCRIPTOR_BYTES: usize = 512;
 
+/// Returns the generation's maximum non-overlapping `PROGRAM_ENTRY_POINT_SIZE` window in bytes
+/// (`TpuCoreProgramProto.entry_point.size` @ `0x119f49dc` & `ContinuationEnvelope` overlay threshold).
+///
+/// Prevents `continuation_bootloader`'s `HBM -> IMEM[0]` entry-point DMA (`PC = 372` on `v5e`,
+/// `PC = 435` on `v6e`) from overwriting the running `continuation_bootloader` in upper `IMEM`;
+/// kernels larger than this window overlay their remaining chunks via `ContinuationEnvelope` prologue
+/// using `SMEM[262,137]` (`HBM_OFFSET`).
+///
+/// # Arguments
+///
+/// * `generation` - Target [`TpuGeneration`].
+#[must_use]
+pub const fn max_entry_point_bytes_for_generation(generation: TpuGeneration) -> usize {
+    match generation {
+        TpuGeneration::V4 | TpuGeneration::V4Lite => 14 * 512,
+        TpuGeneration::V5e => 32 * 512,
+        TpuGeneration::V5p => 38 * 512,
+        TpuGeneration::V6e | TpuGeneration::V7x => 40 * 512,
+        TpuGeneration::V2 | TpuGeneration::V3 => 16 * 512,
+    }
+}
+
 /// Input parameters used to build a padded `ContinuationDescriptor` for `ContinuationQueue`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContinuationDescriptorRequest<'a> {
@@ -129,6 +157,8 @@ pub struct ContinuationDescriptorRequest<'a> {
     pub program_imem_hbm_addr: u64,
     /// Byte length of the kernel's `IMEM` (`CODE`) segment.
     pub program_imem_bytes: usize,
+    /// Maximum non-overlapping entry-point byte window (`0` leaves `program_imem_bytes` unclamped).
+    pub max_entry_point_bytes: usize,
     /// Physical HBM byte address of the kernel's `CMEM` (`DATA`) segment (`0` if none).
     pub cmem_hbm_addr: u64,
     /// Physical HBM byte address of the core's scratch stack (`HBM_STACK_OFFSET`).
@@ -255,7 +285,13 @@ pub fn encode_continuation_descriptor(
     let pad_bytes = total_bytes - active_bytes;
     let descriptor_granules = (total_bytes / dma_granule) as u32;
     let hbm_word_usize = usize::try_from(hbm_word).unwrap_or(512);
-    let entry_hbm_words = req.program_imem_bytes.max(1).div_ceil(hbm_word_usize) as u32;
+    let clamped_entry_bytes = if req.max_entry_point_bytes > 0 {
+        req.program_imem_bytes.min(req.max_entry_point_bytes).max(1)
+    } else {
+        req.program_imem_bytes.max(1)
+    };
+    let entry_hbm_words = clamped_entry_bytes.div_ceil(hbm_word_usize) as u32;
+    let program_hbm_base_word = (req.program_imem_hbm_addr / hbm_word) as u32;
 
     let mut bytes = vec![0_u8; total_bytes];
     for (idx, &word_val) in top_down_words.iter().enumerate() {
@@ -277,7 +313,7 @@ pub fn encode_continuation_descriptor(
         0,                                                 // 262118: PROGRAM_SHARED_REGISTRY_OFFSET
         0,                                                 // 262119: HOST_STACK_OFFSET
         entry_hbm_words,                                   // 262120: PROGRAM_ENTRY_POINT_SIZE (in HBM words)
-        (req.program_imem_hbm_addr / hbm_word) as u32,     // 262121: PROGRAM_ENTRY_POINT_ADDRESS (in HBM words)
+        program_hbm_base_word,                             // 262121: PROGRAM_ENTRY_POINT_ADDRESS (in HBM words)
         req.descriptor_state,                              // 262122: PROGRAM_DESCRIPTOR_STATE
         descriptor_granules,                               // 262123: PROGRAM_DESCRIPTOR_SIZE (in DMA granules)
         0, 0, 0, 0, 0, 0, 0, 0,                            // 262124..=262131: CROSS_PROGRAM_PREFETCH_SUCCESS (8)
@@ -286,7 +322,7 @@ pub fn encode_continuation_descriptor(
         0,                                                 // 262134: CMEM_STACK_OFFSET
         (req.hbm_stack_addr / hbm_word) as u32,            // 262135: HBM_STACK_OFFSET (in HBM words)
         (req.cmem_hbm_addr / hbm_word) as u32,             // 262136: CMEM_OFFSET (in HBM words)
-        0,                                                 // 262137: HBM_OFFSET
+        program_hbm_base_word,                             // 262137: HBM_OFFSET (GetHeapWordOffset(HBM) @ 0x11d9e9b5)
         (req.run_id & 0x3FFF_FFFF) as u32,                 // 262138: RUN_ID_LOW
         (req.run_id >> 30) as u32,                         // 262139: RUN_ID_HIGH
         0,                                                 // 262140: OVERLAY_ADDRESS
@@ -369,6 +405,8 @@ pub struct ContinuationBootloaderLaunchConfig {
     pub global_chip_id: u32,
     /// Packed `3D` physical chip bounds word (`SMEM[2]`).
     pub packed_chip_bounds: u32,
+    /// First VF-assigned `HostSyncFlag` number (`SMEM[14] = host_sync_flag_base + core_idx`).
+    pub host_sync_flag_base: u32,
     /// Whether Megacore / Megachip unified addressing is active.
     pub megacore_enabled: bool,
     /// Whether to also launch `SparseCore` (`SC0..SC_N`) bootloaders when available (`v5p`/`v6e`/`v7x`).
@@ -429,37 +467,73 @@ impl ContinuationBootloaderLoader {
         )?;
         let (tc_code, _tc_data) = extract_core_program_code_and_data(&tc_boot_proto)?;
 
+        // 0. Ensure all `TensorCore` sequencers are halted (`fw_state != RUNNING`) BEFORE resetting
+        //    `SyncFlag`s or writing `ReservedSmem` so re-attaching a client in the same process never
+        //    races with a previously running `continuation_bootloader` polling loop.
+        let tc_cores_to_launch = cfg.generation.tensor_cores_per_chip().clamp(1, 2) as u8;
+        for core_idx in 0..tc_cores_to_launch {
+            let core_enum = if core_idx == 0 {
+                DeepseaFwCoreType::TensorCore0
+            } else {
+                DeepseaFwCoreType::TensorCore1
+            };
+            Self::halt_core_before_staging(
+                dma_session,
+                cfg.device_id,
+                core_enum,
+                core_idx,
+                tc_boot_name,
+            )?;
+        }
+
         // 1. Upload `TensorCore` `continuation_bootloader` CODE into physical HBM once per chip
         dma_session.write_hbm(tc_bootloader_hbm_addr.0, &tc_code)?;
 
-        // 2. Reset `TensorCore` ContinuationQueue SyncFlags (`completion`, `error_ack`, `overwritten_error`, `producer`)
-        let tc_cores_to_launch = cfg.generation.tensor_cores_per_chip().clamp(1, 2) as u8;
-        for cq in &chip_cfg.continuation_queues {
-            if cq.core_type == 1 {
-                let sflags = [
-                    cq.completion_state_sync_flag_word_offset,
-                    cq.error_ack_sync_flag_word_offset,
-                    cq.overwritten_error_sync_flag_word_offset,
-                    cq.producer_sync_flag_min_descriptor_word_offset,
-                ];
-                for core_idx in 0..tc_cores_to_launch {
-                    for raw_sf in sflags {
-                        if let Ok(sf_u16) = u16::try_from(raw_sf)
-                            && sf_u16 > 0
-                        {
-                            Self::reset_core_sync_flag(dma_session, 1, core_idx, sf_u16)?;
-                        }
-                    }
+        // 2. Reset all reserved `TensorCore` Executor / ContinuationQueue / HostCommand / Overlay
+        //    `SyncFlag`s (`0` + `[485..=511]` on `512`-flag `v4`–`v6e`, or `0`, `4013`, `4014`,
+        //    `[4046..=4095]` on `4096`-flag `v7x`) plus per-core VF `HostSyncFlag` (`sflag_core_id = 3`).
+        for core_idx in 0..tc_cores_to_launch {
+            Self::reset_core_sync_flag(dma_session, 1, core_idx, 0)?;
+            if cfg.generation == TpuGeneration::V7x {
+                Self::reset_core_sync_flag(dma_session, 1, core_idx, 4013)?;
+                Self::reset_core_sync_flag(dma_session, 1, core_idx, 4014)?;
+                for sf_u16 in 4046_u16..=4095 {
+                    Self::reset_core_sync_flag(dma_session, 1, core_idx, sf_u16)?;
+                }
+            } else {
+                for sf_u16 in 485_u16..=511 {
+                    Self::reset_core_sync_flag(dma_session, 1, core_idx, sf_u16)?;
                 }
             }
+            let host_sf = u16::try_from(
+                cfg.host_sync_flag_base.saturating_add(u32::from(core_idx)),
+            )
+            .unwrap_or_else(|_| u16::from(core_idx));
+            Self::reset_host_sync_flag(dma_session, host_sf);
         }
 
-        // 3. Stage 32-byte-aligned low system SMEM (`[0..24)` = 96 B), initial zeroed top-of-SMEM
-        //    `ReservedSmem` (`[1_048_576 - 128 .. 1_048_576)` = 128 B covering `[262112..262144)`),
-        //    `SharedMemoryToCoreImemTransfer` (`HBM -> IMEM[0]`), `SetProgramCounter(0)`, and `Run`!
-        let init_imem_len = tc_code.len().min(65_536);
-        let zero_reserved_smem = [0_u8; 128];
-        let reserved_smem_aligned_off = (u64::from(TENSORCORE_SMEM_TOTAL_WORDS) * 4) - 128;
+        // 3. Stage 512-byte-aligned low system SMEM (`[0..128)` = 512 B, including `SMEM[13..=15]`
+        //    `QueuedHostCommandDispatcher` `HOST_COMMAND_IOVA_BASE` / `PRODUCER_HOST_SYNC_FLAG_NUMBER` /
+        //    `CACHED_PRODUCER_OFFSET` per `TpuCoreCommonImpl::InitializeReservedSmem` @ `0x11a0ea35`),
+        //    initial top-of-SMEM `ReservedSmem` (`[1_048_576 - 512 .. 1_048_576)`) with
+        //    `SMEM[262,116] = 0xC0C0_C0C0` and `SMEM[262,137]` (`HBM_OFFSET`) =
+        //    `tc_bootloader_hbm_addr / hbm_bytes_per_word` (so `continuation_bootloader`'s own
+        //    `PC = 0..305` self-overlay reads its remaining chunks from `tc_bootloader_hbm_addr`
+        //    rather than `HBM[0]`!), `SharedMemoryToCoreImemTransfer` (`HBM -> IMEM[0]`),
+        //    `SetProgramCounter(0)`, and `Run`!
+        let init_imem_len = (tc_code.len().div_ceil(512) * 512).min(65_536);
+        let (hbm_bytes_per_word, _) =
+            crate::hal::chip_config::hbm_word_and_dma_granule_bytes(cfg.generation);
+        let tc_boot_hbm_word =
+            u32::try_from(tc_bootloader_hbm_addr.0 / hbm_bytes_per_word.max(1)).unwrap_or(0);
+        let mut initial_reserved_smem = [0_u8; 512];
+        if let Some(s) = initial_reserved_smem.get_mut(400..404) {
+            s.copy_from_slice(&XLA_TOP_SMEM_PROFILER_SENTINEL.to_le_bytes());
+        }
+        if let Some(s) = initial_reserved_smem.get_mut(484..488) {
+            s.copy_from_slice(&tc_boot_hbm_word.to_le_bytes());
+        }
+        let reserved_smem_aligned_off = (u64::from(TENSORCORE_SMEM_TOTAL_WORDS) * 4) - 512;
 
         for core_idx in 0..tc_cores_to_launch {
             let core_enum = if core_idx == 0 {
@@ -467,7 +541,9 @@ impl ContinuationBootloaderLoader {
             } else {
                 DeepseaFwCoreType::TensorCore1
             };
-            let mut low_smem = [0_u8; 24 * 4];
+            let host_cmd_iova_pfn = (dma_session.core_host_command_ring_iova(core_idx) >> 12) as u32;
+            let host_sf_num = cfg.host_sync_flag_base.saturating_add(u32::from(core_idx));
+            let mut low_smem = [0_u8; 512];
             if let Some(s) = low_smem.get_mut(0..4) {
                 s.copy_from_slice(&cfg.global_chip_id.to_le_bytes());
             }
@@ -477,13 +553,25 @@ impl ContinuationBootloaderLoader {
             if let Some(s) = low_smem.get_mut(8..12) {
                 s.copy_from_slice(&cfg.packed_chip_bounds.to_le_bytes());
             }
+            let hc_base_off = (SMEM_WORD_HOST_COMMAND_IOVA_BASE as usize) * 4;
+            if let Some(s) = low_smem.get_mut(hc_base_off..hc_base_off + 4) {
+                s.copy_from_slice(&host_cmd_iova_pfn.to_le_bytes());
+            }
+            let hc_sf_off = (SMEM_WORD_HOST_COMMAND_PRODUCER_HOST_SYNC_FLAG_NUMBER as usize) * 4;
+            if let Some(s) = low_smem.get_mut(hc_sf_off..hc_sf_off + 4) {
+                s.copy_from_slice(&host_sf_num.to_le_bytes());
+            }
+            let hc_prod_off = (SMEM_WORD_HOST_COMMAND_CACHED_PRODUCER_OFFSET as usize) * 4;
+            if let Some(s) = low_smem.get_mut(hc_prod_off..hc_prod_off + 4) {
+                s.copy_from_slice(&0_u32.to_le_bytes());
+            }
 
             dma_session.write_core_memory(core_enum, false, 0, &low_smem)?;
             dma_session.write_core_memory(
                 core_enum,
                 false,
                 reserved_smem_aligned_off,
-                &zero_reserved_smem,
+                &initial_reserved_smem,
             )?;
             Self::start_core_at_hbm_program(
                 dma_session,
@@ -546,6 +634,41 @@ impl ContinuationBootloaderLoader {
         ))
     }
 
+    /// Resets a VF `HostSyncFlag` (`kCoreMap` `proto_core = 2 -> sflag_core_id = 3`) to
+    /// `(value = 0, done = false, public_access = true)` so `ContinuationEnvelope` `PC = 286..289`
+    /// can update `0x2000 | host_sync_flag_number` over on-chip `HIB`.
+    fn reset_host_sync_flag(
+        dma_session: &mut PhysicalChipDmaSession,
+        host_sync_flag_offset: u16,
+    ) {
+        if let PhysicalChipQueueDriver::Vf(fwq) = &mut dma_session.driver {
+            let _ = fwq.mutate_sync_flag(
+                3,
+                0,
+                host_sync_flag_offset,
+                FwSyncFlagOp::SetPublicAccess,
+                1,
+                true,
+            );
+            let _ = fwq.mutate_sync_flag(
+                3,
+                0,
+                host_sync_flag_offset,
+                FwSyncFlagOp::Write,
+                0,
+                false,
+            );
+            let _ = fwq.mutate_sync_flag(
+                3,
+                0,
+                host_sync_flag_offset,
+                FwSyncFlagOp::SetDone,
+                0,
+                false,
+            );
+        }
+    }
+
     /// Resets a core `SyncFlag` to `0` (`done = false`) across VF (`v5e`–`v7x`) or `UHI` (`v4`).
     fn reset_core_sync_flag(
         dma_session: &mut PhysicalChipDmaSession,
@@ -579,6 +702,39 @@ impl ContinuationBootloaderLoader {
         }
     }
 
+    /// Halts `core` over VF `FirmwareRunControlCommand(Halt = 1)` and waits until `fw_state != 3`
+    /// (`TpuVxcDriver::HaltCore` @ `0x11aea500`).
+    fn halt_core_before_staging(
+        dma_session: &mut PhysicalChipDmaSession,
+        device_id: DeviceId,
+        core: DeepseaFwCoreType,
+        core_idx: u8,
+        bootloader_name: &str,
+    ) -> LibTpuResult<()> {
+        if let PhysicalChipQueueDriver::Vf(fwq) = &mut dma_session.driver {
+            let _ = fwq
+                .control_core(core, FwRunControlAction::Halt, true, 0)
+                .map_err(|err| {
+                    LibTpuError::continuation_bootloader_launch_error(
+                        device_id.0,
+                        core_idx,
+                        String::from(bootloader_name),
+                        0,
+                        format!("Halt before bootloader launch failed: {err}"),
+                    )
+                })?;
+            let halt_deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+            while fwq
+                .query_core_run_status_with_raw(core)
+                .is_ok_and(|(running, _)| running)
+                && std::time::Instant::now() < halt_deadline
+            {
+                std::thread::sleep(std::time::Duration::from_micros(10));
+            }
+        }
+        Ok(())
+    }
+
     /// Executes the exact lifted `TpuCoreVxcDriverImpl::RunProgramFromHaltedState` (`0x119e1570`) +
     /// `TpuVxcDriver::StartCoreProgram` (`0x11ae9c20`) sequence:
     /// 1. Ensure `core` is halted (`FirmwareRunControlCommand(Halt = 1)`),
@@ -594,29 +750,7 @@ impl ContinuationBootloaderLoader {
         program_hbm_addr: u64,
         init_imem_bytes: usize,
     ) -> LibTpuResult<()> {
-        if let PhysicalChipQueueDriver::Vf(fwq) = &mut dma_session.driver {
-            let _ = fwq
-                .control_core(core, FwRunControlAction::Halt, true, 0)
-                .map_err(|err| {
-                    LibTpuError::continuation_bootloader_launch_error(
-                        device_id.0,
-                        core_idx,
-                        String::from(bootloader_name),
-                        0,
-                        format!("Halt before bootloader launch failed: {err}"),
-                    )
-                })?;
-            // Match `TpuVxcDriver::HaltCore` (`0x11aea500` -> `WaitForRunControlState` @ `0x11aea910`):
-            // poll `FirmwareRunStatusCommand` until sequencer is no longer `RUNNING` (`fw_state != 3`).
-            let halt_deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
-            while fwq
-                .query_core_run_status_with_raw(core)
-                .is_ok_and(|(running, _)| running)
-                && std::time::Instant::now() < halt_deadline
-            {
-                std::thread::sleep(std::time::Duration::from_micros(10));
-            }
-        }
+        Self::halt_core_before_staging(dma_session, device_id, core, core_idx, bootloader_name)?;
 
         dma_session
             .copy_hbm_to_core_imem(program_hbm_addr, core, 0, init_imem_bytes)

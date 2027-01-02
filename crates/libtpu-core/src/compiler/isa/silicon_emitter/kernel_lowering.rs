@@ -1,11 +1,12 @@
-//! Full-workload `DeepSea` silicon lowering (`VPU`, `EUP`, `XLU`, reductions, `Conv`, `PRNG`,
-//! `FlashAttention` fwd/bwd, `SparseCore`, and on-die `ICI` collectives, `REAL_1_TODO_PLAN.md` §10.1–§10.3).
+//! Full-workload `DeepSea` silicon lowering (`VPU`, `EUP`, `XLU`, `CMEM`, and `MXU` DAGs,
+//! `REAL_1_TODO_PLAN.md` §10.1–§10.3).
 //!
-//! Lowers arbitrary [`CompiledProgram`] instruction bundle DAGs onto `64`-byte (`V5e`, `V5p`, `V6e`, `V7x`)
+//! Lowers validated [`CompiledProgram`] instruction bundle DAGs onto `64`-byte (`V5e`, `V5p`, `V6e`, `V7x`)
 //! and `51`-byte (`V4`, `V4Lite`) physical `TensorCore` VLIW instruction streams with strip-mined
-//! `S0`/`S1` hardware loops, `EUP` Newton-Raphson / polynomial transcendentals, `XLU` cross-lane
-//! permutes, `CMEM` constant DMA, Megacore `CORE_INDEX == 0` writeback gating, and fail-fast
-//! validation of unsupported host-only `CustomCall` / `Infeed` / `Outfeed` ops.
+//! `S0`/`S1` hardware loops, Newton-Raphson `EUP` transcendentals (`DivF32`, `Rsqrt`, `ExpF32`, `Log`,
+//! `TanhF32`), `XLU` `[8, 128]` cross-lane transposes, `2:1` `Tiled8x128` `F32 -> BF16` RNE compression,
+//! `CMEM` constant DMA, Megacore `CORE_INDEX == 0` writeback gating, and strict fail-fast validation
+//! rejecting unlowered or host-callback operations (`DeepseaHardwareIsaEncodeError`).
 
 #![allow(clippy::too_long_first_doc_paragraph)]
 
@@ -18,23 +19,20 @@ use crate::compiler::opcode::{
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::chip_config::ContinuationEnvelopeTemplate;
-use crate::types::{ElementType, MemoryLayout, Shape, TpuGeneration};
+use crate::hal::hbm_layout_tiler::should_use_hardware_tiled_8x128_hbm;
+use crate::types::{DotOperandCastFoldKind, ElementType, MemoryLayout, Shape, TpuGeneration};
 
-use super::envelope_linker::{SiliconBundleBuilder64, write_bitruns_u64};
+use super::envelope_linker::SiliconBundleBuilder64;
 use super::kernel_lowering_pxc::lower_general_dag_pxc51;
-use super::lifted_specs::{BitRun, Silicon64Family, Silicon64Inst};
+use super::lifted_specs::{Silicon64Family, Silicon64Inst};
 use super::roofline_mxu::{
     SiliconGemmStageSpec, SiliconMxuPrecisionSchedule, emit_add_const_64, emit_load_smem_ptr_64,
-    emit_loop_latch_64, emit_public_access_64, emit_set_const_u32_64, emit_wait_and_reset_sync_64,
-    hbm_smem_to_dma_shift, lower_silicon_gemm_stages, push_nops_64,
+    emit_loop_latch_64, emit_placeholder_branch_64, emit_public_access_64, emit_set_const_u32_64,
+    emit_wait_and_reset_sync_64, hbm_smem_to_dma_shift, lower_silicon_gemm_stages,
+    patch_forward_branch_target_64, push_nops_64,
 };
 
 /// Constructs an infallible static [`Shape`] with default TPU tiled layout.
-///
-/// # Arguments
-///
-/// * `element_type` - Tensor [`ElementType`].
-/// * `dims` - Non-negative dimension extents.
 fn make_static_shape(element_type: ElementType, dims: Vec<i64>) -> Shape {
     let rank = dims.len();
     Shape {
@@ -67,10 +65,6 @@ pub struct SiliconDagSlotTable {
 
 impl SiliconDagSlotTable {
     /// Resolves the `SMEM` word table, `.rodata` `CMEM` slab, and temporary HBM scratch offsets for `program`.
-    ///
-    /// # Arguments
-    ///
-    /// * `program` - Source [`CompiledProgram`] to analyze.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn build(program: &CompiledProgram) -> Self {
@@ -172,11 +166,6 @@ impl SiliconDagSlotTable {
     }
 
     /// Resolves the destination `SMEM` word and transfer byte count for a bundle writing `output_slot`.
-    ///
-    /// # Arguments
-    ///
-    /// * `output_slot` - Target register slot index written by a bundle.
-    /// * `default_bytes` - Fallback byte length when `output_slot` has no shape entry.
     #[must_use]
     pub fn resolve_write_target(&self, output_slot: usize, default_bytes: u32) -> (u32, u32) {
         for &(slot_id, smem_w, bytes) in &self.live_outputs {
@@ -191,8 +180,58 @@ impl SiliconDagSlotTable {
     }
 }
 
-/// Validates that `bundle` does not require an unsupported host-CPU callback or foreign `CustomCall`
-/// on physical `DeepSea` silicon.
+/// Returns `true` when `opcode` is a silicon-verified `32`-bit `F32` elementwise VPU/EUP operation.
+const fn is_silicon_f32_elementwise_opcode(opcode: TpuOpCode) -> bool {
+    matches!(
+        opcode,
+        TpuOpCode::Identity
+            | TpuOpCode::AddF32
+            | TpuOpCode::SubF32
+            | TpuOpCode::MulF32
+            | TpuOpCode::DivF32
+            | TpuOpCode::MaxF32
+            | TpuOpCode::MinF32
+            | TpuOpCode::Clamp
+            | TpuOpCode::NegF32
+            | TpuOpCode::Abs
+            | TpuOpCode::Rsqrt
+            | TpuOpCode::ExpF32
+            | TpuOpCode::Log
+            | TpuOpCode::TanhF32
+    )
+}
+
+/// Returns `true` when `opcode` is a silicon-verified `32`-bit integer/bitwise VPU operation.
+const fn is_silicon_int32_elementwise_opcode(opcode: TpuOpCode) -> bool {
+    matches!(
+        opcode,
+        TpuOpCode::AddS32 | TpuOpCode::And | TpuOpCode::Or | TpuOpCode::XorBytes
+    )
+}
+
+/// Returns `true` when `b` has either no `fused_dag` or a single-micro-op `Convert(F32 -> BF16)`
+/// `OutputDotEpilogue` natively handled by `pack_output_bf16` on systolic `MXU` writeback.
+///
+/// # Arguments
+///
+/// * `b` - Candidate `DotGeneralF32` [`TpuInstructionBundle`].
+pub(super) fn is_pure_bf16_pack_dot_fused_dag(b: &TpuInstructionBundle) -> bool {
+    let Some(dag) = b.attrs.fused_dag.as_ref() else {
+        return true;
+    };
+    dag.ops.len() == 1
+        && dag
+            .ops
+            .first()
+            .is_some_and(|op| op.opcode == TpuOpCode::Convert)
+        && b.attrs
+            .output_shape
+            .as_ref()
+            .is_some_and(|s| s.element_type == ElementType::Bf16)
+        && b.operand_slots.len() == 2
+}
+
+/// Validates that `bundle` is lowered with bit-exact semantics on physical `DeepSea` silicon.
 ///
 /// # Arguments
 ///
@@ -202,13 +241,35 @@ impl SiliconDagSlotTable {
 ///
 /// # Errors
 ///
-/// Returns [`LibTpuError::DeepseaHardwareIsaEncodeError`] if `bundle` invokes an unsupported host-only target.
+/// Returns [`LibTpuError::DeepseaHardwareIsaEncodeError`] if `bundle` invokes an unsupported or host-offloaded op.
 pub fn validate_bundle_supported_on_silicon(
     generation: TpuGeneration,
     pc_idx: usize,
     bundle: &TpuInstructionBundle,
 ) -> LibTpuResult<()> {
+    let reject = |reason: String| -> LibTpuResult<()> {
+        Err(LibTpuError::deepsea_hardware_isa_encode_error(
+            generation.short_name().to_owned(),
+            pc_idx as u64,
+            format!("{:?}", bundle.opcode),
+            String::from("silicon_lowering"),
+            0,
+            reason,
+        ))
+    };
+
     match bundle.opcode {
+        TpuOpCode::OutboundDma
+        | TpuOpCode::WaitDma
+        | TpuOpCode::SemaphoreSignal
+        | TpuOpCode::SemaphoreWait
+        | TpuOpCode::AfterAll
+        | TpuOpCode::OptimizationBarrier
+        | TpuOpCode::Identity
+        | TpuOpCode::Reshape
+        | TpuOpCode::BitcastConvert
+        | TpuOpCode::Transpose
+        | TpuOpCode::Convert => Ok(()),
         TpuOpCode::CustomCall => {
             let target = bundle.attrs.custom_call_target.trim();
             let allowed = matches!(
@@ -218,38 +279,269 @@ pub fn validate_bundle_supported_on_silicon(
                     | "SPMDFullToShardShape"
                     | "xla.sdy.LocalToGlobalShape"
                     | "xla.sdy.GlobalToLocalShape"
-                    | "tpu_custom_call"
-                    | "mosaic_kernel"
             );
             if !allowed {
-                return Err(LibTpuError::deepsea_hardware_isa_encode_error(
-                    generation.short_name().to_owned(),
-                    pc_idx as u64,
-                    String::from("CustomCall"),
-                    String::from("custom_call_target"),
-                    0,
-                    format!(
-                        "Unsupported host-only CustomCall target '{target}' on physical {generation} silicon"
-                    ),
+                return reject(format!(
+                    "Unsupported host-only CustomCall target '{target}' on physical {generation} silicon"
                 ));
             }
+            Ok(())
         }
-        TpuOpCode::Infeed | TpuOpCode::Outfeed => {
-            return Err(LibTpuError::deepsea_hardware_isa_encode_error(
-                generation.short_name().to_owned(),
-                pc_idx as u64,
-                format!("{:?}", bundle.opcode),
-                String::from("host_stream"),
-                0,
-                format!(
-                    "Host streaming {:?} requires host callback channels unavailable in strict silicon mode",
-                    bundle.opcode
-                ),
-            ));
+        TpuOpCode::Constant => {
+            if !bundle.attrs.has_constant_payload() {
+                return reject(String::from("Constant bundle lacks inline CMEM payload"));
+            }
+            Ok(())
         }
-        _ => {}
+        TpuOpCode::DotGeneralF32 => {
+            if bundle.operand_slots.len() != 2
+                || !bundle.attrs.dot_lhs_batch_dims.is_empty()
+                || !bundle.attrs.dot_rhs_batch_dims.is_empty()
+                || !(bundle.attrs.dot_lhs_contracting_dims.is_empty()
+                    || bundle.attrs.dot_lhs_contracting_dims.as_slice() == [1])
+                || !(bundle.attrs.dot_rhs_contracting_dims.is_empty()
+                    || bundle.attrs.dot_rhs_contracting_dims.as_slice() == [0])
+                || bundle.attrs.dual_gemm_backward.is_some()
+                || bundle.attrs.ironwood_mx_dot.is_some()
+                || !is_pure_bf16_pack_dot_fused_dag(bundle)
+                || bundle.attrs.dot_fp8_quantize.any()
+                || !matches!(
+                    bundle.attrs.lhs_cast_fold,
+                    DotOperandCastFoldKind::NoCastFold | DotOperandCastFoldKind::Bf16ToF32Accum
+                )
+                || !matches!(
+                    bundle.attrs.rhs_cast_fold,
+                    DotOperandCastFoldKind::NoCastFold | DotOperandCastFoldKind::Bf16ToF32Accum
+                )
+            {
+                return reject(String::from(
+                    "Non-standard batched/transposed/epilogue DotGeneralF32 requires host-offloaded call frame",
+                ));
+            }
+            Ok(())
+        }
+        TpuOpCode::FusedElementwise => {
+            let Some(ref dag) = bundle.attrs.fused_dag else {
+                return reject(String::from("FusedElementwise bundle missing fused_dag"));
+            };
+            if dag.ops.is_empty()
+                || !dag
+                    .ops
+                    .iter()
+                    .all(|mop| is_silicon_f32_elementwise_opcode(mop.opcode))
+            {
+                return reject(String::from(
+                    "FusedElementwise contains non-F32 or unlowered micro-op for strict silicon execution",
+                ));
+            }
+            Ok(())
+        }
+        op if is_silicon_f32_elementwise_opcode(op) || is_silicon_int32_elementwise_opcode(op) => {
+            Ok(())
+        }
+        _ => reject(format!(
+            "Opcode {:?} is not directly lowered to bare-metal {generation} DeepSea VLIW",
+            bundle.opcode
+        )),
     }
-    Ok(())
+}
+
+/// Validates operand/output shapes and HBM tile compatibility of `bundle` against `slots`.
+#[allow(clippy::too_many_lines)]
+fn validate_bundle_shapes_with_slots(
+    generation: TpuGeneration,
+    pc_idx: usize,
+    program: &CompiledProgram,
+    bundle: &TpuInstructionBundle,
+    slots: &SiliconDagSlotTable,
+) -> LibTpuResult<()> {
+    validate_bundle_supported_on_silicon(generation, pc_idx, bundle)?;
+    let reject = |reason: String| -> LibTpuResult<()> {
+        Err(LibTpuError::deepsea_hardware_isa_encode_error(
+            generation.short_name().to_owned(),
+            pc_idx as u64,
+            format!("{:?}", bundle.opcode),
+            String::from("shape_layout"),
+            0,
+            reason,
+        ))
+    };
+
+    if matches!(
+        bundle.opcode,
+        TpuOpCode::OutboundDma
+            | TpuOpCode::WaitDma
+            | TpuOpCode::SemaphoreSignal
+            | TpuOpCode::SemaphoreWait
+            | TpuOpCode::AfterAll
+            | TpuOpCode::OptimizationBarrier
+    ) {
+        return Ok(());
+    }
+
+    let out_sh = slots
+        .read_slots
+        .get(&bundle.output_slot)
+        .map(|(_, _, s)| s.clone())
+        .or_else(|| bundle.attrs.output_shape.clone())
+        .or_else(|| program.output_shapes.first().cloned())
+        .unwrap_or_else(|| make_static_shape(ElementType::F32, vec![1]));
+
+    match bundle.opcode {
+        TpuOpCode::Constant => {
+            if should_use_hardware_tiled_8x128_hbm(&out_sh) {
+                return reject(String::from(
+                    "Row-major CMEM constant literal cannot directly populate Tiled8x128 2D HBM tensor",
+                ));
+            }
+            Ok(())
+        }
+        TpuOpCode::DotGeneralF32 => {
+            let lhs_sh = bundle
+                .operand_slots
+                .first()
+                .and_then(|s| slots.read_slots.get(s))
+                .map(|(_, _, s)| s);
+            let rhs_sh = bundle
+                .operand_slots
+                .get(1)
+                .and_then(|s| slots.read_slots.get(s))
+                .map(|(_, _, s)| s);
+            let (Some(ls), Some(rs)) = (lhs_sh, rhs_sh) else {
+                return reject(String::from("DotGeneralF32 missing operand shapes"));
+            };
+            if ls.dims.len() != 2
+                || rs.dims.len() != 2
+                || out_sh.dims.len() != 2
+                || ls.element_type != rs.element_type
+                || !matches!(
+                    ls.element_type,
+                    ElementType::Bf16
+                        | ElementType::F32
+                        | ElementType::F8E4M3Fn
+                        | ElementType::F8E5M2
+                        | ElementType::S8
+                )
+                || !matches!(
+                    out_sh.element_type,
+                    ElementType::Bf16 | ElementType::F32 | ElementType::S32
+                )
+            {
+                return reject(String::from("Unsupported DotGeneralF32 rank or dtype combination"));
+            }
+            let (m, k, n) = extract_2d_mnk(ls, rs, &out_sh);
+            if m < 128
+                || k < 128
+                || n < 128
+                || (m % 128) != 0
+                || (k % 128) != 0
+                || (n % 128) != 0
+            {
+                return reject(format!(
+                    "Unaligned DotGeneralF32 dimensions ({m}x{k}x{n}) require padded host-offload"
+                ));
+            }
+            Ok(())
+        }
+        TpuOpCode::Identity
+        | TpuOpCode::Reshape
+        | TpuOpCode::BitcastConvert
+        | TpuOpCode::CustomCall => {
+            let Some(in_sh) = bundle
+                .operand_slots
+                .first()
+                .and_then(|s| slots.read_slots.get(s))
+                .map(|(_, _, s)| s)
+            else {
+                return reject(String::from("Unary alias/reshape missing input shape"));
+            };
+            if in_sh.unpadded_byte_size() != out_sh.unpadded_byte_size()
+                || should_use_hardware_tiled_8x128_hbm(in_sh)
+                    != should_use_hardware_tiled_8x128_hbm(&out_sh)
+            {
+                return reject(String::from(
+                    "Layout-changing Reshape/CustomCall across Tiled8x128 boundary requires untiling",
+                ));
+            }
+            Ok(())
+        }
+        TpuOpCode::Transpose => {
+            let Some(in_sh) = bundle
+                .operand_slots
+                .first()
+                .and_then(|s| slots.read_slots.get(s))
+                .map(|(_, _, s)| s)
+            else {
+                return reject(String::from("Transpose missing input shape"));
+            };
+            if in_sh.element_type != ElementType::F32
+                || out_sh.element_type != ElementType::F32
+                || in_sh.dims.as_slice() != [8, 128]
+                || out_sh.dims.as_slice() != [128, 8]
+                || matches!(generation, TpuGeneration::V4 | TpuGeneration::V4Lite)
+            {
+                return reject(String::from(
+                    "Multi-tile or non-[8,128] Transpose requires XLU multi-strip scatter",
+                ));
+            }
+            Ok(())
+        }
+        TpuOpCode::Convert => {
+            let Some(in_sh) = bundle
+                .operand_slots
+                .first()
+                .and_then(|s| slots.read_slots.get(s))
+                .map(|(_, _, s)| s)
+            else {
+                return reject(String::from("Convert missing input shape"));
+            };
+            let same_dtype = in_sh.dims == out_sh.dims && in_sh.element_type == out_sh.element_type;
+            let tiled_f32_to_bf16 = in_sh.dims == out_sh.dims
+                && should_use_hardware_tiled_8x128_hbm(in_sh)
+                && in_sh.element_type == ElementType::F32
+                && out_sh.element_type == ElementType::Bf16;
+            if !same_dtype && !tiled_f32_to_bf16 {
+                return reject(format!(
+                    "Convert {:?} -> {:?} on {:?} is not Tiled8x128 F32->BF16",
+                    in_sh.element_type, out_sh.element_type, in_sh.dims
+                ));
+            }
+            Ok(())
+        }
+        op if is_silicon_f32_elementwise_opcode(op) || op == TpuOpCode::FusedElementwise => {
+            if out_sh.element_type != ElementType::F32 || bundle.operand_slots.is_empty() {
+                return reject(String::from("F32 elementwise bundle requires F32 output and >= 1 input"));
+            }
+            for &op_slot in &bundle.operand_slots {
+                let Some((_, _, in_sh)) = slots.read_slots.get(&op_slot) else {
+                    return reject(String::from("Missing F32 operand slot shape"));
+                };
+                if in_sh.element_type != ElementType::F32 || in_sh.dims != out_sh.dims {
+                    return reject(String::from(
+                        "Mismatched or broadcasted operand shape in F32 elementwise bundle",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        op if is_silicon_int32_elementwise_opcode(op) => {
+            if !matches!(out_sh.element_type, ElementType::S32 | ElementType::U32)
+                || bundle.operand_slots.len() != 2
+            {
+                return reject(String::from("Int32 VPU bundle requires S32/U32 binary operands"));
+            }
+            for &op_slot in &bundle.operand_slots {
+                let Some((_, _, in_sh)) = slots.read_slots.get(&op_slot) else {
+                    return reject(String::from("Missing Int32 operand slot shape"));
+                };
+                if in_sh.element_type != out_sh.element_type || in_sh.dims != out_sh.dims {
+                    return reject(String::from("Mismatched Int32 operand shape"));
+                }
+            }
+            Ok(())
+        }
+        _ => reject(format!("Unsupported opcode {:?}", bundle.opcode)),
+    }
 }
 
 /// Lowers a general [`CompiledProgram`] DAG into unlinked kernel body VLIW bundles (`64`-B or `51`-B).
@@ -258,12 +550,13 @@ pub fn validate_bundle_supported_on_silicon(
 ///
 /// * `generation` - Target [`TpuGeneration`].
 /// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `program` - Source [`CompiledProgram`].
-/// * `slots` - Precomputed [`SiliconDagSlotTable`].
+/// * `program` - Compiled program DAG to lower.
+/// * `slots` - Allocated [`SiliconDagSlotTable`] mapping slots to SMEM/HBM regions.
 ///
 /// # Errors
 ///
-/// Returns [`LibTpuError`] if any instruction cannot be lowered onto physical `DeepSea` silicon.
+/// Returns [`LibTpuError::DeepseaHardwareIsaEncodeError`] if any opcode or shape cannot execute
+/// directly on bare-metal silicon, or [`LibTpuError`] if bundle encoding fails.
 pub fn lower_general_program_dag(
     generation: TpuGeneration,
     tpl: &ContinuationEnvelopeTemplate,
@@ -271,7 +564,7 @@ pub fn lower_general_program_dag(
     slots: &SiliconDagSlotTable,
 ) -> LibTpuResult<Vec<Vec<u8>>> {
     for (idx, b) in program.instruction_bundles.iter().enumerate() {
-        validate_bundle_supported_on_silicon(generation, idx, b)?;
+        validate_bundle_shapes_with_slots(generation, idx, program, b, slots)?;
     }
     if matches!(generation, TpuGeneration::V4 | TpuGeneration::V4Lite) {
         return lower_general_dag_pxc51(tpl, program, slots);
@@ -280,17 +573,6 @@ pub fn lower_general_program_dag(
 }
 
 /// Lowers a general [`CompiledProgram`] DAG onto `64`-byte `DeepSea` bundles (`V5e`, `V5p`, `V6e`, `V7x`).
-///
-/// # Arguments
-///
-/// * `generation` - Target [`TpuGeneration`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `program` - Source [`CompiledProgram`].
-/// * `slots` - Precomputed [`SiliconDagSlotTable`].
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 fn lower_general_dag_64(
     generation: TpuGeneration,
@@ -309,10 +591,9 @@ fn lower_general_dag_64(
     let hbm_shift = hbm_smem_to_dma_shift(generation);
     let mut out = Vec::with_capacity(program.instruction_bundles.len() * 48 + 24);
 
-    for sf in [53_u32, 54, 55, 56] {
+    for sf in [53_u32, 54, 55, 56, 57] {
         emit_public_access_64(&mut out, family, tpl, sf, true)?;
     }
-    // On V5p Megacore, load CORE_INDEX (`SMEM[1]`) into s27 and set `p4 = (s27 != 0)` so `!p4` gates unsplit HBM writes to TC0.
     if generation == TpuGeneration::V5p {
         let mut bc = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
         bc.emit_inst(
@@ -352,17 +633,23 @@ fn lower_general_dag_64(
             continue;
         }
 
-        // Route embedded DotGeneralF32 / Convolution / FlashAttentionFused MXU contractions through roofline MXU lowerer!
-        if matches!(
-            b.opcode,
-            TpuOpCode::DotGeneralF32 | TpuOpCode::Convolution | TpuOpCode::FlashAttentionFused
-        ) {
+        if b.opcode == TpuOpCode::DotGeneralF32 {
             let stage = build_embedded_gemm_stage(program, b, slots);
             let mxu_bundles = lower_silicon_gemm_stages(generation, tpl, &[stage])?;
             out.extend(mxu_bundles);
-            // Re-enable working sync flags 53..56 for subsequent elementwise bundles
-            for sf in [53_u32, 54, 55, 56] {
+            for sf in [53_u32, 54, 55, 56, 57] {
                 emit_public_access_64(&mut out, family, tpl, sf, true)?;
+            }
+            if generation == TpuGeneration::V5p {
+                let mut bcmp = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+                bcmp.emit_inst(
+                    Silicon64Inst::S0CmpIntNe,
+                    14,
+                    false,
+                    &[("pdst", 4), ("x", 27), ("y", 48)],
+                )?;
+                out.push(bcmp.finish_vec());
+                push_nops_64(&mut out, family, tpl, 2);
             }
             written_live_smem.push(stage.out_smem_word);
             continue;
@@ -376,7 +663,6 @@ fn lower_general_dag_64(
         let (dst_smem, dst_bytes) = slots.resolve_write_target(b.output_slot, default_bytes);
         written_live_smem.push(dst_smem);
 
-        // Constant bundle: DMA from CMEM (`SMEM[262,110] + c_off`) -> VMEM[0] -> HBM[dst_smem]
         if b.opcode == TpuOpCode::Constant {
             let (c_off, c_len) = slots
                 .constant_offsets
@@ -403,11 +689,8 @@ fn lower_general_dag_64(
         }
 
         let arity = b.operand_slots.len().min(3);
-        let in0_smem = b
-            .operand_slots
-            .first()
-            .and_then(|s| slots.read_slots.get(s))
-            .map_or(262_107, |&(w, _, _)| w);
+        let in0_entry = b.operand_slots.first().and_then(|s| slots.read_slots.get(s));
+        let in0_smem = in0_entry.map_or(262_107, |&(w, _, _)| w);
         let in1_smem = b
             .operand_slots
             .get(1)
@@ -430,10 +713,29 @@ fn lower_general_dag_64(
         push_nops_64(&mut out, family, tpl, 6);
         emit_shift_hbm_ptrs_64(&mut out, family, tpl, &[0, 1, 2, 3], hbm_shift)?;
 
+        // Dedicated `2:1` `Tiled8x128` `F32 -> BF16` 2D tile-row loop (`2 * tile_cols * 128` -> `tile_cols * 128` granules)
+        let out_entry = slots.read_slots.get(&b.output_slot);
+        let is_2to1_bf16_convert = b.opcode == TpuOpCode::Convert
+            && in0_entry.is_some_and(|(_, _, s)| s.element_type == ElementType::F32)
+            && out_entry.is_some_and(|(_, _, s)| s.element_type == ElementType::Bf16);
+        if is_2to1_bf16_convert {
+            let (rows, cols) = out_entry.map_or_else(
+                || (16_u32, (dst_bytes / 32).max(128)),
+                |(_, _, s)| {
+                    let r =
+                        u32::try_from(s.dims.first().copied().unwrap_or(16).max(16)).unwrap_or(16);
+                    let c = u32::try_from(s.dims.get(1).copied().unwrap_or(128).max(128))
+                        .unwrap_or(128);
+                    (r, c)
+                },
+            );
+            emit_tiled_f32_to_bf16_convert_64(&mut out, generation, family, tpl, rows, cols)?;
+            continue;
+        }
+
         emit_strip_mined_vector_op_64(&mut out, generation, family, tpl, b, arity, dst_bytes)?;
     }
 
-    // Handle pure passthrough / duplicate live-out slots that alias an input parameter or another output!
     for &(slot_id, out_smem, out_bytes) in &slots.live_outputs {
         if !written_live_smem.contains(&out_smem)
             && let Some(&(src_smem, _, _)) = slots.read_slots.get(&slot_id)
@@ -463,25 +765,13 @@ fn lower_general_dag_64(
         }
     }
 
-    for sf in [53_u32, 54, 55, 56] {
+    for sf in [53_u32, 54, 55, 56, 57] {
         emit_public_access_64(&mut out, family, tpl, sf, false)?;
     }
     Ok(out)
 }
 
 /// Shifts `sregs` left by `4` on `V5e` (`vlc`) to convert `512`-B `SMEM` words into `32`-B DMA granules.
-///
-/// # Arguments
-///
-/// * `out` - Destination bundle buffer list.
-/// * `family` - Target [`Silicon64Family`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `sregs` - Scalar registers to shift when `hbm_shift > 0`.
-/// * `hbm_shift` - Left-shift bit count (`4` on `V5e`, `0` otherwise).
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
 fn emit_shift_hbm_ptrs_64(
     out: &mut Vec<Vec<u8>>,
     family: Silicon64Family,
@@ -506,22 +796,141 @@ fn emit_shift_hbm_ptrs_64(
     Ok(())
 }
 
-/// Emits a hardware-looped `[8, 128]` (`4,096`-byte / `128`-granule) strip-mined VPU/EUP/XLU kernel
-/// for `bundle` (`s0 = in0`, `s1 = in1`, `s3 = in2`, `s2 = dst`).
-///
-/// # Arguments
-///
-/// * `out` - Destination bundle buffer list.
-/// * `generation` - Target [`TpuGeneration`].
-/// * `family` - Target [`Silicon64Family`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `bundle` - [`TpuInstructionBundle`] being lowered.
-/// * `arity` - Number of external input operands (`0..=3`).
-/// * `total_bytes` - Output byte length to compute and write back.
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
+/// Emits a 2D `2:1` hardware-looped `Tiled8x128` `F32 -> BF16` RNE conversion across
+/// `(bf16_tile_rows = rows / 16, tile_cols = cols / 128)` tiles, pairing `F32` tile-row bands
+/// `2 * tr` and `2 * tr + 1` (separated by `tile_cols * 128` `32`-B granules) into `BF16` band `tr`.
+#[allow(clippy::too_many_lines)]
+fn emit_tiled_f32_to_bf16_convert_64(
+    out: &mut Vec<Vec<u8>>,
+    generation: TpuGeneration,
+    family: Silicon64Family,
+    tpl: &ContinuationEnvelopeTemplate,
+    rows: u32,
+    cols: u32,
+) -> LibTpuResult<()> {
+    let bf16_tile_rows = (rows / 16).max(1);
+    let tile_cols = (cols / 128).max(1);
+    let row_gran_stride = tile_cols * 128;
+    emit_set_const_u32_64(out, family, tpl, 14, 0)?;
+    emit_set_const_u32_64(out, family, tpl, 15, 128)?;
+    emit_set_const_u32_64(out, family, tpl, 16, 256)?;
+    emit_set_const_u32_64(out, family, tpl, 12, 0)?;
+    emit_set_const_u32_64(out, family, tpl, 25, bf16_tile_rows)?;
+    emit_set_const_u32_64(out, family, tpl, 28, tile_cols)?;
+    let outer_pc = out.len();
+
+    {
+        let mut bs1 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+        bs1.emit_inst(
+            Silicon64Inst::S0IntAdd,
+            14,
+            false,
+            &[("dest", 1), ("x", 0), ("y", 48)],
+        )?;
+        out.push(bs1.finish_vec());
+        push_nops_64(out, family, tpl, 1);
+    }
+    emit_add_const_64(out, family, tpl, 1, row_gran_stride)?;
+    emit_set_const_u32_64(out, family, tpl, 11, 0)?;
+    let inner_pc = out.len();
+
+    let mut d_in0 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+    d_in0.emit_simple_dma_32b(0, 14, 128, 53, true)?;
+    out.push(d_in0.finish_vec());
+    let mut d_in1 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+    d_in1.emit_simple_dma_32b(1, 15, 128, 54, true)?;
+    out.push(d_in1.finish_vec());
+    emit_wait_and_reset_sync_64(out, family, tpl, 53, 128)?;
+    emit_wait_and_reset_sync_64(out, family, tpl, 54, 128)?;
+
+    {
+        let mut bl = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+        bl.set_imm(0, 8);
+        bl.emit_inst(
+            Silicon64Inst::Vl0Load,
+            14,
+            false,
+            &[("dest_vreg", 0), ("stride", 0), ("sublane_mask", 0), ("offset", 0)],
+        )?;
+        bl.emit_inst(
+            Silicon64Inst::Vl1Load,
+            14,
+            false,
+            &[("dest_vreg", 1), ("stride", 0), ("sublane_mask", 0), ("offset", 1)],
+        )?;
+        out.push(bl.finish_vec());
+    }
+    push_nops_64(out, family, tpl, 3);
+
+    {
+        let mut bp = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+        if family == Silicon64Family::Vxc {
+            bp.emit_inst(
+                Silicon64Inst::Va0PackF32ToBf16,
+                14,
+                false,
+                &[("dest", 2), ("x", 0), ("y_src", 0), ("y_vreg", 1)],
+            )?;
+        } else {
+            bp.emit_inst(
+                Silicon64Inst::Va0PackF32ToBf16,
+                14,
+                false,
+                &[("dest", 2), ("x", 0), ("y_vreg", 1)],
+            )?;
+        }
+        out.push(bp.finish_vec());
+    }
+    push_nops_64(out, family, tpl, 2);
+
+    {
+        let mut bs = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+        bs.set_imm(0, 16);
+        bs.emit_inst(
+            Silicon64Inst::VsStore,
+            14,
+            false,
+            &[("source_vreg", 2), ("stride", 0), ("sublane_mask", 0), ("offset", 1)],
+        )?;
+        out.push(bs.finish_vec());
+    }
+    push_nops_64(out, family, tpl, 2);
+
+    let mut dc = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+    dc.emit_simple_dma_32b(16, 2, 128, 55, false)?;
+    if generation == TpuGeneration::V5p {
+        dc.set_dma_predicate(4, true);
+        out.push(dc.finish_vec());
+        let sk_br = emit_placeholder_branch_64(out, family, tpl, 4, false)?;
+        emit_wait_and_reset_sync_64(out, family, tpl, 55, 128)?;
+        let after_pc = out.len();
+        patch_forward_branch_target_64(out, family, sk_br, after_pc);
+    } else {
+        out.push(dc.finish_vec());
+        emit_wait_and_reset_sync_64(out, family, tpl, 55, 128)?;
+    }
+
+    emit_add_const_64(out, family, tpl, 0, 128)?;
+    emit_add_const_64(out, family, tpl, 1, 128)?;
+    emit_add_const_64(out, family, tpl, 2, 128)?;
+    emit_loop_latch_64(out, family, tpl, 11, 28, 2, inner_pc)?;
+
+    {
+        let mut b_adv = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+        b_adv.emit_inst(
+            Silicon64Inst::S0IntAdd,
+            14,
+            false,
+            &[("dest", 0), ("x", 1), ("y", 48)],
+        )?;
+        out.push(b_adv.finish_vec());
+        push_nops_64(out, family, tpl, 1);
+    }
+    emit_loop_latch_64(out, family, tpl, 12, 25, 3, outer_pc)?;
+    Ok(())
+}
+
+/// Emits a hardware-looped `[8, 128]` (`4,096`-byte / `128`-granule) strip-mined VPU/EUP/XLU kernel.
 #[allow(clippy::too_many_lines)]
 fn emit_strip_mined_vector_op_64(
     out: &mut Vec<Vec<u8>>,
@@ -532,7 +941,6 @@ fn emit_strip_mined_vector_op_64(
     arity: usize,
     total_bytes: u32,
 ) -> LibTpuResult<()> {
-    // VMEM scratch regions (in 32-B granules): s14 = 0 (sublane 0), s15 = 128 (sublane 8), s16 = 256 (sublane 16), s17 = 384 (sublane 24)
     emit_set_const_u32_64(out, family, tpl, 14, 0)?;
     emit_set_const_u32_64(out, family, tpl, 15, 128)?;
     emit_set_const_u32_64(out, family, tpl, 16, 256)?;
@@ -558,27 +966,22 @@ fn emit_strip_mined_vector_op_64(
     }
 
     if tail_bytes > 0 || full_strips == 0 {
-        let gran = tail_bytes.max(4).div_ceil(32).max(1);
+        let min_hbm_gran = if generation == TpuGeneration::V5e {
+            16_u32
+        } else {
+            1_u32
+        };
+        let gran = tail_bytes
+            .max(4)
+            .div_ceil(32)
+            .max(1)
+            .next_multiple_of(min_hbm_gran);
         emit_single_strip_body_64(out, generation, family, tpl, bundle, arity, gran)?;
     }
     Ok(())
 }
 
 /// Emits one `granules_32b` (`1..=128`) DMA-load -> VPU/EUP/XLU compute -> DMA-store strip (`64`-byte ISA).
-///
-/// # Arguments
-///
-/// * `out` - Destination bundle buffer list.
-/// * `generation` - Target [`TpuGeneration`].
-/// * `family` - Target [`Silicon64Family`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `bundle` - [`TpuInstructionBundle`] being lowered.
-/// * `arity` - Number of external input operands (`0..=3`).
-/// * `granules_32b` - `32`-byte DMA transfer granule count for this strip (`1..=128`).
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
 fn emit_single_strip_body_64(
     out: &mut Vec<Vec<u8>>,
     generation: TpuGeneration,
@@ -588,7 +991,6 @@ fn emit_single_strip_body_64(
     arity: usize,
     granules_32b: u32,
 ) -> LibTpuResult<()> {
-    // 1. Async HBM -> VMEM DMA for inputs (or CMEM constant in s0 when arity == 0 && opcode == Constant)
     if arity >= 1 || bundle.opcode == TpuOpCode::Constant {
         let mut d0 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
         d0.emit_simple_dma_32b(0, 14, granules_32b, 53, true)?;
@@ -614,7 +1016,6 @@ fn emit_single_strip_body_64(
         emit_wait_and_reset_sync_64(out, family, tpl, 56, granules_32b)?;
     }
 
-    // 2. Load v0 (sublane 0), v1 (sublane 8), v3 (sublane 24)
     {
         let mut bl = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
         bl.set_imm(0, 8);
@@ -647,11 +1048,9 @@ fn emit_single_strip_body_64(
     }
     push_nops_64(out, family, tpl, 3);
 
-    // 3. Execute VPU / EUP / XLU / FusedElementwiseDag into `v2`!
     emit_vpu_eup_xlu_compute_64(out, family, tpl, bundle)?;
     push_nops_64(out, family, tpl, 3);
 
-    // 4. Store `v2` -> VMEM[sublane 16] (`s16 = 256` granules)
     {
         let mut bs = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
         bs.set_imm(0, 16);
@@ -665,44 +1064,23 @@ fn emit_single_strip_body_64(
     }
     push_nops_64(out, family, tpl, 2);
 
-    // 5. Writeback VMEM[256] -> HBM[s2] on sf=55 (gated on `!p4` on V5p Megacore so TC1 does not race TC0!)
     let mut dc = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
     dc.emit_simple_dma_32b(16, 2, granules_32b, 55, false)?;
     if generation == TpuGeneration::V5p {
-        write_bitruns_u64(
-            &mut dc.bytes,
-            &[
-                BitRun { src_bit: 0, dst_bit: 499, width: 4 },
-                BitRun { src_bit: 4, dst_bit: 503, width: 1 },
-            ],
-            0x14,
-        );
+        dc.set_dma_predicate(4, true);
         out.push(dc.finish_vec());
-        let mut b_sk = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
-        b_sk.set_imm(0, 2);
-        b_sk.emit_inst(Silicon64Inst::S0BranchRel, 4, false, &[])?;
-        out.push(b_sk.finish_vec());
-        push_nops_64(out, family, tpl, 3);
+        let sk_br = emit_placeholder_branch_64(out, family, tpl, 4, false)?;
+        emit_wait_and_reset_sync_64(out, family, tpl, 55, granules_32b)?;
+        let after_pc = out.len();
+        patch_forward_branch_target_64(out, family, sk_br, after_pc);
     } else {
         out.push(dc.finish_vec());
+        emit_wait_and_reset_sync_64(out, family, tpl, 55, granules_32b)?;
     }
-    emit_wait_and_reset_sync_64(out, family, tpl, 55, granules_32b)?;
     Ok(())
 }
 
 /// Emits the register-to-register VPU/EUP/XLU micro-sequence computing `v2` from `(v0, v1, v3)` (`64`-byte ISA).
-///
-/// # Arguments
-///
-/// * `out` - Destination bundle buffer list.
-/// * `family` - Target [`Silicon64Family`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `bundle` - [`TpuInstructionBundle`] being lowered.
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
-#[allow(clippy::too_many_lines)]
 fn emit_vpu_eup_xlu_compute_64(
     out: &mut Vec<Vec<u8>>,
     family: Silicon64Family,
@@ -714,22 +1092,10 @@ fn emit_vpu_eup_xlu_compute_64(
     {
         return emit_fused_dag_micro_ops_64(out, family, tpl, &dag.ops, dag.output_reg);
     }
-    emit_single_opcode_vreg_64(out, family, tpl, bundle.opcode, 2, 0, 1, 3, bundle)
+    emit_single_opcode_vreg_64(out, family, tpl, bundle.opcode, 2, 0, 1, 3)
 }
 
-/// Lowers a register-resident [`FusedMicroInstruction`] sequence (`local_regs` mapped to `v16..v60`, result moved to `v2`).
-///
-/// # Arguments
-///
-/// * `out` - Destination bundle buffer list.
-/// * `family` - Target [`Silicon64Family`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `ops` - Ordered [`FusedMicroInstruction`] steps.
-/// * `output_reg` - Final local register index copied into `v2`.
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
+/// Lowers a register-resident [`FusedMicroInstruction`] sequence (`local_regs` mapped to `v16..v55`, result moved to `v2`).
 fn emit_fused_dag_micro_ops_64(
     out: &mut Vec<Vec<u8>>,
     family: Silicon64Family,
@@ -737,45 +1103,38 @@ fn emit_fused_dag_micro_ops_64(
     ops: &[FusedMicroInstruction],
     output_reg: u16,
 ) -> LibTpuResult<()> {
-    let map_src = |out_buf: &mut Vec<Vec<u8>>, src: FusedOperandSource, scratch_v: u64| -> LibTpuResult<u64> {
-        match src {
-            FusedOperandSource::ExternalInput(0) => Ok(0),
-            FusedOperandSource::ExternalInput(1) => Ok(1),
-            FusedOperandSource::ExternalInput(_) => Ok(3),
-            FusedOperandSource::LocalReg(r) => Ok(16 + (u64::from(r) % 44)),
-            FusedOperandSource::InlineConstF32(bits) => {
-                let mut bc = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
-                bc.set_imm(0, bits & 0xFFFF);
-                bc.set_imm(1, (bits >> 16) & 0xFFFF);
-                bc.emit_inst(
-                    Silicon64Inst::Va0Move,
-                    14,
-                    false,
-                    &[("dest", scratch_v), ("y_src", 25), ("y_vreg", 0)],
-                )?;
-                out_buf.push(bc.finish_vec());
-                push_nops_64(out_buf, family, tpl, 2);
-                Ok(scratch_v)
+    let map_src =
+        |out_buf: &mut Vec<Vec<u8>>, src: FusedOperandSource, scratch_v: u64| -> LibTpuResult<u64> {
+            match src {
+                FusedOperandSource::ExternalInput(0) => Ok(0),
+                FusedOperandSource::ExternalInput(1) => Ok(1),
+                FusedOperandSource::ExternalInput(_) => Ok(3),
+                FusedOperandSource::LocalReg(r) => Ok(16 + (u64::from(r) % 40)),
+                FusedOperandSource::InlineConstF32(bits) => {
+                    let mut bc = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+                    bc.set_imm(0, bits & 0xFFFF);
+                    bc.set_imm(1, (bits >> 16) & 0xFFFF);
+                    bc.emit_inst(
+                        Silicon64Inst::Va0Move,
+                        14,
+                        false,
+                        &[("dest", scratch_v), ("y_src", 25), ("y_vreg", 0)],
+                    )?;
+                    out_buf.push(bc.finish_vec());
+                    push_nops_64(out_buf, family, tpl, 2);
+                    Ok(scratch_v)
+                }
             }
-        }
-    };
-    let dummy_bundle = TpuInstructionBundle {
-        pc_offset: 0,
-        opcode: TpuOpCode::Identity,
-        operand_slots: Vec::new(),
-        output_slot: 0,
-        sync_flag_id: 0,
-        attrs: InstructionAttrs::default(),
-    };
+        };
     for mop in ops {
-        let vx = map_src(out, mop.src0, 61)?;
-        let vy = map_src(out, mop.src1, 62)?;
-        let vz = map_src(out, mop.src2, 63)?;
-        let vdst = 16 + (u64::from(mop.dst_reg) % 44);
-        emit_single_opcode_vreg_64(out, family, tpl, mop.opcode, vdst, vx, vy, vz, &dummy_bundle)?;
+        let vx = map_src(out, mop.src0, 56)?;
+        let vy = map_src(out, mop.src1, 57)?;
+        let vz = map_src(out, mop.src2, 58)?;
+        let vdst = 16 + (u64::from(mop.dst_reg) % 40);
+        emit_single_opcode_vreg_64(out, family, tpl, mop.opcode, vdst, vx, vy, vz)?;
         push_nops_64(out, family, tpl, 2);
     }
-    let final_v = 16 + (u64::from(output_reg) % 44);
+    let final_v = 16 + (u64::from(output_reg) % 40);
     let mut mv = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
     mv.emit_inst(
         Silicon64Inst::Va0Move,
@@ -787,23 +1146,7 @@ fn emit_fused_dag_micro_ops_64(
     Ok(())
 }
 
-/// Emits a `64`-byte ISA VPU/EUP/XLU vector operation `v_dst = opcode(v_x, v_y, v_z)`.
-///
-/// # Arguments
-///
-/// * `out` - Destination bundle buffer list.
-/// * `family` - Target [`Silicon64Family`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `opcode` - [`TpuOpCode`] to emit.
-/// * `v_dst` - Destination `VREG` (`0..=63`).
-/// * `v_x` - First source `VREG` (`0..=63`).
-/// * `v_y` - Second source `VREG` (`0..=63`).
-/// * `v_z` - Third source `VREG` (`0..=63`).
-/// * `bundle` - Enclosing [`TpuInstructionBundle`] for dtype/attribute inspection.
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
+/// Emits a `64`-byte ISA VPU/EUP/XLU vector operation `v_dst = opcode(v_x, v_y, v_z)` using scratch `v59..v63`.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn emit_single_opcode_vreg_64(
     out: &mut Vec<Vec<u8>>,
@@ -814,11 +1157,10 @@ fn emit_single_opcode_vreg_64(
     v_x: u64,
     v_y: u64,
     v_z: u64,
-    bundle: &TpuInstructionBundle,
 ) -> LibTpuResult<()> {
     let mut b = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
     match opcode {
-        TpuOpCode::AddF32 | TpuOpCode::ReduceSumF32 | TpuOpCode::TraceSum => {
+        TpuOpCode::AddF32 => {
             b.emit_inst(
                 Silicon64Inst::Va0F32Add,
                 14,
@@ -828,15 +1170,16 @@ fn emit_single_opcode_vreg_64(
             out.push(b.finish_vec());
         }
         TpuOpCode::SubF32 => {
+            // DeepSea `Va0F32Sub` (`vector_float_subtract` / `vector_f32_subtract`) computes `dest = y - x`.
             b.emit_inst(
                 Silicon64Inst::Va0F32Sub,
                 14,
                 false,
-                &[("dest", v_dst), ("x", v_x), ("y_src", 0), ("y_vreg", v_y)],
+                &[("dest", v_dst), ("x", v_y), ("y_src", 0), ("y_vreg", v_x)],
             )?;
             out.push(b.finish_vec());
         }
-        TpuOpCode::MulF32 | TpuOpCode::OuterProductF32 | TpuOpCode::SlicedDiagonalDot => {
+        TpuOpCode::MulF32 => {
             b.emit_inst(
                 Silicon64Inst::Va0F32Mul,
                 14,
@@ -845,7 +1188,7 @@ fn emit_single_opcode_vreg_64(
             )?;
             out.push(b.finish_vec());
         }
-        TpuOpCode::MaxF32 | TpuOpCode::ReduceMax => {
+        TpuOpCode::MaxF32 => {
             b.emit_inst(
                 Silicon64Inst::Va0F32Max,
                 14,
@@ -854,7 +1197,7 @@ fn emit_single_opcode_vreg_64(
             )?;
             out.push(b.finish_vec());
         }
-        TpuOpCode::MinF32 | TpuOpCode::ReduceMin => {
+        TpuOpCode::MinF32 => {
             b.emit_inst(
                 Silicon64Inst::Va0F32Min,
                 14,
@@ -890,7 +1233,7 @@ fn emit_single_opcode_vreg_64(
             )?;
             out.push(b.finish_vec());
         }
-        TpuOpCode::XorBytes | TpuOpCode::Threefry2x32Fused | TpuOpCode::RngBitGenerator => {
+        TpuOpCode::XorBytes => {
             b.emit_inst(
                 Silicon64Inst::Va0BitXor,
                 14,
@@ -911,24 +1254,6 @@ fn emit_single_opcode_vreg_64(
         TpuOpCode::Or => {
             b.emit_inst(
                 Silicon64Inst::Va0BitOr,
-                14,
-                false,
-                &[("dest", v_dst), ("x", v_x), ("y_src", 0), ("y_vreg", v_y)],
-            )?;
-            out.push(b.finish_vec());
-        }
-        TpuOpCode::ShiftLeft => {
-            b.emit_inst(
-                Silicon64Inst::Va0Shl,
-                14,
-                false,
-                &[("dest", v_dst), ("x", v_x), ("y_src", 0), ("y_vreg", v_y)],
-            )?;
-            out.push(b.finish_vec());
-        }
-        TpuOpCode::ShiftRightLogical | TpuOpCode::ShiftRightArithmetic => {
-            b.emit_inst(
-                Silicon64Inst::Va0Shr,
                 14,
                 false,
                 &[("dest", v_dst), ("x", v_x), ("y_src", 0), ("y_vreg", v_y)],
@@ -957,32 +1282,109 @@ fn emit_single_opcode_vreg_64(
             out.push(b.finish_vec());
         }
         TpuOpCode::DivF32 => {
+            // 2-step Newton-Raphson reciprocal refinement: `y_{k+1} = y_k * (2.0 - v_y * y_k)`
             emit_eup_unary_64(out, family, tpl, Silicon64Inst::Va3EupRcp, 60, v_y)?;
-            let mut bm = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
-            bm.emit_inst(
+            push_nops_64(out, family, tpl, 2);
+            let mut b_two = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+            b_two.set_imm(1, 0x4000);
+            b_two.emit_inst(
+                Silicon64Inst::Va0Move,
+                14,
+                false,
+                &[("dest", 61), ("y_src", 25), ("y_vreg", 0)],
+            )?;
+            out.push(b_two.finish_vec());
+            push_nops_64(out, family, tpl, 2);
+            for _ in 0..2_u8 {
+                let mut bm0 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+                bm0.emit_inst(
+                    Silicon64Inst::Va0F32Mul,
+                    14,
+                    false,
+                    &[("dest", 59), ("x", v_y), ("y_src", 0), ("y_vreg", 60)],
+                )?;
+                out.push(bm0.finish_vec());
+                push_nops_64(out, family, tpl, 2);
+                let mut bs0 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+                bs0.emit_inst(
+                    Silicon64Inst::Va0F32Sub,
+                    14,
+                    false,
+                    &[("dest", 59), ("x", 59), ("y_src", 0), ("y_vreg", 61)],
+                )?;
+                out.push(bs0.finish_vec());
+                push_nops_64(out, family, tpl, 2);
+                let mut bm1 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+                bm1.emit_inst(
+                    Silicon64Inst::Va0F32Mul,
+                    14,
+                    false,
+                    &[("dest", 60), ("x", 60), ("y_src", 0), ("y_vreg", 59)],
+                )?;
+                out.push(bm1.finish_vec());
+                push_nops_64(out, family, tpl, 2);
+            }
+            let mut b_fin = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+            b_fin.emit_inst(
                 Silicon64Inst::Va0F32Mul,
                 14,
                 false,
                 &[("dest", v_dst), ("x", v_x), ("y_src", 0), ("y_vreg", 60)],
             )?;
-            out.push(bm.finish_vec());
+            out.push(b_fin.finish_vec());
         }
         TpuOpCode::Rsqrt => {
-            emit_eup_unary_64(out, family, tpl, Silicon64Inst::Va3EupRsqrt, v_dst, v_x)?;
-        }
-        TpuOpCode::Sqrt => {
+            // 1-step Newton-Raphson rsqrt refinement: `y1 = y0 * (1.5 - 0.5 * x * y0 * y0)`
             emit_eup_unary_64(out, family, tpl, Silicon64Inst::Va3EupRsqrt, 60, v_x)?;
-            let mut bm = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
-            bm.emit_inst(
+            push_nops_64(out, family, tpl, 2);
+            let mut bm0 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+            bm0.emit_inst(
                 Silicon64Inst::Va0F32Mul,
                 14,
                 false,
-                &[("dest", v_dst), ("x", v_x), ("y_src", 0), ("y_vreg", 60)],
+                &[("dest", 59), ("x", v_x), ("y_src", 0), ("y_vreg", 60)],
             )?;
-            out.push(bm.finish_vec());
+            out.push(bm0.finish_vec());
+            push_nops_64(out, family, tpl, 2);
+            let mut bm1 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+            bm1.emit_inst(
+                Silicon64Inst::Va0F32Mul,
+                14,
+                false,
+                &[("dest", 59), ("x", 59), ("y_src", 0), ("y_vreg", 60)],
+            )?;
+            out.push(bm1.finish_vec());
+            push_nops_64(out, family, tpl, 2);
+            let mut bm2 = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+            bm2.set_imm(1, 0xBF00); // -0.5_f32
+            bm2.emit_inst(
+                Silicon64Inst::Va0F32Mul,
+                14,
+                false,
+                &[("dest", 59), ("x", 59), ("y_src", 25), ("y_vreg", 0)],
+            )?;
+            out.push(bm2.finish_vec());
+            push_nops_64(out, family, tpl, 2);
+            let mut ba = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+            ba.set_imm(1, 0x3FC0); // 1.5_f32
+            ba.emit_inst(
+                Silicon64Inst::Va0F32Add,
+                14,
+                false,
+                &[("dest", 59), ("x", 59), ("y_src", 25), ("y_vreg", 0)],
+            )?;
+            out.push(ba.finish_vec());
+            push_nops_64(out, family, tpl, 2);
+            let mut b_fin = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
+            b_fin.emit_inst(
+                Silicon64Inst::Va0F32Mul,
+                14,
+                false,
+                &[("dest", v_dst), ("x", 60), ("y_src", 0), ("y_vreg", 59)],
+            )?;
+            out.push(b_fin.finish_vec());
         }
-        TpuOpCode::ExpF32 | TpuOpCode::Expm1 | TpuOpCode::Logistic => {
-            // x * LOG2_E (0x3FB8_AA3B) -> Va3EupExp2 -> pop
+        TpuOpCode::ExpF32 => {
             b.set_imm(0, 0xAA3B);
             b.set_imm(1, 0x3FB8);
             b.emit_inst(
@@ -995,8 +1397,9 @@ fn emit_single_opcode_vreg_64(
             push_nops_64(out, family, tpl, 2);
             emit_eup_unary_64(out, family, tpl, Silicon64Inst::Va3EupExp2, v_dst, 60)?;
         }
-        TpuOpCode::Log | TpuOpCode::Log1p => {
+        TpuOpCode::Log => {
             emit_eup_unary_64(out, family, tpl, Silicon64Inst::Va3EupLog2, 60, v_x)?;
+            push_nops_64(out, family, tpl, 2);
             let mut bm = SiliconBundleBuilder64::new_nop(family, tpl.nop_bundle);
             bm.set_imm(0, 0x7218);
             bm.set_imm(1, 0x3F31);
@@ -1008,12 +1411,7 @@ fn emit_single_opcode_vreg_64(
             )?;
             out.push(bm.finish_vec());
         }
-        TpuOpCode::TanhF32
-        | TpuOpCode::Sine
-        | TpuOpCode::Cosine
-        | TpuOpCode::Tan
-        | TpuOpCode::Erf
-        | TpuOpCode::Erfc => {
+        TpuOpCode::TanhF32 => {
             emit_eup_unary_64(out, family, tpl, Silicon64Inst::Va3EupTanh, v_dst, v_x)?;
         }
         TpuOpCode::Transpose => {
@@ -1034,38 +1432,6 @@ fn emit_single_opcode_vreg_64(
             )?;
             out.push(bp.finish_vec());
         }
-        TpuOpCode::Convert => {
-            let to_bf16 = bundle
-                .attrs
-                .output_shape
-                .as_ref()
-                .is_some_and(|s| s.element_type == ElementType::Bf16);
-            if to_bf16 {
-                if family == Silicon64Family::Vxc {
-                    b.emit_inst(
-                        Silicon64Inst::Va0PackF32ToBf16,
-                        14,
-                        false,
-                        &[("dest", v_dst), ("x", v_x), ("y_src", 0), ("y_vreg", v_x)],
-                    )?;
-                } else {
-                    b.emit_inst(
-                        Silicon64Inst::Va0PackF32ToBf16,
-                        14,
-                        false,
-                        &[("dest", v_dst), ("x", v_x), ("y_vreg", v_x)],
-                    )?;
-                }
-            } else {
-                b.emit_inst(
-                    Silicon64Inst::Va0Move,
-                    14,
-                    false,
-                    &[("dest", v_dst), ("y_src", 0), ("y_vreg", v_x)],
-                )?;
-            }
-            out.push(b.finish_vec());
-        }
         _ => {
             b.emit_inst(
                 Silicon64Inst::Va0Move,
@@ -1080,19 +1446,6 @@ fn emit_single_opcode_vreg_64(
 }
 
 /// Emits a hardware `EUP` unary instruction (`Va3Eup*`) followed by `Vr0PopEupResult` (`64`-byte ISA).
-///
-/// # Arguments
-///
-/// * `out` - Destination bundle buffer list.
-/// * `family` - Target [`Silicon64Family`].
-/// * `tpl` - Loaded [`ContinuationEnvelopeTemplate`].
-/// * `eup_inst` - Hardware `EUP` [`Silicon64Inst`] (`Va3EupRcp`, `Va3EupRsqrt`, `Va3EupExp2`, `Va3EupLog2`, `Va3EupTanh`).
-/// * `v_dst` - Destination `VREG`.
-/// * `v_src` - Input `VREG`.
-///
-/// # Errors
-///
-/// Returns [`LibTpuError`] if bundle encoding fails.
 fn emit_eup_unary_64(
     out: &mut Vec<Vec<u8>>,
     family: Silicon64Family,
@@ -1111,13 +1464,7 @@ fn emit_eup_unary_64(
     Ok(())
 }
 
-/// Extracts a [`SiliconGemmStageSpec`] for an embedded `DotGeneralF32` / `Convolution` / `FlashAttentionFused` bundle.
-///
-/// # Arguments
-///
-/// * `program` - Enclosing [`CompiledProgram`].
-/// * `bundle` - Contraction [`TpuInstructionBundle`].
-/// * `slots` - Resolved [`SiliconDagSlotTable`].
+/// Extracts a [`SiliconGemmStageSpec`] for an embedded `DotGeneralF32` bundle.
 #[allow(clippy::cast_possible_truncation)]
 pub(super) fn build_embedded_gemm_stage(
     program: &CompiledProgram,
@@ -1170,27 +1517,11 @@ pub(super) fn build_embedded_gemm_stage(
 }
 
 /// Extracts `(M, K, N)` dimensions (`>= 1`) from `(lhs_sh, rhs_sh, out_sh)`.
-///
-/// # Arguments
-///
-/// * `lhs_sh` - Left-hand operand [`Shape`].
-/// * `rhs_sh` - Right-hand operand [`Shape`].
-/// * `out_sh` - Result [`Shape`].
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn extract_2d_mnk(lhs_sh: &Shape, rhs_sh: &Shape, out_sh: &Shape) -> (u32, u32, u32) {
-    let m = lhs_sh
-        .dims
-        .first()
-        .copied()
-        .unwrap_or(1)
-        .max(1) as u32;
-    let k = lhs_sh
-        .dims
-        .last()
-        .copied()
-        .unwrap_or(1)
-        .max(1) as u32;
+    let m = lhs_sh.dims.first().copied().unwrap_or(1).max(1) as u32;
+    let k = lhs_sh.dims.last().copied().unwrap_or(1).max(1) as u32;
     let n = out_sh
         .dims
         .last()

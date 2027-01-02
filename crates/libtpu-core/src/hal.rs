@@ -202,8 +202,8 @@ pub use self::physical_dispatcher::{
 pub use self::pxc_uhi_driver::{
     MockPxcUhiBar2Responder, PXC_BAR2_DIRECT_WRITE_QUEUE_BASE, PXC_BAR2_HOST_QUEUE_BASE,
     PXC_BAR2_HOST_QUEUE_COUNT, PXC_BAR2_HOST_QUEUE_STRIDE, PXC_BAR2_MAGIC_QUEUE_0_BASE,
-    PXC_BAR2_UHI_SYNC_FLAG_BASE, PXC_BAR2_UHI_SYNC_FLAG_IRQ_BASE, PxcCoreId, PxcDmaMemoryId,
-    PxcHostQueueOffsets, PxcUhiDriver,
+    PXC_BAR2_OUTFEED_QUEUE_0_BASE, PXC_BAR2_UHI_SYNC_FLAG_BASE, PXC_BAR2_UHI_SYNC_FLAG_IRQ_BASE,
+    PxcCoreId, PxcDmaMemoryId, PxcHostQueueOffsets, PxcUhiDriver,
 };
 pub use self::vf_firmware_queue::{
     CommandQueueEntry, DiscoveredVfAttributes, FW_COMMAND_ENTRY_BYTES, FW_COMMAND_RING_IOVA,
@@ -220,8 +220,8 @@ pub use self::vf_firmware_queue::{
 };
 pub use self::hbm_layout_tiler::{
     HbmTileGeometry, HostMatrixOrder, PARALLEL_HBM_TILER_THRESHOLD_BYTES,
-    element_bytes_and_pack_factor, select_hbm_tiler_isa, tile_host_matrix_to_hbm,
-    tiled_hbm_footprint_bytes, untile_hbm_to_host_matrix,
+    element_bytes_and_pack_factor, select_hbm_tiler_isa, should_use_hardware_tiled_8x128_hbm,
+    tile_host_matrix_to_hbm, tiled_hbm_footprint_bytes, untile_hbm_to_host_matrix,
 };
 pub use self::physical_chip_dma::{
     DEFAULT_PHYSICAL_DMA_BOUNCE_BYTES, PHYSICAL_DMA_BOUNCE_IOVA, PhysicalChipDmaSession,

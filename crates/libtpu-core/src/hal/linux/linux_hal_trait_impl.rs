@@ -672,12 +672,17 @@ impl TpuHal for LinuxDeviceHal {
         }
         if self.should_use_physical_hw_dispatch(device_id) {
             let _dispatch_guard = self.dispatch_lock.lock();
+            let eff_timeout_ms = if self.has_continuation_engine(device_id) {
+                self.hw_dispatch_timeout_ms.max(30_000)
+            } else {
+                self.hw_dispatch_timeout_ms
+            };
             self.submit_physical_asic_program(
                 device_id,
                 program,
                 inputs,
                 outputs,
-                self.hw_dispatch_timeout_ms,
+                eff_timeout_ms,
             )?;
             return Ok(None);
         }
@@ -1231,6 +1236,7 @@ impl TpuHal for LinuxDeviceHal {
     fn uses_bare_metal_physical_ici(&self, device_id: DeviceId) -> bool {
         self.compute_execution_provenance(device_id)
             == crate::types::ComputeExecutionProvenance::PhysicalAsicTensorCore
+            && !self.has_continuation_engine(device_id)
     }
 
     fn sample_volatile_silicon_gcsr_snapshot(

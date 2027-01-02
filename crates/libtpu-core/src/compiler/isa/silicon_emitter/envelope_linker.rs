@@ -42,6 +42,73 @@ pub fn read_bitruns_u64(bundle: &[u8], runs: &[BitRun]) -> u64 {
     acc
 }
 
+/// Clears any bit in `runs` that has NOT yet been explicitly marked in `written_mask`.
+///
+/// # Arguments
+///
+/// * `bundle` - Mutable little-endian hardware VLIW bundle bytes (`64` B or `51` B).
+/// * `written_mask` - Per-byte bitmask tracking bits explicitly written by earlier co-issued slots.
+/// * `runs` - Contiguous [`BitRun`] slices defining the operand bit positions.
+fn clear_unwritten_bitruns(bundle: &mut [u8], written_mask: &[u8], runs: &[BitRun]) {
+    for run in runs {
+        for i in 0..u16::from(run.width) {
+            let dst = usize::from(run.dst_bit.saturating_add(i));
+            let byte_idx = dst >> 3;
+            let bit_mask = 1_u8 << (dst & 7);
+            let already_written = written_mask
+                .get(byte_idx)
+                .is_some_and(|&m| (m & bit_mask) != 0);
+            if !already_written && let Some(byte_ref) = bundle.get_mut(byte_idx) {
+                *byte_ref &= !bit_mask;
+            }
+        }
+    }
+}
+
+/// Writes `value` across `runs` into `bundle`, recording every written bit in `written_mask` and
+/// returning `false` if any bit was already written with a conflicting value by an earlier slot.
+///
+/// # Arguments
+///
+/// * `bundle` - Mutable little-endian hardware VLIW bundle bytes (`64` B or `51` B).
+/// * `written_mask` - Mutable per-byte bitmask tracking explicitly written operand bits.
+/// * `runs` - Contiguous [`BitRun`] slices defining the operand bit positions.
+/// * `value` - Unsigned value to scatter into `bundle`.
+fn write_checked_bitruns_u64(
+    bundle: &mut [u8],
+    written_mask: &mut [u8],
+    runs: &[BitRun],
+    value: u64,
+) -> bool {
+    for run in runs {
+        for i in 0..u16::from(run.width) {
+            let dst = usize::from(run.dst_bit.saturating_add(i));
+            let src = u32::from(run.src_bit.saturating_add(i));
+            let want_one = src < 64 && ((value >> src) & 1) != 0;
+            let byte_idx = dst >> 3;
+            let bit_mask = 1_u8 << (dst & 7);
+            if let (Some(b_ref), Some(m_ref)) =
+                (bundle.get_mut(byte_idx), written_mask.get_mut(byte_idx))
+            {
+                if (*m_ref & bit_mask) != 0 {
+                    let cur_one = (*b_ref & bit_mask) != 0;
+                    if cur_one != want_one {
+                        return false;
+                    }
+                } else {
+                    if want_one {
+                        *b_ref |= bit_mask;
+                    } else {
+                        *b_ref &= !bit_mask;
+                    }
+                    *m_ref |= bit_mask;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Writes an unsigned integer (`<= 64` bits) across ordered [`BitRun`] slices in `bundle`.
 ///
 /// # Arguments
@@ -170,6 +237,8 @@ pub struct SiliconBundleBuilder64 {
     pub bytes: [u8; 64],
     /// Bitmask of occupied functional-unit slots in this bundle.
     occupied_slots: u16,
+    /// Per-bit mask tracking explicitly written operand fields across co-issued instructions.
+    written_field_mask: [u8; 64],
 }
 
 impl SiliconBundleBuilder64 {
@@ -222,6 +291,7 @@ impl SiliconBundleBuilder64 {
             family,
             bytes,
             occupied_slots: 0,
+            written_field_mask: [0_u8; 64],
         }
     }
 
@@ -295,12 +365,25 @@ impl SiliconBundleBuilder64 {
                 format!("Instruction {inst:?} is not supported on {:?}", self.family),
             )
         })?;
-        // Clear all operand bits of this instruction first, then apply op_val and explicit fields.
+        // Clear only untouched operand bits so shared bundle VREG read ports written by earlier co-issued slots survive.
         for f in spec.fields {
-            write_bitruns_u64(&mut self.bytes, f.runs, 0);
+            clear_unwritten_bitruns(&mut self.bytes, &self.written_field_mask, f.runs);
         }
         apply_opcode_pattern(&mut self.bytes, &spec.op_mask, &spec.op_val);
         let pred_spec = slot_pred_spec_64(self.family, slot);
+        if pred_inv && !pred_spec.pred_runs.is_empty() && pred_spec.pred_inv_runs.is_empty() {
+            return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+                format!("{:?}", self.family),
+                0,
+                spec.mnemonic.to_owned(),
+                String::from("pred_inv"),
+                u64::from(pred),
+                format!(
+                    "Slot {slot:?} lacks a predicate-invert bit on {:?}; use a complementary predicate instead",
+                    self.family
+                ),
+            ));
+        }
         if !pred_spec.pred_runs.is_empty() {
             write_bitruns_u64(&mut self.bytes, pred_spec.pred_runs, u64::from(pred & 0xF));
         }
@@ -322,10 +405,149 @@ impl SiliconBundleBuilder64 {
                         format!("Unknown operand '{fname}' on {}", spec.mnemonic),
                     )
                 })?;
-            write_bitruns_u64(&mut self.bytes, fspec.runs, fval);
+            if !write_checked_bitruns_u64(
+                &mut self.bytes,
+                &mut self.written_field_mask,
+                fspec.runs,
+                fval,
+            ) {
+                return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+                    format!("{:?}", self.family),
+                    0,
+                    spec.mnemonic.to_owned(),
+                    String::from("read_port_conflict"),
+                    fval,
+                    format!(
+                        "Conflicting shared VLIW bundle field '{fname}' value {fval} on {}",
+                        spec.mnemonic
+                    ),
+                ));
+            }
         }
         self.occupied_slots |= bit;
+        if self.family == Silicon64Family::Vxc {
+            self.validate_vxc_mxu_port_invariants(inst, spec.mnemonic)?;
+        } else if self.family == Silicon64Family::Glc {
+            self.validate_glc_mrf_fifo_invariants(spec.mnemonic)?;
+        }
         Ok(self)
+    }
+
+    /// Enforces `VectorResultsComeFromDifferentFifos<GhostliteTensorCore>` (`libtpu.so` `0x1140b9d0`):
+    /// `VR0` and `VR1` in the same `Glc` (`v6e` Trillium) VLIW bundle must never pop from overlapping
+    /// `MRF` FIFOs (`pop_add_mxu_0_1_result` touches both `MRF_0` and `MRF_1`).
+    fn validate_glc_mrf_fifo_invariants(&self, mnemonic: &str) -> LibTpuResult<()> {
+        let both_vresult_slots =
+            slot_bit_64(Silicon64Slot::VectorResult0) | slot_bit_64(Silicon64Slot::VectorResult1);
+        if (self.occupied_slots & both_vresult_slots) == both_vresult_slots {
+            let vr0_pred =
+                read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 24, width: 4 }]);
+            let vr1_pred =
+                read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 10, width: 4 }]);
+            if vr0_pred != 15 && vr1_pred != 15 {
+                let vr0_op =
+                    read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 20, width: 4 }]);
+                let vr1_op =
+                    read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 6, width: 4 }]);
+                let mask_for_op = |op4: u64| -> u8 {
+                    match op4 {
+                        1 => 0b11,
+                        4 => 0b01,
+                        5 => 0b10,
+                        _ => 0,
+                    }
+                };
+                let m0 = mask_for_op(vr0_op);
+                let m1 = mask_for_op(vr1_op);
+                if (m0 & m1) != 0 {
+                    return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+                        String::from("Glc"),
+                        0,
+                        mnemonic.to_owned(),
+                        String::from("mrf_fifo_conflict"),
+                        u64::from(m0 & m1),
+                        String::from(
+                            "vector results in the same Glc bundle are expected to come from different FIFOs",
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates `Vxc` (`v5e`/`v5p`) `MXU` command-port and result-port hardware co-issue rules.
+    fn validate_vxc_mxu_port_invariants(
+        &self,
+        inst: Silicon64Inst,
+        mnemonic: &str,
+    ) -> LibTpuResult<()> {
+        if matches!(
+            inst,
+            Silicon64Inst::Ve1PushMatrixBf16
+                | Silicon64Inst::Ve1MatmulBf16Start
+                | Silicon64Inst::Ve1MatmulBf16
+                | Silicon64Inst::Ve1MatmulF32Rounded
+                | Silicon64Inst::Ve1MatmulFp8E4m3
+                | Silicon64Inst::Ve1MatmulFp8E5m2
+                | Silicon64Inst::Ve1MatmulS8
+        ) {
+            let u1 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 35, width: 2 }]);
+            let p1 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 44, width: 4 }]);
+            if p1 != 15 && u1 == 0 {
+                return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+                    String::from("Vxc"),
+                    0,
+                    mnemonic.to_owned(),
+                    String::from("mxu"),
+                    u1,
+                    String::from("Vxc VectorExtended1 cannot target MXU 0; drive MXU 0 via VectorExtended0"),
+                ));
+            }
+        }
+        let both_vext_slots = slot_bit_64(Silicon64Slot::VectorExtended0)
+            | slot_bit_64(Silicon64Slot::VectorExtended1);
+        if (self.occupied_slots & both_vext_slots) == both_vext_slots {
+            let p0 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 64, width: 4 }]);
+            let p1 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 44, width: 4 }]);
+            let op0 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 57, width: 7 }]);
+            let op1 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 37, width: 7 }]);
+            let is_mxu0 = matches!(op0, 1 | 2 | 3 | 6 | 7 | 56);
+            let is_mxu1 = matches!(op1, 1 | 2 | 3 | 6 | 7 | 56);
+            let u0 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 55, width: 2 }]);
+            let u1 = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 35, width: 2 }]);
+            if p0 != 15 && p1 != 15 && is_mxu0 && is_mxu1 && u0 == u1 {
+                return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+                    String::from("Vxc"),
+                    0,
+                    mnemonic.to_owned(),
+                    String::from("mxu_port_conflict"),
+                    u0,
+                    format!("Illegal same-cycle dual-issue of VE0 and VE1 to MXU {u0} on Vxc"),
+                ));
+            }
+        }
+        let both_vresult_slots =
+            slot_bit_64(Silicon64Slot::VectorResult0) | slot_bit_64(Silicon64Slot::VectorResult1);
+        if (self.occupied_slots & both_vresult_slots) == both_vresult_slots {
+            let vr0_pred = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 24, width: 4 }]);
+            let vr1_pred = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 10, width: 4 }]);
+            let vr0_kind = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 22, width: 2 }]);
+            let vr1_kind = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 8, width: 2 }]);
+            let vr0_unit = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 20, width: 2 }]);
+            let vr1_unit = read_bitruns_u64(&self.bytes, &[BitRun { src_bit: 0, dst_bit: 6, width: 2 }]);
+            if vr0_pred != 15 && vr1_pred != 15 && vr0_kind == 1 && vr1_kind == 1 && vr0_unit == vr1_unit {
+                return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+                    String::from("Vxc"),
+                    0,
+                    mnemonic.to_owned(),
+                    String::from("mrf_port_conflict"),
+                    vr0_unit,
+                    format!("Illegal same-cycle dual-pop of VR0 and VR1 from MXU {vr0_unit} on Vxc"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Emits a silicon-verified contiguous `SimpleDma` transfer (`HBM -> VMEM` when `hbm_to_vmem`,
@@ -517,6 +739,7 @@ impl SiliconBundleBuilder64 {
             }],
             1,
         );
+        // single_strided_dma opcode = 7 (0b000111) at [493+shift..499+shift), inner_vector_length = 16 at [450+shift..455+shift)
         write_bitruns_u64(
             &mut self.bytes,
             &[BitRun {
@@ -524,9 +747,26 @@ impl SiliconBundleBuilder64 {
                 dst_bit: 493 + shift,
                 width: 6,
             }],
-            14,
+            7,
         );
         Ok(self)
+    }
+
+    /// Overrides the `4`-bit predicate register and `1`-bit inversion flag on an emitted `Dma` / `ScalarAlu0` instruction.
+    ///
+    /// # Arguments
+    ///
+    /// * `pred` - `4`-bit predicate register (`0..=14`, `14 = ALWAYS`, `15 = NEVER`).
+    /// * `pred_inv` - Predicate inversion flag (`true` for `!p`).
+    pub fn set_dma_predicate(&mut self, pred: u8, pred_inv: bool) -> &mut Self {
+        let pspec = slot_pred_spec_64(self.family, Silicon64Slot::Dma);
+        if !pspec.pred_runs.is_empty() {
+            write_bitruns_u64(&mut self.bytes, pspec.pred_runs, u64::from(pred & 0xF));
+        }
+        if !pspec.pred_inv_runs.is_empty() {
+            write_bitruns_u64(&mut self.bytes, pspec.pred_inv_runs, u64::from(pred_inv));
+        }
+        self
     }
 
     /// Consumes the builder and returns the `64`-byte VLIW bundle as `Vec<u8>`.
@@ -564,6 +804,8 @@ pub struct PxcBundleBuilder51 {
     pub bytes: [u8; 51],
     /// Bitmask of occupied functional-unit slots in this bundle.
     occupied_slots: u16,
+    /// Per-bit mask tracking explicitly written operand fields across co-issued instructions.
+    written_field_mask: [u8; 51],
 }
 
 impl PxcBundleBuilder51 {
@@ -607,6 +849,7 @@ impl PxcBundleBuilder51 {
         Self {
             bytes,
             occupied_slots: 0,
+            written_field_mask: [0_u8; 51],
         }
     }
 
@@ -640,6 +883,9 @@ impl PxcBundleBuilder51 {
             ));
         }
         let spec = lookup_pxc_inst_spec(inst);
+        for f in spec.fields {
+            clear_unwritten_bitruns(&mut self.bytes, &self.written_field_mask, f.runs);
+        }
         apply_opcode_pattern(&mut self.bytes, &spec.op_mask, &spec.op_val);
         write_bitruns_u64(
             &mut self.bytes,
@@ -661,7 +907,24 @@ impl PxcBundleBuilder51 {
                         format!("Unknown Pufferfish operand '{fname}' on {}", spec.mnemonic),
                     )
                 })?;
-            write_bitruns_u64(&mut self.bytes, fspec.runs, fval);
+            if !write_checked_bitruns_u64(
+                &mut self.bytes,
+                &mut self.written_field_mask,
+                fspec.runs,
+                fval,
+            ) {
+                return Err(LibTpuError::deepsea_hardware_isa_encode_error(
+                    String::from("pfc"),
+                    0,
+                    spec.mnemonic.to_owned(),
+                    String::from("read_port_conflict"),
+                    fval,
+                    format!(
+                        "Conflicting shared Pufferfish field '{fname}' value {fval} on {}",
+                        spec.mnemonic
+                    ),
+                ));
+            }
         }
         self.occupied_slots |= bit;
         Ok(self)
@@ -803,6 +1066,82 @@ impl PxcBundleBuilder51 {
         // PxcScalar0 pred [403..408) = 15 (p15 = ALWAYS)
         write_bitruns_u64(&mut self.bytes, pxc_slot_pred_runs(PxcSlot::PxcScalar0), 15);
         self.occupied_slots |= mask;
+        Ok(self)
+    }
+
+    /// Emits a silicon-verified `Pufferfish` (`v4`) `2D` `scalar_dma_single_strided` (`opcode = 19`)
+    /// transfer in `512`-byte sublane units using `(src_stride_sreg, dst_stride_sreg, elems_per_stride_sreg)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src_sreg` - Scalar register holding source `512`-B unit offset (`HBM` or `VMEM`).
+    /// * `dst_sreg` - Scalar register holding destination `512`-B unit offset (`VMEM` or `HBM`).
+    /// * `length_512b_units` - Total transfer length in `512`-byte units (`1..=65_535`).
+    /// * `dest_sync_flag` - Destination `SyncFlag` incremented by `length_512b_units`.
+    /// * `src_stride_sreg` - Scalar register holding source stride in `512`-B units (`[251..256)`).
+    /// * `dst_stride_sreg` - Scalar register holding destination stride in `512`-B units (`[246..251)`).
+    /// * `elems_per_stride_sreg` - Scalar register holding `512`-B units per stride (`[241..246)`).
+    /// * `hbm_to_vmem` - `true` for `HBM -> VMEM`, `false` for `VMEM -> HBM`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DeepseaHardwareIsaEncodeError`] if `PxcScalar0` or `PxcScalar1` is occupied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_strided_dma_512b(
+        &mut self,
+        src_sreg: u8,
+        dst_sreg: u8,
+        length_512b_units: u16,
+        dest_sync_flag: u16,
+        src_stride_sreg: u8,
+        dst_stride_sreg: u8,
+        elems_per_stride_sreg: u8,
+        hbm_to_vmem: bool,
+    ) -> LibTpuResult<&mut Self> {
+        self.emit_simple_dma_512b(
+            src_sreg,
+            dst_sreg,
+            length_512b_units,
+            dest_sync_flag,
+            hbm_to_vmem,
+        )?;
+        write_bitruns_u64(
+            &mut self.bytes,
+            &[BitRun {
+                src_bit: 0,
+                dst_bit: 251,
+                width: 5,
+            }],
+            u64::from(src_stride_sreg & 0x1F),
+        );
+        write_bitruns_u64(
+            &mut self.bytes,
+            &[BitRun {
+                src_bit: 0,
+                dst_bit: 246,
+                width: 5,
+            }],
+            u64::from(dst_stride_sreg & 0x1F),
+        );
+        write_bitruns_u64(
+            &mut self.bytes,
+            &[BitRun {
+                src_bit: 0,
+                dst_bit: 241,
+                width: 5,
+            }],
+            u64::from(elems_per_stride_sreg & 0x1F),
+        );
+        // scalar_dma_single_strided opcode [397..403) = 0b010011 (19)
+        write_bitruns_u64(
+            &mut self.bytes,
+            &[BitRun {
+                src_bit: 0,
+                dst_bit: 397,
+                width: 6,
+            }],
+            19,
+        );
         Ok(self)
     }
 

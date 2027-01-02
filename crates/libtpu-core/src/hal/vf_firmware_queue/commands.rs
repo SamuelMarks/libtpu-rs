@@ -813,8 +813,15 @@ pub fn encode_sync_flag_command(
 /// Mask for `40`-bit byte lengths and `40`-bit low byte offsets inside `DmaCommand`.
 const MASK_40_BIT: u64 = (1_u64 << 40) - 1;
 
+/// Lifted `kDefaultDmaStrides` (`@ .rodata 0x046e5034`) for `DmaDescriptor` payload dwords `3..=14`.
+///
+/// Encoded by `DmaCommand::EncodeStrideLevel` (`0x1316e4c0`) as `src_stride[0..4] = [0x10, 1, 1, 1]`,
+/// `dst_stride[0..4] = [0x10, 1, 1, 1]`, and `steps_per_stride[0..4] = [1, 1, 1, 0x10]`
+/// (`16` x `32`-B AXI beats = `512`-B HBM burst).
+pub const DEFAULT_DMA_STRIDE_DWORDS: [u32; 12] = [0x10, 1, 1, 1, 0x10, 1, 1, 1, 1, 1, 1, 0x10];
+
 /// Encodes `DmaCommand` (`opcode = 4`) matching the exact `asic_sw::deepsea::dma::Descriptor`
-/// bitfields and `.rodata` stride template lifted from `libtpu.so` (`0x1316d530`..`0x1316ea00`).
+/// bitfields and `.rodata` stride template lifted from `libtpu.so` (`0x1316d530`..`0x1316f060`).
 ///
 /// # Arguments
 ///
@@ -834,15 +841,28 @@ pub fn encode_dma_command(req: &FwDmaDescriptorRequest) -> LibTpuResult<CommandQ
         });
     }
     let mut cmd = CommandQueueEntry::new(DeepseaFwCommandOpcode::Dma);
+    let is_host_pcie_dma = req.source.memory == FwDmaMemoryKind::HostMemory
+        || req.destination.memory == FwDmaMemoryKind::HostMemory;
+    let host_pcie_flag = if is_host_pcie_dma {
+        1_u64 << 12
+    } else {
+        0_u64
+    };
+    let is_smem_word_write =
+        req.byte_len == 4 && req.destination.memory == FwDmaMemoryKind::Smem;
+
     let q0 = 1_u64
+        | host_pcie_flag
         | ((req.byte_len & MASK_40_BIT) << 13)
         | (u64::from(req.completion as u8 & 0x3) << 53)
         | (u64::from(req.sync_update_mode as u8 & 0x3) << 57);
     cmd.set_payload_u64(0, q0);
 
-    // Exact `.rodata` init (`0x3c2e5a0` + `0x3c36600`):
+    // Exact `.rodata` init (`0x3c2e5a0` + `0x3c36600`) followed by `EncodeStrideLevel` (`0x1316e4c0`)
+    // over `kDefaultDmaStrides` (`0x046e5034`) for granule transfers (`WriteToMemoryViaDma` @ `0x11ae2818`,
+    // `ReadFromMemoryViaDma` @ `0x11ae6532`, `OnChipTransfer` @ `0x11ae83b1`):
     // payload +0x08 (`dword 2`) = `host_iova >> 32` (for whichever endpoint is `HostMemory`),
-    // payload +0x0C..+0x3B (`dwords 3..=14`, 12 dwords) = `1` (`steps_per_stride` & linear unit strides),
+    // payload +0x0C..+0x3B (`dwords 3..=14`, 12 dwords) = `DEFAULT_DMA_STRIDE_DWORDS` (or `[1; 12]` for 4-B SMEM word write),
     // payload +0x3C (`dword 15`) = `0`.
     let host_hi = if req.source.memory == FwDmaMemoryKind::HostMemory {
         req.source.byte_address >> 32
@@ -852,8 +872,13 @@ pub fn encode_dma_command(req: &FwDmaDescriptorRequest) -> LibTpuResult<CommandQ
         0
     };
     write_le_u32(&mut cmd.raw, 32 + 8, (host_hi & 0xFFFF_FFFF) as u32);
-    for dword_idx in 3..15_usize {
-        write_le_u32(&mut cmd.raw, 32 + dword_idx * 4, 1);
+    let stride_dwords = if is_smem_word_write {
+        [1_u32; 12]
+    } else {
+        DEFAULT_DMA_STRIDE_DWORDS
+    };
+    for (idx, &val) in stride_dwords.iter().enumerate() {
+        write_le_u32(&mut cmd.raw, 32 + (3 + idx) * 4, val);
     }
     write_le_u32(&mut cmd.raw, 32 + 15 * 4, 0);
 
@@ -869,12 +894,11 @@ pub fn encode_dma_command(req: &FwDmaDescriptorRequest) -> LibTpuResult<CommandQ
     };
 
     // 4-byte SMEM write flag (`EncodeLength` @ `0x1316e454`: `q9 |= 1 << 56` when `byte_len == 4 && dst == Smem`)
-    let smem_word_flag =
-        if req.byte_len == 4 && req.destination.memory == FwDmaMemoryKind::Smem {
-            1_u64 << 56
-        } else {
-            0_u64
-        };
+    let smem_word_flag = if is_smem_word_write {
+        1_u64 << 56
+    } else {
+        0_u64
+    };
 
     let q8 = src_lo
         | (u64::from(req.source.hw_core_type & 0xF) << 44)
